@@ -85,4 +85,4 @@ cargo test --locked -p tenrai-primitives -p tenrai-wire --lib
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-[Website](https://tenrai-technologies.org/) ? [Docs](https://docs.tenrai-technologies.org/) ? [Discord](https://discord.tenrai-technologies.org/)
+[Website](https://tenrai-technologies.org/) · [Docs](https://docs.tenrai-technologies.org/) · [Discord](https://discord.tenrai-technologies.org/)
