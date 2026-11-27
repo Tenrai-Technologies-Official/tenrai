@@ -4,3 +4,5 @@ pub mod memory;
 pub mod preprocessed_columns;
 pub mod prover_params;
 pub mod prover_types;
+#[cfg(feature = "prover")]
+pub mod witness;

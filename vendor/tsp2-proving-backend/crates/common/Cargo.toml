@@ -10,11 +10,12 @@ description = "Common types and utilities shared across Stwo Cairo crates"
 ignored = ["serde_arrays"]
 
 [features]
-prover = ["stwo/parallel", "stwo/prover", "stwo-constraint-framework/parallel", "stwo-constraint-framework/prover"]
+prover = ["dep:num-traits", "stwo/parallel", "stwo/prover", "stwo-constraint-framework/parallel", "stwo-constraint-framework/prover"]
 
 [dependencies]
 bytemuck.workspace = true
 itertools.workspace = true
+num-traits = { workspace = true, optional = true }
 ruint.workspace = true
 serde.workspace = true
 starknet-ff.workspace = true

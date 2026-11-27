@@ -39,52 +39,14 @@ pub use stwo_cairo_common::prover_types::cpu::{UInt16, UInt32};
 pub use stwo_cairo_common::prover_types::simd::{
     PackedBool, PackedM31Type, PackedUInt16, PackedUInt32, SIMD_ENUMERATION_0,
 };
-pub use stwo_cairo_prover::witness::fast_deduction::blake::{
-    G_STATE_INDICES, PackedBlakeRoundSigma, PackedTripleXor32,
+pub use stwo_cairo_common::witness::blake::{
+    G_STATE_INDICES, PackedBlakeG, PackedBlakeRoundSigma, PackedTripleXor32,
 };
-pub use stwo_cairo_prover::witness::utils::{AtomicMultiplicityColumn, Enabler};
+pub use stwo_cairo_common::witness::trace::{AtomicMultiplicityColumn, Enabler};
 pub use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 pub use stwo_constraint_framework::{LogupTraceGenerator, Relation};
 
 pub use crate::witness::utils::pack_values;
-
-const NUM_INPUT_WORDS_G: usize = 6;
-const NUM_OUTPUT_WORDS_G: usize = 4;
-
-/// Local shim for stwo-cairo's `PackedBlakeG` with a public `blake_g` method
-/// (upstream keeps it private).
-#[derive(Debug)]
-pub struct PackedBlakeG {}
-
-impl PackedBlakeG {
-    pub fn deduce_output(
-        input: [PackedUInt32; NUM_INPUT_WORDS_G],
-    ) -> [PackedUInt32; NUM_OUTPUT_WORDS_G] {
-        PackedBlakeG::blake_g(input.map(|x| x.simd)).map(|simd| PackedUInt32 { simd })
-    }
-
-    pub fn blake_g(input: [u32x16; NUM_INPUT_WORDS_G]) -> [u32x16; NUM_OUTPUT_WORDS_G] {
-        let [mut a, mut b, mut c, mut d, m0, m1] = input;
-
-        a = a + b + m0;
-        d ^= a;
-        d = (d >> 16) | (d << (u32::BITS - 16));
-
-        c += d;
-        b ^= c;
-        b = (b >> 12) | (b << (u32::BITS - 12));
-
-        a = a + b + m1;
-        d ^= a;
-        d = (d >> 8) | (d << (u32::BITS - 8));
-
-        c += d;
-        b ^= c;
-        b = (b >> 7) | (b << (u32::BITS - 7));
-
-        [a, b, c, d]
-    }
-}
 
 /// Create the input_to_row map used in const-size components.
 ///
