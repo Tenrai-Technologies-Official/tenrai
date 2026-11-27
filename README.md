@@ -73,8 +73,7 @@ Use a dedicated node data directory for each network.
 | TSP-2 | [Private payments](protocol/tsp2-zk-v1.md), [Q1 construction](docs/tsp2/zk-protocol-spec.md), [parameters](docs/tsp2/security-parameters.md) |
 | Release | [Signing](docs/runbooks/release-signing.md), [qualification suites](docs/runbooks/mainnet-production-ci.md) |
 
-See [network manifests](config/), [consensus parameters](crates/primitives/src/params/)
-and [deployment and integration guides](https://docs.tenrai-technologies.org/).
+See [network manifests](config/) and [consensus parameters](crates/primitives/src/params/).
 
 ## Checks
 
@@ -85,3 +84,5 @@ cargo test --locked -p tenrai-primitives -p tenrai-wire --lib
 ```
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+[Website](https://tenrai-technologies.org/) ? [Docs](https://docs.tenrai-technologies.org/) ? [Discord](https://discord.tenrai-technologies.org/)
