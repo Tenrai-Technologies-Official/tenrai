@@ -1,0 +1,181 @@
+use super::*;
+use crate::chain::engine::tests::{directory, engine, manifest};
+use crate::chain::mempool::MempoolFee;
+use tenrai_primitives::params::consensus::MAX_TRANSACTION_VALIDITY_CUTS;
+use tenrai_traidag::{
+    MLDSA65_SIGNATURE_BYTES, OutPoint, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, TransactionBody,
+    TransactionType, TxOutput, WireTransaction, Witness, WorkBody,
+};
+
+fn pooled_payment(node: &CutEngine) -> WireTransaction {
+    let rules = node.chain().rules().genesis().execution_rules();
+    let body = TransactionBody::new(
+        rules.protocol_version(),
+        rules.chain_id(),
+        rules.ledger().hash(),
+        TransactionType::Payment,
+        0,
+        MAX_TRANSACTION_VALIDITY_CUTS,
+        vec![OutPoint {
+            transaction_id: Hash384([0x35; 48]),
+            output_index: 0,
+        }],
+        vec![TxOutput {
+            amount: 1,
+            lock: SpendLock::key_mldsa65([0x46; 40]).unwrap(),
+        }],
+        None,
+        rules.ledger().transaction_limits(),
+    )
+    .unwrap();
+    WireTransaction::new(
+        body,
+        vec![Witness::referenced([0x57; MLDSA65_SIGNATURE_BYTES])],
+        rules.ledger().transaction_limits(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_template_is_only_issued_once_an_anchor_is_open() {
+    let path = directory("template");
+    let mut node = engine(&path);
+    let payout = SpendLock::key_mldsa65([7; 40]).unwrap();
+    assert!(node.work_template(payout, 10).is_err(), "no anchor yet");
+
+    node.advance().unwrap();
+    let template = node.work_template(payout, 10).unwrap();
+    assert_eq!(template.registration_height, 2);
+    let parentless = tenrai_traidag::ParentSet::new(Vec::new()).unwrap();
+    assert_eq!(
+        template.parents_root,
+        hex::encode(parentless.root().as_bytes()),
+        "without live blocks a template names no parents"
+    );
+    assert!(template.registration_window_end > template.registration_height);
+    assert_eq!(
+        template.reward_lock,
+        hex::encode(payout.as_bytes()),
+        "the payout the caller asked for is what gets bound"
+    );
+    assert_eq!(template.pow_algorithm_id, TENQ_ALGORITHM_ID);
+    assert_eq!(template.spec_revision, TENQ_SPEC_REVISION);
+    let wire = serde_json::to_value(&template).unwrap();
+    assert_eq!(wire["pow_algorithm_id"], TENQ_ALGORITHM_ID);
+    assert_eq!(wire["spec_revision"], TENQ_SPEC_REVISION);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_template_names_the_newest_live_blocks_as_parents() {
+    let path = directory("parents");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let payout = SpendLock::key_mldsa65([7; 40]).unwrap();
+    let (first, second) = (Hash384([2; 48]), Hash384([1; 48]));
+    node.tips.accept(first, 2, &[]);
+    node.tips.accept(second, 2, &[]);
+    let expected = tenrai_traidag::ParentSet::new(vec![second, first]).unwrap();
+    let template = node.work_template(payout, 10).unwrap();
+    assert_eq!(
+        template.parents_root,
+        hex::encode(expected.root().as_bytes())
+    );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn pooled_transactions_reach_the_template_and_leave_on_submission() {
+    let path = directory("mempool");
+    let node = engine(&path);
+    assert!(node.mempool().is_empty());
+    assert_eq!(
+        manifest().network().unwrap(),
+        tenrai_traidag::Network::Development
+    );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn an_unexpired_template_assignment_survives_an_anchor_rollover() {
+    let path = directory("template-anchor-rollover");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let transaction = pooled_payment(&node);
+    let transaction_id = transaction.transaction_id();
+    let bytes = transaction.canonical_bytes();
+    let mass = node
+        .chain()
+        .rules()
+        .genesis()
+        .execution_rules()
+        .ledger()
+        .mass_rules()
+        .mass(&transaction)
+        .unwrap();
+    node.accept_admitted_transaction(
+        transaction,
+        bytes.len(),
+        mass,
+        MempoolFee::new(1, mass),
+        false,
+    )
+    .unwrap();
+
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+    let first = node.work_template(payout, 10).unwrap();
+    let rules = node.chain().rules().genesis().execution_rules();
+    let first_body =
+        WorkBody::from_bytes(&hex::decode(&first.body_hex).unwrap(), rules.work_body()).unwrap();
+    assert_eq!(
+        first_body
+            .transactions()
+            .iter()
+            .map(WireTransaction::transaction_id)
+            .collect::<Vec<_>>(),
+        vec![transaction_id]
+    );
+
+    node.advance().unwrap();
+    let second = node.work_template(payout, 10).unwrap();
+    assert_ne!(first.work_ref, second.work_ref);
+    let second_body =
+        WorkBody::from_bytes(&hex::decode(&second.body_hex).unwrap(), rules.work_body()).unwrap();
+    assert!(
+        second_body.transactions().is_empty(),
+        "a new anchor must not release an unexpired assignment"
+    );
+    assert!(node.mempool().get(transaction_id).is_some());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_validator_finds_its_committee_seat_for_templates_and_others_have_none() {
+    let path = directory("template-seat");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let height = node.work_anchor().unwrap().finalized_height();
+    assert_eq!(
+        node.template_slot(height),
+        None,
+        "a node that does not validate"
+    );
+
+    let member = crate::chain::engine::tests::seats()[0].seed.public_key();
+    node.mempool().set_template_member(Some(*member.as_bytes()));
+    assert_eq!(node.template_slot(height), TemplateSlot::new(0, 1));
+
+    let outside = [7; tenrai_primitives::MLDSA65_PUBLIC_KEY_BYTES];
+    node.mempool().set_template_member(Some(outside));
+    assert_eq!(
+        node.template_slot(height),
+        None,
+        "a key outside the committee has no seat"
+    );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}

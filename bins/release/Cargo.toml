@@ -1,0 +1,21 @@
+[package]
+name = "tenrai-release"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slh-dsa = "=0.2.0-rc.5"
+zeroize.workspace = true
+tenrai-auth = { path = "../../crates/auth" }
+tenrai-primitives = { path = "../../crates/primitives" }
+tenrai-traidag = { path = "../../crates/traidag" }
+tenrai-platform.workspace = true

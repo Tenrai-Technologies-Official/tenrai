@@ -1,0 +1,15 @@
+[package]
+name = "tenrai-tsp2-verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Verifier of the TSP-2 private-transfer proof under the Q1 protocol, without prover code"
+
+[dependencies]
+bincode = "=1.3.3"
+serde = { version = "1.0.219", default-features = false, features = ["derive"] }
+sha3 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+stwo = { path = "../../../vendor/tsp2-proving-backend/crates/stwo", default-features = false, features = ["std"] }
+stwo-constraint-framework = { path = "../../../vendor/tsp2-proving-backend/crates/constraint-framework", default-features = false, features = ["std"] }

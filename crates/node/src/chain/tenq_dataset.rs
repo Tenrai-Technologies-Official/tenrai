@@ -1,0 +1,496 @@
+use super::{
+    bootstrap::ChainStoreError,
+    engine::{CutEngine, SharedCutEngine},
+    work_pool::WorkPoolError,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tenrai_primitives::params::node::TENQ_SPARE_MEMORY_BYTES;
+use tenrai_traidag::{
+    MAX_DATASET_BUILD_THREADS, TENQ_EPOCH_HEIGHTS, TenQCache, TenQCacheKey, TenQError, TenQVerifier,
+};
+use thiserror::Error;
+use tokio::task::JoinHandle;
+use tracing::Instrument;
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// None where the system does not tell; every dataset is tried then.
+type FreeMemory = fn() -> Option<u64>;
+
+fn free_memory() -> Option<u64> {
+    tenrai_platform::available_memory_bytes().ok()
+}
+
+/// Datasets without room and whether each was only wanted ahead of time, so each is reported once.
+type Short = BTreeSet<(TenQCacheKey, bool)>;
+
+/// Local dataset settings for TenQ verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TenQDatasetSettings {
+    pub build_threads: usize,
+    pub prefetch_heights: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum TenQDatasetServiceError {
+    #[error("TenQ dataset construction needs between one and {MAX_DATASET_BUILD_THREADS} workers")]
+    WorkerRange,
+    #[error("TenQ dataset prefetch cannot exceed one epoch")]
+    PrefetchRange,
+    #[error("the TenQ epoch exceeds the supported range")]
+    EpochRange,
+    #[error("the cut engine lock was poisoned")]
+    LockPoisoned,
+    #[error("the TenQ dataset worker stopped unexpectedly")]
+    WorkerStopped,
+    #[error(transparent)]
+    Chain(#[from] ChainStoreError),
+    #[error(transparent)]
+    Pool(#[from] WorkPoolError),
+    #[error(transparent)]
+    TenQ(#[from] TenQError),
+}
+
+impl TenQDatasetSettings {
+    pub fn validate(self) -> Result<(), TenQDatasetServiceError> {
+        if !(1..=MAX_DATASET_BUILD_THREADS).contains(&self.build_threads) {
+            return Err(TenQDatasetServiceError::WorkerRange);
+        }
+        if self.prefetch_heights > TENQ_EPOCH_HEIGHTS {
+            return Err(TenQDatasetServiceError::PrefetchRange);
+        }
+        Ok(())
+    }
+}
+
+/// Starts the local dataset builder.
+pub fn spawn_tenq_dataset_service(
+    engine: SharedCutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<JoinHandle<()>, TenQDatasetServiceError> {
+    spawn(engine, None, settings)
+}
+
+/// Starts the dataset builder of a history check's engine. An epoch the live engine holds a
+/// dataset for is shared with it; a dataset of its own is built only while the live node's next
+/// one still fits beside it.
+pub(crate) fn spawn_history_dataset_service(
+    history: SharedCutEngine,
+    live: SharedCutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<JoinHandle<()>, TenQDatasetServiceError> {
+    spawn(history, Some(live), settings)
+}
+
+fn spawn(
+    engine: SharedCutEngine,
+    live: Option<SharedCutEngine>,
+    settings: TenQDatasetSettings,
+) -> Result<JoinHandle<()>, TenQDatasetServiceError> {
+    settings.validate()?;
+    // Label history-check dataset builds separately from live mining.
+    let span = match live {
+        Some(_) => tracing::info_span!("history_check"),
+        None => tracing::Span::none(),
+    };
+    Ok(tokio::spawn(
+        async move {
+            let mut short = Short::new();
+            loop {
+                if let Err(error) =
+                    refresh(&engine, live.as_ref(), settings, free_memory, &mut short).await
+                {
+                    tracing::warn!(%error, "TenQ dataset refresh failed; retrying");
+                }
+                tokio::time::sleep(REFRESH_INTERVAL).await;
+            }
+        }
+        .instrument(span),
+    ))
+}
+
+/// Builds the selected epoch datasets before a public node begins work admission.
+pub async fn prepare_tenq_datasets(
+    engine: SharedCutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<(), TenQDatasetServiceError> {
+    settings.validate()?;
+    refresh(&engine, None, settings, free_memory, &mut Short::new()).await
+}
+
+/// Work of an epoch whose dataset has no room is checked from the light cache until it fits.
+/// Beside a `live` engine that misses a dataset, only the datasets shared with it are kept, so
+/// the live node gets the memory first.
+async fn refresh(
+    engine: &SharedCutEngine,
+    live: Option<&SharedCutEngine>,
+    settings: TenQDatasetSettings,
+    free: FreeMemory,
+    short: &mut Short,
+) -> Result<(), TenQDatasetServiceError> {
+    let live_short = live
+        .map(|live| live_misses_dataset(live, settings))
+        .transpose()?;
+    let live_short = live_short.unwrap_or(false);
+    if live_short {
+        let live_sets = live_datasets(live)?;
+        let mut engine = engine
+            .write()
+            .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+        let shared = shared_keys(&engine, &live_sets);
+        engine.pool_mut().release_epoch_datasets(&shared);
+    }
+    let mut tried = BTreeSet::new();
+    loop {
+        let (missing, ahead, cached) = {
+            let engine = engine
+                .read()
+                .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+            let missing = missing_datasets(&engine, settings)?;
+            let cached = missing
+                .iter()
+                .copied()
+                .filter(|key| engine.pool().epoch_cache(*key).is_some())
+                .collect::<BTreeSet<_>>();
+            (missing, ahead_key(&engine, settings)?, cached)
+        };
+        let untried = missing.difference(&tried).copied().collect::<Vec<_>>();
+
+        if untried.is_empty() {
+            let mut engine = engine
+                .write()
+                .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+            let missing = missing_datasets(&engine, settings)?;
+            if !missing.is_subset(&tried) {
+                continue;
+            }
+            let required = required_keys(&engine, settings)?;
+            short.retain(|(key, _)| required.contains(key));
+            engine.pool_mut().retain_epoch_datasets(required)?;
+            let ahead = ahead_key(&engine, settings)?;
+            if missing.iter().any(|key| Some(*key) != ahead) {
+                engine.pool_mut().set_verifier(TenQVerifier::Auto);
+                return Ok(());
+            }
+            if short.iter().any(|(_, ahead)| !ahead) {
+                tracing::info!(
+                    "every TenQ dataset in use is built; work is checked with them again"
+                );
+            }
+            short.retain(|(_, ahead)| *ahead);
+            engine.pool_mut().set_verifier(TenQVerifier::Full);
+            return Ok(());
+        }
+
+        {
+            // Drop unused datasets before starting the next build.
+            let mut engine = engine
+                .write()
+                .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+            let required = required_keys(&engine, settings)?;
+            short.retain(|(key, _)| required.contains(key));
+            engine.pool_mut().retain_epoch_datasets(required)?;
+        }
+
+        let mut built = Vec::new();
+        for key in untried {
+            tried.insert(key);
+            if let Some(cache) = live_dataset(live, key)? {
+                built.push(cache);
+                continue;
+            }
+            if live_short {
+                let reason = "the live node is still missing a dataset of its own";
+                report(key, Some(key) == ahead, reason, short);
+                if !cached.contains(&key) {
+                    built.push(prepare(key).await?);
+                }
+                continue;
+            }
+            // The live node keeps room for a fresh cache and dataset of its planned profiles.
+            let reserve = live_build_reserve(live, settings)?;
+            let holds_cache = cached.contains(&key);
+            if let Some(cache) = build(
+                key,
+                settings,
+                Some(key) == ahead,
+                holds_cache,
+                reserve,
+                free,
+                short,
+            )
+            .await?
+            {
+                built.push(cache);
+            }
+        }
+
+        let mut engine = engine
+            .write()
+            .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+        for cache in built {
+            engine.pool_mut().adopt_epoch_cache(cache)?;
+        }
+    }
+}
+
+/// Reserve one full live build, including its fresh cache, outside the history engine lock.
+fn live_build_reserve(
+    live: Option<&SharedCutEngine>,
+    settings: TenQDatasetSettings,
+) -> Result<u64, TenQDatasetServiceError> {
+    let Some(live) = live else {
+        return Ok(0);
+    };
+    let live = live
+        .read()
+        .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+    let largest = planned_keys(&live, settings)?
+        .into_iter()
+        .map(|key| {
+            key.profile()
+                .cache_bytes()
+                .saturating_add(key.profile().dataset_bytes())
+        })
+        .max()
+        .unwrap_or(0);
+    Ok(largest.saturating_add(TENQ_SPARE_MEMORY_BYTES))
+}
+
+fn live_misses_dataset(
+    live: &SharedCutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<bool, TenQDatasetServiceError> {
+    let live = live
+        .read()
+        .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+    Ok(!missing_datasets(&live, settings)?.is_empty())
+}
+
+/// The datasets the live engine holds, read before this engine's lock is taken.
+fn live_datasets(
+    live: Option<&SharedCutEngine>,
+) -> Result<BTreeMap<TenQCacheKey, Arc<Vec<u32>>>, TenQDatasetServiceError> {
+    let Some(live) = live else {
+        return Ok(BTreeMap::new());
+    };
+    let live = live
+        .read()
+        .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+    Ok(live
+        .pool()
+        .epoch_caches()
+        .filter_map(|cache| Some((cache.key(), cache.dataset()?)))
+        .collect())
+}
+
+/// The epochs whose dataset this engine shares with the live one.
+fn shared_keys(
+    engine: &CutEngine,
+    live_sets: &BTreeMap<TenQCacheKey, Arc<Vec<u32>>>,
+) -> BTreeSet<TenQCacheKey> {
+    engine
+        .pool()
+        .epoch_caches()
+        .filter_map(|cache| {
+            let held = cache.dataset()?;
+            let live = live_sets.get(&cache.key())?;
+            Arc::ptr_eq(&held, live).then_some(cache.key())
+        })
+        .collect()
+}
+
+/// The live engine's cache of the epoch, when it holds the dataset.
+fn live_dataset(
+    live: Option<&SharedCutEngine>,
+    key: TenQCacheKey,
+) -> Result<Option<TenQCache>, TenQDatasetServiceError> {
+    let Some(live) = live else {
+        return Ok(None);
+    };
+    let live = live
+        .read()
+        .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+    Ok(live
+        .pool()
+        .epoch_cache(key)
+        .filter(|cache| cache.has_dataset())
+        .cloned())
+}
+
+/// The epoch's cache, and its dataset when memory allows with `reserve` bytes left over; None
+/// when the pool already has it.
+async fn build(
+    key: TenQCacheKey,
+    settings: TenQDatasetSettings,
+    ahead: bool,
+    holds_cache: bool,
+    reserve: u64,
+    free: FreeMemory,
+    short: &mut Short,
+) -> Result<Option<TenQCache>, TenQDatasetServiceError> {
+    let bytes = key.profile().dataset_bytes();
+    // prepare below allocates a new light cache even when the pool already holds one.
+    let needed = bytes
+        .saturating_add(key.profile().cache_bytes())
+        .saturating_add(if ahead { TENQ_SPARE_MEMORY_BYTES } else { 0 })
+        .saturating_add(reserve);
+    if let Some(free) = free().filter(|free| *free < needed) {
+        let reason = format!(
+            "it needs {} MiB of free memory, {} MiB are free",
+            needed >> 20,
+            free >> 20
+        );
+        report(key, ahead, &reason, short);
+        return Ok(if holds_cache {
+            None
+        } else {
+            Some(prepare(key).await?)
+        });
+    }
+    tracing::info!(
+        "building the TenQ dataset for epoch {} with {} threads",
+        key.epoch(),
+        settings.build_threads
+    );
+    let started = Instant::now();
+    let cache = prepare(key).await?;
+    let (mut cache, built) = tokio::task::spawn_blocking(move || {
+        let built = cache.build_dataset_parallel(settings.build_threads);
+        (cache, built)
+    })
+    .await
+    .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
+    match built {
+        Ok(dataset) => {
+            cache.attach_shared(dataset)?;
+            tracing::info!(
+                "TenQ dataset for epoch {} ready after {} s",
+                key.epoch(),
+                started.elapsed().as_secs()
+            );
+            Ok(Some(cache))
+        }
+        Err(TenQError::DatasetAllocation) => {
+            let reason = format!("its {} MiB could not be allocated", bytes >> 20);
+            report(key, ahead, &reason, short);
+            Ok((!holds_cache).then_some(cache))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Makes the epoch's cache on a blocking thread, outside the engine lock.
+async fn prepare(key: TenQCacheKey) -> Result<TenQCache, TenQDatasetServiceError> {
+    tokio::task::spawn_blocking(move || {
+        TenQCache::prepare_for_epoch(key.chain_id(), key.profile(), key.epoch())
+    })
+    .await
+    .map_err(|_| TenQDatasetServiceError::WorkerStopped)?
+    .map_err(TenQDatasetServiceError::from)
+}
+
+fn report(key: TenQCacheKey, ahead: bool, reason: &str, short: &mut Short) {
+    if !short.insert((key, ahead)) {
+        return;
+    }
+    let epoch = key.epoch();
+    if ahead {
+        tracing::warn!(
+            "the TenQ dataset for epoch {epoch} is not built ahead of time: {reason}; it is built when the epoch starts"
+        );
+    } else {
+        tracing::warn!(
+            "the TenQ dataset for epoch {epoch} cannot be built: {reason}; its work is checked from the light cache until there is room"
+        );
+    }
+}
+
+fn missing_datasets(
+    engine: &CutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<BTreeSet<TenQCacheKey>, TenQDatasetServiceError> {
+    Ok(required_keys(engine, settings)?
+        .into_iter()
+        .filter(|key| !engine.pool().has_epoch_dataset(*key))
+        .collect())
+}
+
+fn required_keys(
+    engine: &CutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<BTreeSet<TenQCacheKey>, TenQDatasetServiceError> {
+    let mut keys = planned_keys(engine, settings)?;
+    keys.extend(engine.staged_tenq_cache_keys());
+    Ok(keys)
+}
+
+fn planned_keys(
+    engine: &CutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<BTreeSet<TenQCacheKey>, TenQDatasetServiceError> {
+    let height = engine.chain().finalized_head()?.height();
+    // Work mined on an anchor follows the rules of the cut after it.
+    let rules = engine
+        .chain()
+        .rules()
+        .at(height.saturating_add(1))
+        .execution_rules();
+    let epoch = u32::try_from(height / TENQ_EPOCH_HEIGHTS)
+        .map_err(|_| TenQDatasetServiceError::EpochRange)?;
+    let mut keys = BTreeSet::from([TenQCacheKey::for_epoch(
+        rules.chain_id(),
+        rules.tenq_profile(),
+        epoch,
+    )]);
+    keys.extend(engine.pool().active_anchor_cache_keys()?);
+    keys.extend(prefetched_key(engine, settings)?);
+    Ok(keys)
+}
+
+/// The next epoch once it starts within the prefetch heights.
+fn prefetched_key(
+    engine: &CutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<Option<TenQCacheKey>, TenQDatasetServiceError> {
+    let height = engine.chain().finalized_head()?.height();
+    if settings.prefetch_heights < TENQ_EPOCH_HEIGHTS - height % TENQ_EPOCH_HEIGHTS {
+        return Ok(None);
+    }
+    let next = u32::try_from(height / TENQ_EPOCH_HEIGHTS)
+        .ok()
+        .and_then(|epoch| epoch.checked_add(1))
+        .ok_or(TenQDatasetServiceError::EpochRange)?;
+    let first_anchor = u64::from(next) * TENQ_EPOCH_HEIGHTS;
+    let rules = engine
+        .chain()
+        .rules()
+        .at(first_anchor.saturating_add(1))
+        .execution_rules();
+    Ok(Some(TenQCacheKey::for_epoch(
+        rules.chain_id(),
+        rules.tenq_profile(),
+        next,
+    )))
+}
+
+/// The next epoch while nothing but the prefetch asks for its dataset.
+fn ahead_key(
+    engine: &CutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<Option<TenQCacheKey>, TenQDatasetServiceError> {
+    let Some(next) = prefetched_key(engine, settings)? else {
+        return Ok(None);
+    };
+    let in_use = engine.pool().active_anchor_cache_keys()?.contains(&next)
+        || engine.staged_tenq_cache_keys().contains(&next);
+    Ok((!in_use).then_some(next))
+}
+
+#[cfg(test)]
+#[path = "tests/execution/tenq_dataset.rs"]
+mod tests;

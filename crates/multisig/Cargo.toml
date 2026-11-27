@@ -1,0 +1,13 @@
+[package]
+name = "tenrai-multisig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical transparent threshold-signing packages for Tenrai"
+
+[dependencies]
+thiserror.workspace = true
+tenrai-auth = { path = "../auth" }
+tenrai-primitives = { path = "../primitives" }
+tenrai-wire = { path = "../wire" }

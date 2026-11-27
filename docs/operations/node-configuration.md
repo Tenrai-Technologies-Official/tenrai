@@ -1,0 +1,224 @@
+# Node runtime configuration
+
+[The example configuration](../../config/node.example.json) lists host-local
+settings. The genesis manifest defines the chain and its consensus rules.
+
+```sh
+tenraid run --manifest '<genesis-manifest>' --data-dir '<data-dir>' --config '<node-config>'
+```
+
+By default the node reads `node.json` from its data directory and creates
+it on first start. Command-line options override file settings. See
+[node commands](../../bins/tenraid/README.md).
+
+## RPC budgets
+
+The optional `rpc` object bounds independent read, storage, submission, mining,
+socket, proof-generation, and staking-enumeration lanes. `proof_query_slots`
+and `stake_query_slots` both default to 2, keeping expensive proofs and large
+position scans out of ordinary state reads. Keep mining and submission small
+enough that public traffic leaves capacity for consensus work. Lane values must
+be positive and no greater than 256.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `worker_threads` | 2 | Threads of the API's own runtime; consensus, P2P and mining control keep theirs |
+| `blocking_threads` | 32 | Storage reads and the address index on that runtime |
+| `per_ip_requests_per_second`, `per_ip_request_burst` | 1000, 2000 | Per-address limit, 0 is off |
+| `per_ip_stream_slots` | 32 | Sockets per address, 0 is off |
+| `max_connections`, `per_ip_connections` | 2048, 256 | Open connections in total and per address |
+
+For public access, configure client quotas at the gateway. The node also
+applies per-address limits and closes connections that take more than
+10 seconds to send a request head.
+
+At most 32 requests that carry a body run at once, 4 from one address; a body must arrive within 30
+seconds. A peer on loopback, such as tenrai-api or a pool on the same host, counts toward the 32
+only, and the mining control listener has 32 of its own. A gateway on another host is one address.
+
+## Browser access
+
+Set `browser_origins` to permit specific web origins on the API and
+WebSockets. The default is an empty list. Requests from other origins
+receive 403, and requests without an `Origin` use normal handling.
+Repeat `--browser-origin` to replace the configured list. The mining
+listener denies browser origins.
+
+## API landing page
+
+The API serves routes, examples and current limits at `/`. Set
+`"api_landing_page": false` or use `--no-api-landing-page` to disable the page
+and its assets.
+
+## Public P2P settings
+
+```json
+{
+  "public_p2p": {
+    "listen_addrs": ["0.0.0.0:28700"],
+    "bootstrap_peers": ["198.51.100.7", "node.example.org:28700"],
+    "sync_peer": null,
+    "relay_peers": [],
+    "enable_upnp": true,
+    "allow_private_discovery": false
+  }
+}
+```
+
+| Field | Written as | Meaning |
+| --- | --- | --- |
+| `listen_addrs` | IP, `IP:PORT` or a multiaddr | An IP listens on QUIC and TCP on the network's P2P port unless one is given; a validator listens on QUIC only and refuses a TCP multiaddr. Missing means `0.0.0.0` |
+| `bootstrap_peers` | host, `HOST:PORT`, a multiaddr or `IDENTITY@MULTIADDR` | Peers to connect to. Mainnet adds its built-in peers |
+| `sync_peer` | like one bootstrap peer | Tried first for dialing and sync; the other peers stay available |
+| `relay_peers` | `IDENTITY@MULTIADDR` | Relays for nodes behind NAT |
+
+A peer named by address only is bound to the ML-DSA identity it shows at the first contact until the
+node restarts. `IDENTITY@MULTIADDR`, with the address ending in `/p2p/<peer id>`, accepts only that node;
+peer snapshot bootstrap needs a peer in this form. The parser rejects unknown fields and malformed
+addresses. The `bootstrap` role raises connection capacity and allows startup
+with no configured peers. Use it for a standalone development validator.
+
+Bootstrap, sync, and relay entries are connectivity hints, never consensus authorities. UPnP is
+optional and maps only a locally supported IGD. Private discovery is restricted to an explicitly
+isolated LAN configuration.
+
+## Moving and readdressing a node
+
+An ordinary node may move to another host or receive a new IP address. The address is not part of
+its chain state. Stop the old instance before starting a copy. To preserve its public P2P and API
+identity, transfer these private files with their ownership and permissions intact:
+
+```
+<data-dir>/network/host.key
+<data-dir>/network/mldsa65.seed
+```
+
+Starting without them creates a new node identity. That is valid for an ordinary node, but peers,
+wallets, and identity-pinned configuration must then learn the new identity. Do not run two copies
+of either identity at once.
+
+A bootstrap node is an ordinary node with more connection capacity. Its configured
+`bootstrap_peers`, `sync_peer`, and `relay_peers` are local connectivity settings, not genesis or
+consensus data. Mainnet defaults compiled into a release are likewise bootstrap hints, not chain
+rules. Keep a seed's identity when changing its host or IP so identity-pinned peers continue to
+recognize it; update its DNS record or the published bootstrap configuration when its address
+changes. The chain continues from the authenticated peer book when every seed is unavailable.
+
+### Validator handoff
+
+A validator move is a handoff, never a live clone. Stop the source cleanly and confirm that its
+process is no longer running before the replacement can sign. Never run two machines with the same consensus key,
+heartbeat fee key, or validator-overlay identity. A validator move keeps its encrypted consensus
+key and password, any configured heartbeat fee key and password, and these overlay identity files:
+
+```
+<data-dir>/network/validator-overlay/host.key
+<data-dir>/network/validator-overlay/mldsa65.seed
+```
+
+The local signer-safety journal belongs with the validator data directory. Do not copy a live
+RocksDB directory. Move it only after a clean stop by using a crash-consistent volume or backup
+procedure; starting the consensus key against a fresh data directory is not an approved hot
+migration procedure.
+
+The overlay publishes fresh, ML-DSA-authenticated reachable addresses under the registered overlay
+identity. A routine IP change therefore does not require an on-chain transaction: retain the
+overlay identity, bring the replacement online, and keep another committee member or relay
+reachable during the handoff. A stable DNS route is the simplest way to change an underlying IP.
+Do not move an entire committee simultaneously.
+
+Use `validator-endpoint` to change the registered static endpoint after
+genesis. The change takes effect after its activation delay and uses the
+existing consensus key. Live IP updates use the overlay identity described
+above.
+
+## API, mining and metrics
+
+Keep the HTTP RPC listener separate from the P2P listener. A public RPC
+deployment needs dedicated TLS, authentication, origin, rate-limit, timeout,
+and logging policy.
+
+`mining_bind` is a separate loopback-only listener for templates, candidates,
+and the miner cut stream. Local miners and the Stratum bridge use it instead of
+the public RPC listener.
+
+Mining requires synchronization within two cuts of the reported peer height.
+The node corroborates that height with two authenticated peers when available.
+A node that was synchronized within the last 30 seconds can still serve work
+while at most 20 cuts behind. Otherwise template requests return 503 and clients
+retry. Use `"mine_when_not_synced": true` or `--mine-when-not-synced` for a
+new chain or a standalone development node.
+
+Enable the optional Prometheus listener with `metrics_bind` or
+`--metrics-bind`. It serves unauthenticated requests to `/metrics`. Bind it
+to loopback or restrict access to the Prometheus host with a firewall. See
+the [node metrics](../../bins/tenraid/README.md#metrics) for the series and
+scrape behavior.
+
+## Storage roles
+
+| Role | Retention |
+| --- | --- |
+| `full` | One day of canonical bodies and seven days of compact query history by default |
+| `archive` | All canonical history and permanent history indexes from the store's starting point |
+| `pruned` | Canonical bodies and query history for one to 999 days, two by default |
+
+Every storage role fully validates incoming transactions, signatures and blocks.
+The roles retain authenticated state, private note recovery rows and certified
+bridges. A node can bootstrap from a verified snapshot and replay the certified
+tail when its peers have already pruned the intervening history.
+
+Recovery requirements and active transfers can keep data beyond the requested
+horizons. Compact transaction facts carry no original signatures and cannot be
+used for block replay. Read `/v1/storage` for the actual history floors and
+archive coverage. A storage mode change applies to future retention. Backfill
+missing history separately from a verified source. A validator and its automatic
+heartbeat can run in any storage mode.
+
+See the [history serving specification](../../protocol/traidag-history-serving-v1.md)
+for range validation and snapshot recovery.
+
+## Disk pressure
+
+`storage.disk_pressure` is a local guard. At soft pressure it rejects new
+transactions and work and pauses the derived address index. At hard pressure
+the node also stops writing cuts until space is free again. At both levels it
+keeps serving its history to peers, since that only reads.
+
+```json
+{
+  "storage": {
+    "disk_pressure": {
+      "mode": "enforce",
+      "hard_free_bytes": 1073741824,
+      "soft_free_bytes": 2684354560,
+      "recovery_free_bytes": 5368709120,
+      "poll_seconds": 10
+    }
+  }
+}
+```
+
+Use thresholds measured for the deployment volume, including RocksDB write
+amplification and operating-system reserve. They must satisfy `hard < soft <
+recovery`; the poll interval is 1 to 300 seconds. `observe` records the local
+state without rejecting work.
+
+## Disks for validators
+
+Validators use durable writes for cuts and signer state. Use SSD storage
+with power-loss protection and keep free space available for compaction and
+snapshot work.
+
+## TenQ dataset
+
+Public networks require `tenq.full_dataset` or `"light": true`. With the dataset
+the node builds the current deterministic 2 GiB epoch dataset before it accepts
+work, then prefetches the next epoch. `build_threads` is a local CPU limit;
+`prefetch_heights` controls how many finalized cuts before an epoch boundary the
+next dataset is built. Neither value changes consensus.
+
+`"tenq": { "light": true }` (or `--tenq-light`) checks every block from the
+256 MiB cache instead. It saves the 2 GiB dataset but each check costs many
+times more CPU, so a node with few threads may fall behind the network.
+Validators on public networks cannot use it.

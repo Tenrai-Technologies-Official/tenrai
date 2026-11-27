@@ -1,0 +1,25 @@
+[package]
+name = "tenrai-traidag-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+test-support = []
+measurement = []
+
+[dependencies]
+blake3.workspace = true
+rand_core.workspace = true
+rocksdb.workspace = true
+subtle.workspace = true
+tenrai-primitives = { path = "../primitives" }
+tenrai-auth = { path = "../auth" }
+tenrai-platform = { path = "../platform" }
+tenrai-traidag = { path = "../traidag" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tenrai-traidag = { path = "../traidag", features = ["test-support"] }

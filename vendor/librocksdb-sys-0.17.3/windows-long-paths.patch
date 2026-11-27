@@ -1,0 +1,82 @@
+--- a/rocksdb/port/win/port_win.h
++++ b/rocksdb/port/win/port_win.h
+@@ -306,6 +306,7 @@
+ int GetMaxOpenFiles();
+ std::string utf16_to_utf8(const std::wstring& utf16);
+ std::wstring utf8_to_utf16(const std::string& utf8);
++std::wstring utf8_to_utf16_filename(const std::string& utf8);
+ 
+ using ThreadId = int;
+ 
+--- a/rocksdb/port/win/port_win.h
++++ b/rocksdb/port/win/port_win.h
+@@ -323,7 +323,7 @@
+ #ifdef ROCKSDB_WINDOWS_UTF8_FILENAMES
+ 
+ #define RX_FILESTRING std::wstring
+-#define RX_FN(a) ROCKSDB_NAMESPACE::port::utf8_to_utf16(a)
++#define RX_FN(a) ROCKSDB_NAMESPACE::port::utf8_to_utf16_filename(a)
+ #define FN_TO_RX(a) ROCKSDB_NAMESPACE::port::utf16_to_utf8(a)
+ #define RX_FNCMP(a, b) ::wcscmp(a, RX_FN(b).c_str())
+ #define RX_FNLEN(a) ::wcslen(a)
+--- a/rocksdb/port/win/port_win.cc
++++ b/rocksdb/port/win/port_win.cc
+@@ -49,6 +49,17 @@
+ std::wstring utf8_to_utf16(const std::string& utf8) {
+   std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+   return converter.from_bytes(utf8);
++}
++
++std::wstring utf8_to_utf16_filename(const std::string& utf8) {
++  auto filename = utf8_to_utf16(utf8);
++  // Extended Windows paths require backslashes, including RocksDB-added suffixes.
++  for (auto& unit : filename) {
++    if (unit == L'/') {
++      unit = L'\\';
++    }
++  }
++  return filename;
+ }
+ #endif
+ 
+--- a/build.rs
++++ b/build.rs
+@@ -1,5 +1,5 @@
+ use std::path::Path;
+-use std::{env, fs, path::PathBuf, process::Command};
++use std::{env, fs, path::PathBuf};
+ 
+ // On these platforms jemalloc-sys will use a prefixed jemalloc which cannot be linked together
+ // with RocksDB.
+@@ -375,30 +375,8 @@
+     })
+ }
+ 
+-fn update_submodules() {
+-    let program = "git";
+-    let dir = "../";
+-    let args = ["submodule", "update", "--init"];
+-    println!(
+-        "Running command: \"{} {}\" in dir: {}",
+-        program,
+-        args.join(" "),
+-        dir
+-    );
+-    let ret = Command::new(program).current_dir(dir).args(args).status();
+-
+-    match ret.map(|status| (status.success(), status.code())) {
+-        Ok((true, _)) => (),
+-        Ok((false, Some(c))) => panic!("Command failed with error code {c}"),
+-        Ok((false, None)) => panic!("Command got killed"),
+-        Err(e) => panic!("Command failed with error: {e}"),
+-    }
+-}
+-
+ fn main() {
+-    if !Path::new("rocksdb/AUTHORS").exists() {
+-        update_submodules();
+-    }
++    assert!(Path::new("rocksdb/AUTHORS").is_file(), "bundled RocksDB sources are missing");
+     bindgen_rocksdb();
+     let target = env::var("TARGET").unwrap();
+ 

@@ -1,0 +1,11 @@
+# Keep release manifests and SRI inputs in LF.
+* text=auto eol=lf
+
+*.wasm binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.pdf binary
+
+# The prover package pins the original wasm-bindgen bytes.
+crates/tsp2/prover-wasm/package/** -text

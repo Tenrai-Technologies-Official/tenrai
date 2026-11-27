@@ -1,0 +1,85 @@
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -22,6 +22,7 @@
+ 
+ use quinn::{
+     MtuDiscoveryConfig, VarInt,
++    congestion::ControllerFactory,
+     crypto::rustls::{QuicClientConfig, QuicServerConfig},
+ };
+ 
+@@ -71,6 +72,9 @@
+ 
+     /// Parameters governing MTU discovery. See [`MtuDiscoveryConfig`] for details.
+     mtu_discovery_config: Option<MtuDiscoveryConfig>,
++
++    /// Congestion controller of every connection; quinn's default when unset.
++    congestion_controller: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+ }
+ 
+ #[expect(deprecated)]
+@@ -98,6 +102,7 @@
+             max_stream_data: 10_000_000,
+             keypair: keypair.clone(),
+             mtu_discovery_config: Some(Default::default()),
++            congestion_controller: None,
+         }
+     }
+ 
+@@ -112,6 +117,25 @@
+     /// Disable MTU path discovery (it is enabled by default).
+     pub fn disable_path_mtu_discovery(mut self) -> Self {
+         self.mtu_discovery_config = None;
++        self
++    }
++
++    pub fn with_tls_configs(
++        mut self,
++        client: Arc<QuicClientConfig>,
++        server: Arc<QuicServerConfig>,
++    ) -> Self {
++        self.client_tls_config = client;
++        self.server_tls_config = server;
++        self
++    }
++
++    /// Replaces quinn's default congestion controller for every connection of this transport.
++    pub fn with_congestion_controller(
++        mut self,
++        factory: Arc<dyn ControllerFactory + Send + Sync>,
++    ) -> Self {
++        self.congestion_controller = Some(factory);
+         self
+     }
+ }
+@@ -139,6 +163,7 @@
+             handshake_timeout: _,
+             keypair,
+             mtu_discovery_config,
++            congestion_controller,
+         } = config;
+         let mut transport = quinn::TransportConfig::default();
+         // Disable uni-directional streams.
+@@ -152,6 +177,9 @@
+         transport.stream_receive_window(max_stream_data.into());
+         transport.receive_window(max_connection_data.into());
+         transport.mtu_discovery_config(mtu_discovery_config);
++        if let Some(factory) = congestion_controller {
++            transport.congestion_controller_factory(factory);
++        }
+         let transport = Arc::new(transport);
+ 
+         let mut server_config = quinn::ServerConfig::with_crypto(server_tls_config);
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -61,6 +61,10 @@
+             outgoing: None,
+             closing: None,
+         }
++    }
++
++    pub fn quinn_connection(&self) -> &quinn::Connection {
++        &self.connection
+     }
+ }
+ 

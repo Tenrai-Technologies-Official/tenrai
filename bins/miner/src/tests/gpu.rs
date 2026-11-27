@@ -1,0 +1,274 @@
+use super::*;
+use crate::job::tests::job_in;
+use tenrai_mining::TenQMode;
+use tenrai_traidag::Network;
+
+fn matches_the_cpu(backend: Box<dyn Backend>, network: Network) {
+    matches_the_cpu_in(backend, network, TenQMode::Full);
+}
+
+fn matches_the_cpu_in(mut backend: Box<dyn Backend>, network: Network, mode: TenQMode) {
+    let job = job_in(network, mode, 3, [u8::MAX; 32]);
+    let unit = gpu_unit(0);
+    let base = job.preimage_for(unit, 0);
+    backend.load_epoch(&job.tenq).unwrap();
+    for start in [0, 1, 12_345, u64::MAX - 1] {
+        let found = backend.search(&base, &[u8::MAX; 32], start, 1).unwrap();
+        assert_eq!(found, vec![(start, job.value(unit, start).unwrap())]);
+    }
+    let mut target = [u8::MAX; 32];
+    target[0] = 0x0f;
+    let expected: Vec<_> = (1_000..5_096)
+        .filter_map(|counter| {
+            let value = job.value(unit, counter).unwrap();
+            (value <= target).then_some((counter, value))
+        })
+        .collect();
+    assert!(expected.len() > 1);
+    assert_eq!(
+        backend.search(&base, &target, 1_000, 4_096).unwrap(),
+        expected
+    );
+    assert!(backend.search(&base, &[0; 32], 0, 256).unwrap().is_empty());
+}
+
+fn opencl_backend() -> Option<Box<dyn Backend>> {
+    let position = opencl::list().first()?.position;
+    Some(boxed(
+        opencl::OpenCl::new(position, Api::OpenCl12, false).unwrap(),
+    ))
+}
+
+fn cuda_backend() -> Option<Box<dyn Backend>> {
+    let ordinal = cuda::list().first()?.position;
+    Some(boxed(cuda::Cuda::new(ordinal, false).unwrap()))
+}
+
+#[test]
+fn opencl_light_matches_the_cpu() {
+    let Some(found) = opencl::list().into_iter().next() else {
+        return eprintln!("no OpenCL GPU on this machine");
+    };
+    let backend = opencl::OpenCl::new(found.position, Api::OpenCl12, true).unwrap();
+    matches_the_cpu_in(boxed(backend), Network::Development, TenQMode::Light);
+}
+
+#[test]
+fn the_opencl_3_0_light_kernel_matches_the_cpu_with_emulated_sub_groups() {
+    let Some(found) = opencl::list().into_iter().next() else {
+        return eprintln!("no OpenCL GPU on this machine");
+    };
+    let device = opencl::device(found.position).unwrap();
+    let backend = opencl::OpenCl::build(
+        &device,
+        "-cl-std=CL3.0 -DTENQ_SUBGROUPS=1 -DTENQ_EMULATE_SUBGROUPS=1",
+        true,
+    )
+    .unwrap();
+    matches_the_cpu_in(boxed(backend), Network::Development, TenQMode::Light);
+}
+
+#[test]
+fn cuda_light_matches_the_cpu() {
+    let Some(found) = cuda::list().into_iter().next() else {
+        return eprintln!("no CUDA GPU on this machine");
+    };
+    let backend = cuda::Cuda::new(found.position, true).unwrap();
+    matches_the_cpu_in(boxed(backend), Network::Development, TenQMode::Light);
+}
+
+#[test]
+fn opencl_matches_the_cpu() {
+    match opencl_backend() {
+        Some(backend) => matches_the_cpu(backend, Network::Development),
+        None => eprintln!("no OpenCL GPU on this machine"),
+    }
+}
+
+fn opencl_in_four_parts(network: Network) -> Option<Box<dyn Backend>> {
+    let position = opencl::list().first()?.position;
+    let profile = tenrai_traidag::consensus_profile::canonical::tenq(network).id();
+    let bytes = tenq::tenq::dataset_words(profile).unwrap() as u64 * 4;
+    let mut backend = opencl::OpenCl::new(position, Api::OpenCl12, false).unwrap();
+    backend.max_alloc = bytes / 4;
+    Some(boxed(backend))
+}
+
+#[test]
+fn opencl_matches_the_cpu_with_the_dataset_in_four_parts() {
+    match opencl_in_four_parts(Network::Development) {
+        Some(backend) => matches_the_cpu(backend, Network::Development),
+        None => eprintln!("no OpenCL GPU on this machine"),
+    }
+}
+
+#[test]
+fn the_dataset_is_split_until_each_part_fits() {
+    let dataset: u64 = 2 << 30;
+    assert_eq!(opencl::dataset_parts(dataset, 11 << 28).unwrap(), 1);
+    assert_eq!(opencl::dataset_parts(dataset, dataset).unwrap(), 1);
+    assert_eq!(opencl::dataset_parts(dataset, dataset - 1).unwrap(), 2);
+    assert_eq!(opencl::dataset_parts(dataset, 3 << 28).unwrap(), 4);
+    assert!(opencl::dataset_parts(dataset, 1 << 28).is_err());
+}
+
+#[test]
+fn the_opencl_3_0_kernel_matches_the_cpu_with_emulated_sub_groups() {
+    let Some(found) = opencl::list().into_iter().next() else {
+        return eprintln!("no OpenCL GPU on this machine");
+    };
+    let device = opencl::device(found.position).unwrap();
+    let backend = opencl::OpenCl::build(
+        &device,
+        "-cl-std=CL3.0 -DTENQ_SUBGROUPS=1 -DTENQ_EMULATE_SUBGROUPS=1",
+        false,
+    )
+    .unwrap();
+    matches_the_cpu(boxed(backend), Network::Development);
+}
+
+#[test]
+fn opencl_3_0_runs_where_the_driver_allows_it_and_is_refused_elsewhere() {
+    let Some(found) = opencl::list().into_iter().next() else {
+        return eprintln!("no OpenCL GPU on this machine");
+    };
+    match opencl::OpenCl::new(found.position, Api::OpenCl3, false) {
+        Ok(backend) => matches_the_cpu(boxed(backend), Network::Development),
+        Err(error) => {
+            assert_eq!(found.api, Api::OpenCl12);
+            assert!(
+                error.to_string().starts_with("this device has no "),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cuda_matches_the_cpu() {
+    match cuda_backend() {
+        Some(backend) => matches_the_cpu(backend, Network::Development),
+        None => eprintln!("no CUDA GPU on this machine"),
+    }
+}
+
+/// An epoch without dataset, as when memory had no room for it, then one with it.
+fn follows_the_dataset(mut backend: Box<dyn Backend>) {
+    for mode in [TenQMode::Light, TenQMode::Full] {
+        let job = job_in(Network::Development, mode, 3, [u8::MAX; 32]);
+        let unit = gpu_unit(0);
+        backend.load_epoch(&job.tenq).unwrap();
+        for start in [0, 12_345] {
+            let found = backend
+                .search(&job.preimage_for(unit, 0), &[u8::MAX; 32], start, 1)
+                .unwrap();
+            assert_eq!(found, vec![(start, job.value(unit, start).unwrap())]);
+        }
+    }
+}
+
+#[test]
+fn a_full_opencl_backend_hashes_from_the_cache_while_an_epoch_has_no_dataset() {
+    match opencl_backend() {
+        Some(backend) => follows_the_dataset(backend),
+        None => eprintln!("no OpenCL GPU on this machine"),
+    }
+}
+
+#[test]
+fn a_full_cuda_backend_hashes_from_the_cache_while_an_epoch_has_no_dataset() {
+    match cuda_backend() {
+        Some(backend) => follows_the_dataset(backend),
+        None => eprintln!("no CUDA GPU on this machine"),
+    }
+}
+
+#[test]
+#[ignore = "builds the 2 GiB production dataset; run with --release --ignored"]
+fn opencl_matches_the_cpu_on_the_production_profile() {
+    matches_the_cpu(opencl_backend().expect("an OpenCL GPU"), Network::Mainnet);
+}
+
+#[test]
+#[ignore = "builds the 2 GiB production dataset; run with --release --ignored"]
+fn opencl_matches_the_cpu_on_the_production_profile_in_four_parts() {
+    let backend = opencl_in_four_parts(Network::Mainnet).expect("an OpenCL GPU");
+    matches_the_cpu(backend, Network::Mainnet);
+}
+
+#[test]
+#[ignore = "builds the 2 GiB production dataset; run with --release --ignored"]
+fn cuda_matches_the_cpu_on_the_production_profile() {
+    matches_the_cpu(cuda_backend().expect("a CUDA GPU"), Network::Mainnet);
+}
+
+#[test]
+fn kernels_are_self_contained() {
+    let epoch = tenq::tenq::epoch_seed(tenq::tenq::PROFILE_TEST, &[7; 48], 3).unwrap();
+    for source in [
+        tenq::kernels::cuda_source(&epoch),
+        tenq::kernels::opencl_source(&epoch),
+    ] {
+        assert!(!source.contains("#include \"tenq_templates.h\""));
+        assert!(source.contains("#define TENQ_TEMPLATES"));
+        assert!(source.contains("TENQ_TEMPLATES(r, salt, tpl)"));
+        assert!(source.contains("#define HPB 4"));
+        assert!(source.contains("#define FINAL_GROUP 128"));
+    }
+}
+
+#[test]
+fn final_words_are_decoded_in_the_consensus_byte_order() {
+    let words = [
+        0x0302_0100,
+        0x0706_0504,
+        0x0b0a_0908,
+        0x0f0e_0d0c,
+        0x1312_1110,
+        0x1716_1514,
+        0x1b1a_1918,
+        0x1f1e_1d1c,
+    ];
+    assert_eq!(
+        finds_words(&words, &[u8::MAX; 32], 9),
+        vec![(
+            9,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ],
+        )]
+    );
+}
+
+#[test]
+fn gpu_arguments_carry_the_engine_midstates() {
+    let preimage = [0x5a; POW_PREIMAGE_BYTES];
+    let (mid, tail) = tenq::tenq::attempt_midstate(&preimage);
+    let job = attempt_job(&preimage);
+    assert_eq!(&job[..25], &mid);
+    assert_eq!(&job[25..], &tail);
+
+    let [lane, final_state] = tenq::tenq::cshake_prefix_states();
+    let prefixes = prefix_states();
+    assert_eq!(&prefixes[..25], &lane);
+    assert_eq!(&prefixes[25..], &final_state);
+    assert_eq!(ATTEMPT_SEED_WORDS, 16);
+    assert_eq!(ATTEMPT_WORDS, 16 + 32 * 16 + 32 * 8);
+    assert_eq!(HASHES_PER_SEARCH_GROUP, 4);
+    assert_eq!(FINAL_GROUP_SIZE, 128);
+}
+
+#[test]
+fn every_value_at_or_under_the_target_is_a_find() {
+    let mut words = vec![u32::MAX; 4 * 8];
+    words[8] = 0xffff_ff10;
+    words[24..].fill(0x2020_2020);
+    let target = [0x20; 32];
+    let mut second = [0xff; 32];
+    second[0] = 0x10;
+    assert_eq!(
+        finds_words(&words, &target, u64::MAX - 1),
+        vec![(u64::MAX, second), (1, [0x20; 32])]
+    );
+}

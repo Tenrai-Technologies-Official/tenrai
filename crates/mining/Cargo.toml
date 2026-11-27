@@ -1,0 +1,35 @@
+[package]
+name = "tenrai-mining"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TRAIDAG mining templates, TenQ, the stratum protocol and node access for miners and bridges"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+nu-ansi-term = "0.50.3"
+rand_core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["chrono"] }
+url.workspace = true
+tenq = { package = "tenrai-tenq", path = "../tenq" }
+tenrai-client-api = { path = "../client-api" }
+tenrai-platform = { path = "../platform" }
+tenrai-primitives = { path = "../primitives" }
+tenrai-transport = { path = "../transport" }
+tenrai-traidag = { path = "../traidag" }

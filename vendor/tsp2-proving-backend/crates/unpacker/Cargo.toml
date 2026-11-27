@@ -1,0 +1,12 @@
+[package]
+name = "circuits-unpacker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+circuits.workspace = true
+itertools.workspace = true
+stwo.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "tenrai-tsp2-circuits"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Circuits and proving protocol of TSP-2 private transfers"
+license = "Apache-2.0"
+
+# The proving backend needs nightly Rust, so this crate is a workspace of its own.
+[workspace]
+
+[dependencies]
+circuit-common = { path = "../../../vendor/tsp2-proving-backend/crates/circuit_common", features = ["prover"] }
+circuit-prover = { path = "../../../vendor/tsp2-proving-backend/crates/circuit_prover" }
+circuit-serialize = { path = "../../../vendor/tsp2-proving-backend/crates/circuit_serialize" }
+circuit-verifier = { path = "../../../vendor/tsp2-proving-backend/crates/circuit_verifier" }
+circuits = { path = "../../../vendor/tsp2-proving-backend/crates/circuits" }
+getrandom = "=0.2.17"
+rayon = "1.10.0"
+serde = { version = "1.0.219", default-features = false, features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+sha3 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+stwo = { path = "../../../vendor/tsp2-proving-backend/crates/stwo", features = ["prover", "tracing"] }
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
+zeroize = { version = "=1.9.1", default-features = false }
+bincode = "=1.3.3"
+stwo-constraint-framework = { path = "../../../vendor/tsp2-proving-backend/crates/constraint-framework", default-features = false, features = ["prover"] }
+chacha20poly1305 = { version = "=0.10.1", features = ["std"] }
+libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem768"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.18", default-features = false, features = ["registry"] }
+
+[profile.dev]
+debug = 0
+incremental = false

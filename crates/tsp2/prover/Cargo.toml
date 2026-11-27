@@ -1,0 +1,19 @@
+[package]
+name = "tenrai-tsp2-prover"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native prover of TSP-2 private transfers under the Q1 protocol"
+license = "Apache-2.0"
+
+# The stwo prover needs nightly Rust; this crate is its own workspace with its own toolchain, and the
+# stable node workspace excludes it.
+[workspace]
+
+[dependencies]
+tenrai-tsp2-circuits = { path = "../circuits" }
+zeroize = { version = "=1.9.1", default-features = false }
+
+[[bin]]
+name = "tenrai-tsp2-prove"
+path = "src/main.rs"

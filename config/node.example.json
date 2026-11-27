@@ -1,0 +1,53 @@
+{
+  "rpc_bind": "127.0.0.1:28701",
+  "mining_bind": "127.0.0.1:28702",
+  "browser_origins": [],
+  "api_landing_page": true,
+  "rpc": {
+    "status_slots": 64,
+    "state_query_slots": 16,
+    "proof_query_slots": 2,
+    "stake_query_slots": 2,
+    "submit_slots": 8,
+    "mining_slots": 8,
+    "event_stream_slots": 128,
+    "event_replay_slots": 4,
+    "transaction_status_stream_slots": 64,
+    "per_ip_requests_per_second": 0,
+    "per_ip_request_burst": 120,
+    "per_ip_bucket_entries": 16384,
+    "per_ip_stream_slots": 0,
+    "worker_threads": 2,
+    "blocking_threads": 32
+  },
+  "public_p2p": {
+    "listen_addrs": ["0.0.0.0:28700"],
+    "bootstrap_peers": [],
+    "sync_peer": null,
+    "relay_peers": [],
+    "role": "standard",
+    "enable_upnp": false,
+    "relay_service": true,
+    "allow_private_discovery": false,
+    "quic_congestion_control": "bbr"
+  },
+  "storage": {
+    "mode": "full",
+    "disk_pressure": {
+      "mode": "enforce",
+      "hard_free_bytes": 1073741824,
+      "soft_free_bytes": 2684354560,
+      "recovery_free_bytes": 5368709120,
+      "poll_seconds": 10
+    }
+  },
+  "log": {
+    "debug": false
+  },
+  "tenq": {
+    "full_dataset": {
+      "build_threads": 8,
+      "prefetch_heights": 1024
+    }
+  }
+}

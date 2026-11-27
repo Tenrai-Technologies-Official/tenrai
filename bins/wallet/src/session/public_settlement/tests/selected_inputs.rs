@@ -1,0 +1,96 @@
+//! Real ML-DSA cut quorum, Patricia evidence and nonce-signed HTTP; no consensus execution claim.
+use super::*;
+use tenrai_traidag::{UtxoRecord, UtxoSource};
+async fn fixture() -> (Harness, Session, Coin) {
+    let harness = Harness::with_wallet(|wallet| {
+        Proofs::new(9, |sent| {
+            vec![
+                UtxoRecord::new(
+                    sent.spends[0],
+                    100_000_000,
+                    wallet.lock(),
+                    1,
+                    UtxoSource::Regular,
+                )
+                .unwrap(),
+            ]
+        })
+    })
+    .await;
+    let mut session = harness.session().await;
+    let coin = Coin {
+        outpoint: harness.source.sent.spends[0],
+        amount: 100_000_000,
+        lock: session.wallet.get().unwrap().lock(),
+        path: tenrai_wallet::DerivationPath::DEFAULT,
+    };
+    let record = UtxoRecord::new(
+        coin.outpoint,
+        coin.amount,
+        coin.lock,
+        1,
+        UtxoSource::Regular,
+    )
+    .unwrap();
+    let owner = tenrai_primitives::Address::new(coin.lock).to_text(session.network());
+    harness.coin_snapshot(&session.account.addresses(), &owner, record);
+    session.account.refresh(&session.service).await.unwrap();
+    (harness, session, coin)
+}
+#[tokio::test]
+async fn genuine_current_input_facts_are_required_before_exporting_a_new_authorization() {
+    let (harness, mut session, coin) = fixture().await;
+    session.verify_public_coins(&[coin]).await.unwrap();
+    let mut wrong = coin;
+    wrong.amount -= 1;
+    assert!(session.verify_public_coins(&[wrong]).await.is_err());
+    let mut wrong = coin;
+    wrong.lock = SpendLock::key_mldsa65([99; 40]).unwrap();
+    assert!(session.verify_public_coins(&[wrong]).await.is_err());
+    assert_eq!(session.waiting().count(), 0);
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn a_new_certified_spend_or_poisoned_current_proof_cannot_authorize_old_cached_inputs() {
+    let (harness, mut session, coin) = fixture().await;
+    harness.poison_presence(|value| value["proofs"][0]["record"] = serde_json::Value::Null);
+    assert!(session.verify_public_coins(&[coin]).await.is_err());
+    assert!(
+        session.ensure_private_journal_ready().is_ok(),
+        "malformed evidence must not latch a genuine fork"
+    );
+    assert_eq!(harness.posts(), 0);
+    let (harness, mut session, coin) = fixture().await;
+    harness.switch_source(Proofs::new(10, |_| Vec::new()));
+    assert!(session.verify_public_coins(&[coin]).await.is_err());
+    assert_eq!(harness.posts(), 0);
+    assert_eq!(session.waiting().count(), 0);
+}
+#[tokio::test]
+async fn an_uncertain_proof_cannot_release_another_originals_global_reservations() {
+    let (harness, mut session, coin) = fixture().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    let held = session.reserved();
+    harness.poison_presence(|value| {
+        value["anchor"]["state_root"] = serde_json::json!(Hash384([98; 48]).to_hex())
+    });
+    assert!(session.verify_public_coins(&[coin]).await.is_err());
+    assert_eq!(session.reserved(), held);
+    assert_eq!(session.waiting().count(), 1);
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn genuine_selected_input_quorum_conflict_halts_reopened_native_money_state() {
+    let (harness, mut session, coin) = fixture().await;
+    session.verify_public_coins(&[coin]).await.unwrap();
+    harness.switch_source(Proofs::new(9, |_| Vec::new()));
+    assert!(session.verify_public_coins(&[coin]).await.is_err());
+    assert!(session.ensure_private_journal_ready().is_err());
+    drop(session);
+    assert!(harness.try_session().await.is_err());
+    assert_eq!(harness.posts(), 0);
+}

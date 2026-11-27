@@ -1,0 +1,522 @@
+use super::{
+    FinalizedStateLocator, FinalizedStateStoreError, ReadView, RetentionStoreError,
+    SnapshotArtifactStoreError, StateNodeReader, StateWrite, StoreError, TraiDagStore,
+    history_retirement::NamedHeights,
+    lock_index::stored_lock_index_height,
+    pending_releases::PendingReleases,
+    schema,
+    tsp2_rows::{tsp2_anchor_height, tsp2_anchor_key},
+};
+use rocksdb::{DB, Direction, IteratorMode, WriteBatch};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard};
+use tenrai_primitives::Hash384;
+use tenrai_primitives::params::consensus::MAX_TRANSACTION_VALIDITY_CUTS;
+use tenrai_traidag::{
+    AnchorChange, CutCandidate, DecodedFinalizedHeadRecord, GenesisDescriptor, RuleSchedule,
+    StateCommitment, disabled_compute_root,
+    patricia::{
+        MapError, NodeReader, PatriciaConfig,
+        maps::{BLOCK_STATUS_MAP, KEY_REGISTRY_MAP, UTXO_MAP},
+        released_nodes,
+    },
+};
+use thiserror::Error;
+
+mod changes;
+mod deferred;
+mod plan;
+mod private_values;
+pub(in crate::rocks) mod provider;
+mod release_walk;
+mod taken_back;
+use changes::*;
+pub use deferred::DeferredExpiryJob;
+use plan::{decode_height, decode_height_key, decode_ids, encode_ids, height_key, node_key};
+pub(in crate::rocks) use private_values::value_use_key;
+use release_walk::{InstallNodeReader, ReleaseWalkError};
+
+/// The nodes one cut released, by height.
+const RELEASED: u8 = b'r';
+/// The newest height that wrote a node again while a release may still have named it.
+const TAKEN_BACK: u8 = b't';
+/// The nodes whose take-back a cut recorded, by height, so the records go once done with.
+const TAKEN_BACK_AT: u8 = b'T';
+/// The newest height that wrote a state value, by its root.
+const VALUE_WRITTEN: u8 = b'v';
+/// Anchor-map changes keyed by the predecessor height.
+const ANCHOR_CHANGES: u8 = b'c';
+/// Cuts until a retention pass reads again which old heights the head still names.
+const NAMED_HEIGHT_CUTS: u64 = 256;
+const HEIGHT_KEY_BYTES: usize = 1 + 8;
+const NODE_KEY_BYTES: usize = 1 + 48;
+const ID_BYTES: usize = 48;
+const STATE_HISTORY_FLOOR_KEY: &[u8] = b"state-history-floor/v1";
+const STATE_RELEASE_CURSOR_KEY: &[u8] = b"state-release-cursor/v1";
+const ANCHOR_CHANGE_CURSOR_KEY: &[u8] = b"anchor-change-cursor/v1";
+const PRIVATE_VALUE_CURSOR_KEY: &[u8] = b"private-value-cursor/v1";
+/// One install goes through the private values of at most this many cuts.
+const MAX_PRIVATE_VALUE_CUTS_PER_INSTALL: usize = 16;
+/// Release old state in whole heights. Cap each install's batch to spread
+/// reclamation work across cuts.
+const MAX_EXPIRED_PER_INSTALL: usize = 196_608;
+/// The walk over a cut's changed paths reads its written nodes, what they replace and a margin
+/// for removed subtrees; past this the cut's releases are skipped and its old nodes stay.
+const RELEASE_WALK_NODES_PER_WRITE: usize = 8;
+const RELEASE_WALK_SLACK: usize = 65_536;
+
+/// What an install retires of the private values, and of the rows a snapshot brought.
+#[derive(Default)]
+struct PrivateRetirement {
+    values: Vec<Hash384>,
+    rows: Vec<u64>,
+    cursor: Option<u64>,
+}
+
+/// The maps whose old nodes are released. Their roots are read from every state commitment;
+/// the private maps follow, whose roots private values hold.
+const RELEASED_MAPS: [PatriciaConfig; 3] = [UTXO_MAP, BLOCK_STATUS_MAP, KEY_REGISTRY_MAP];
+
+#[derive(Debug, Error)]
+pub enum StateHistoryError {
+    #[error(
+        "the finalized state at height {height} is no longer kept; the oldest one kept is at height {floor}"
+    )]
+    Released { height: u64, floor: u64 },
+    #[error("the state history lock was poisoned")]
+    LockPoisoned,
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error(transparent)]
+    FinalizedState(#[from] FinalizedStateStoreError),
+    #[error(transparent)]
+    Retention(#[from] RetentionStoreError),
+    #[error(transparent)]
+    SnapshotArtifact(#[from] SnapshotArtifactStoreError),
+}
+
+/// What installs may drop from the state history and what has to stay.
+pub(super) struct StateHistory {
+    bounds: Mutex<HistoryBounds>,
+    /// A newly opened process must revalidate its immutable bootstrap provider before pruning.
+    provider: Mutex<provider::ProviderGate>,
+    /// Serializes immutable package publication with filesystem cleanup and its database records.
+    provider_packages: Mutex<()>,
+    /// Built from the stored releases at the first plan after opening, then kept up to date by
+    /// every install.
+    pending: Mutex<Option<PendingReleases>>,
+    /// Which nodes a take-back record may name, by the height that wrote it; built from the
+    /// stored take-back lists at the first expiry after opening, then kept up to date by every
+    /// install.
+    taken: Mutex<Option<PendingReleases>>,
+    /// What a check run ahead found for the next install; it serves only that install.
+    prechecked: Mutex<Option<PrecheckedState>>,
+    /// The job that expires old releases between installs, if one runs.
+    deferred: deferred::Deferred,
+}
+
+/// Single-use collision and release precheck for a specific head and candidate state.
+pub(super) struct PrecheckedState {
+    head: Vec<u8>,
+    after: Vec<u8>,
+    nodes: usize,
+    released: Option<Vec<Hash384>>,
+    changes: Option<Vec<AnchorChange>>,
+}
+
+impl PrecheckedState {
+    pub(super) fn new(
+        head: &[u8],
+        after: &[u8],
+        nodes: usize,
+        released: Option<Vec<Hash384>>,
+        changes: Option<Vec<AnchorChange>>,
+    ) -> Self {
+        Self {
+            head: head.to_vec(),
+            after: after.to_vec(),
+            nodes,
+            released,
+            changes,
+        }
+    }
+
+    pub(super) fn serves(&self, head: &[u8], after: &[u8], nodes: usize) -> bool {
+        self.head == head && self.after == after && self.nodes == nodes
+    }
+
+    pub(super) fn into_parts(self) -> (Option<Vec<Hash384>>, Option<Vec<AnchorChange>>) {
+        (self.released, self.changes)
+    }
+}
+
+struct HistoryBounds {
+    /// Installs release old state only when the node keeps recent history; an archive keeps all.
+    recent: bool,
+    /// This node deletes old cuts, so it records which state last wrote each value.
+    retires_cuts: bool,
+    /// History references cached at the given head height.
+    named_heights: Option<(u64, NamedHeights)>,
+    /// How many cuts below the head private values stay: the heights a statement may anchor to.
+    private_value_cuts: u64,
+    /// The oldest state the cut engine still reads, for anchors and its own window.
+    retain_from: u64,
+    /// The address index has applied the cut at this height and reads the states above it.
+    index: Option<u64>,
+    /// An address index further behind than this no longer holds any state.
+    holds_from: u64,
+    /// The oldest state the local retention snapshot and unfinished exports still read.
+    retention: Option<u64>,
+    /// Every state from here on is complete; below it nodes may be gone.
+    floor: u64,
+    pins: BTreeMap<u64, usize>,
+    /// The store checks the genesis state each time it opens, so its nodes are never released.
+    genesis: BTreeSet<Hash384>,
+}
+
+impl StateHistory {
+    pub(super) fn open(db: &DB) -> Self {
+        let floor = db
+            .cf_handle(schema::CF_META)
+            .and_then(|meta| db.get_cf(&meta, STATE_HISTORY_FLOOR_KEY).ok().flatten())
+            .and_then(|bytes| decode_height(&bytes))
+            .unwrap_or(0);
+        Self {
+            provider: Mutex::new(provider::ProviderGate::default()),
+            provider_packages: Mutex::new(()),
+            bounds: Mutex::new(HistoryBounds {
+                recent: false,
+                retires_cuts: false,
+                named_heights: None,
+                private_value_cuts: MAX_TRANSACTION_VALIDITY_CUTS,
+                retain_from: 0,
+                index: stored_lock_index_height(db),
+                holds_from: 0,
+                retention: None,
+                floor,
+                pins: BTreeMap::new(),
+                genesis: BTreeSet::new(),
+            }),
+            pending: Mutex::new(None),
+            taken: Mutex::new(None),
+            prechecked: Mutex::new(None),
+            deferred: deferred::Deferred::default(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, HistoryBounds>, StateHistoryError> {
+        self.bounds
+            .lock()
+            .map_err(|_| StateHistoryError::LockPoisoned)
+    }
+
+    pub(super) fn keep_prechecked(&self, checked: PrecheckedState) {
+        if let Ok(mut slot) = self.prechecked.lock() {
+            *slot = Some(checked);
+        }
+    }
+
+    pub(super) fn take_prechecked(&self) -> Option<PrecheckedState> {
+        self.prechecked.lock().ok()?.take()
+    }
+
+    /// Whether installs release old state; an archive keeps every state and releases nothing.
+    fn private_value_cuts(&self) -> Result<u64, StateHistoryError> {
+        Ok(self.lock()?.private_value_cuts)
+    }
+
+    pub(super) fn keeps_recent(&self) -> bool {
+        self.lock().is_ok_and(|bounds| bounds.recent)
+    }
+}
+
+/// Keeps every finalized state from its height on complete while it lives.
+#[must_use = "the states stay only while the pin lives"]
+pub struct StateHistoryPin<'store> {
+    history: &'store StateHistory,
+    height: u64,
+}
+
+impl Drop for StateHistoryPin<'_> {
+    fn drop(&mut self) {
+        let Ok(mut bounds) = self.history.bounds.lock() else {
+            return;
+        };
+        if let Some(count) = bounds.pins.get_mut(&self.height) {
+            *count -= 1;
+            if *count == 0 {
+                bounds.pins.remove(&self.height);
+            }
+        }
+    }
+}
+
+/// Where the take-back lookups of an expiry run.
+#[derive(Clone, Copy, Debug)]
+enum Lookups {
+    /// On the install's own lookup threads.
+    Install,
+    /// On a few threads behind the node's own work, for the job between installs.
+    Behind,
+}
+
+/// Threads the job between installs looks take-backs up on.
+const LOOKUP_THREADS_BEHIND: usize = 4;
+
+/// The releases at and below the floor that one install goes through.
+#[derive(Debug, Default)]
+struct Expiry {
+    /// Nodes no state from the floor on holds.
+    expired: Vec<Hash384>,
+    /// Heights whose release and take-back lists are done with.
+    finished: Vec<u64>,
+    /// Take-back records no unfinished release needs.
+    forgotten: Vec<Hash384>,
+    /// Released nodes the predecessor holds again although no take-back says so.
+    held: usize,
+    next: u64,
+}
+
+/// The release bookkeeping of one install, planned on the head it extends.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StateReleasePlan {
+    height: u64,
+    floor: Option<u64>,
+    cursor: Option<u64>,
+    /// Nodes of the predecessor that the new state no longer holds.
+    released: Vec<Hash384>,
+    /// Nodes this install writes that an unfinished release may name; that release no longer
+    /// counts.
+    taken_back: Vec<Hash384>,
+    /// Nodes of finished releases that no state from the floor on holds; they are deleted.
+    expired: Vec<Hash384>,
+    finished: Vec<u64>,
+    forgotten: Vec<Hash384>,
+    /// Private values of cuts no statement can anchor to anymore; they are deleted.
+    retired_values: Vec<Hash384>,
+    /// Rows of such cuts that a snapshot brought.
+    retired_rows: Vec<u64>,
+    value_cursor: Option<u64>,
+    /// What this cut changed of the anchor maps, as the key and record kept at the
+    /// predecessor's height.
+    anchor_changes: Option<(Vec<u8>, Vec<u8>)>,
+    /// Heights whose anchor changes no kept state needs; they are deleted.
+    expired_changes: Vec<u64>,
+    change_cursor: Option<u64>,
+}
+
+impl StateReleasePlan {
+    pub(super) fn deletes_nodes(&self) -> bool {
+        !self.expired.is_empty() || !self.retired_values.is_empty() || !self.retired_rows.is_empty()
+    }
+
+    pub(super) fn released(&self) -> usize {
+        self.released.len()
+    }
+
+    pub(super) fn released_ids(&self) -> &[Hash384] {
+        &self.released
+    }
+
+    pub(super) fn taken_back(&self) -> usize {
+        self.taken_back.len()
+    }
+
+    pub(super) fn taken_back_ids(&self) -> &[Hash384] {
+        &self.taken_back
+    }
+
+    pub(super) fn deleted(&self) -> usize {
+        self.expired.len()
+    }
+
+    pub(super) fn expired_ids(&self) -> &[Hash384] {
+        &self.expired
+    }
+}
+
+impl TraiDagStore {
+    /// Keeps only recent finalized states complete, as full and pruned nodes do; an archive never
+    /// calls this and keeps every state.
+    pub fn keep_recent_state_history(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+    ) -> Result<(), StateHistoryError> {
+        self.refresh_retention_state_floor(genesis, rules)?;
+        self.state_history.lock()?.recent = true;
+        Ok(())
+    }
+
+    /// Records from now on which state last wrote each value, as a node that deletes old cuts
+    /// must; a value with no such record never goes.
+    pub fn retire_old_cuts(&self) -> Result<(), StateHistoryError> {
+        self.state_history.lock()?.retires_cuts = true;
+        Ok(())
+    }
+
+    /// Keeps the nodes of the genesis state for good.
+    pub(super) fn keep_genesis_state(&self, ids: impl IntoIterator<Item = Hash384>) {
+        if let Ok(mut bounds) = self.state_history.lock() {
+            bounds.genesis.extend(ids);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_recent_state_history_for_test(&self) {
+        self.state_history.lock().unwrap().recent = true;
+    }
+
+    /// Lets installs drop nodes that only finalized states below `height` hold. An address index
+    /// below `holds_from` stops holding states. Neither moves back.
+    pub fn retain_state_history_from(&self, height: u64, holds_from: u64) {
+        if let Ok(mut bounds) = self.state_history.lock() {
+            bounds.retain_from = bounds.retain_from.max(height);
+            bounds.holds_from = bounds.holds_from.max(holds_from);
+        }
+    }
+
+    /// Follows the address index, which reads the states above the cut it applied last.
+    pub(super) fn hold_state_history_for_index(&self, height: Option<u64>) {
+        if let Ok(mut bounds) = self.state_history.lock() {
+            bounds.index = height;
+        }
+    }
+
+    /// The oldest finalized height whose state is complete; below it nodes may be gone.
+    pub fn state_history_floor(&self) -> u64 {
+        self.state_history
+            .lock()
+            .map(|bounds| bounds.floor)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Keeps every finalized state from `height` on complete until the pin is dropped.
+    pub fn pin_state_history(&self, height: u64) -> Result<StateHistoryPin<'_>, StateHistoryError> {
+        let mut bounds = self.state_history.lock()?;
+        if height < bounds.floor {
+            return Err(StateHistoryError::Released {
+                height,
+                floor: bounds.floor,
+            });
+        }
+        *bounds.pins.entry(height).or_insert(0) += 1;
+        Ok(StateHistoryPin {
+            history: &self.state_history,
+            height,
+        })
+    }
+
+    /// The oldest state a snapshot at `locator` reads: its own and the anchors of its queued work.
+    pub fn snapshot_state_floor(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        locator: FinalizedStateLocator,
+    ) -> Result<u64, StateHistoryError> {
+        let state = self.finalized_state_at(genesis, rules, locator)?;
+        let registered = state
+            .registration_queue()?
+            .entries()
+            .iter()
+            .map(|entry| entry.registered().anchor_height())
+            .min();
+        let available = state
+            .availability_queue()?
+            .entries()
+            .iter()
+            .map(|entry| entry.descriptor().anchor_height())
+            .min();
+        let window = super::bootstrap_recovery::anchor_heights_below(rules, locator.height()).start;
+        Ok(
+            [Some(locator.height()), Some(window), registered, available]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(locator.height()),
+        )
+    }
+
+    /// The release record of the nodes a recovery rebuilt for the state below `height` that no
+    /// state above it holds, as the cut at `height` released them; the genesis nodes stay, as
+    /// they always do. `None` when nothing is left to release.
+    pub(in crate::rocks) fn rebuilt_release_record(
+        &self,
+        height: u64,
+        ids: &[Hash384],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let bounds = self.state_history.lock().ok()?;
+        let ids: Vec<Hash384> = ids
+            .iter()
+            .filter(|id| !bounds.genesis.contains(id))
+            .copied()
+            .collect();
+        (!ids.is_empty()).then(|| (height_key(RELEASED, height).to_vec(), encode_ids(&ids)))
+    }
+
+    /// The lowest height a package of the snapshot at `locator` rebuilds the anchor maps down to:
+    /// its oldest anchor, but never the genesis state, which every store holds whole.
+    pub fn anchor_change_floor_of(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        locator: FinalizedStateLocator,
+    ) -> Result<u64, StateHistoryError> {
+        let state = self.finalized_state_at(genesis, rules, locator)?;
+        let registered = state.registration_queue()?;
+        let available = state.availability_queue()?;
+        Ok(super::bootstrap_recovery::anchor_change_floor(
+            rules,
+            locator.height(),
+            registered
+                .entries()
+                .iter()
+                .map(|entry| entry.registered().anchor_height())
+                .chain(
+                    available
+                        .entries()
+                        .iter()
+                        .map(|entry| entry.descriptor().anchor_height()),
+                ),
+        ))
+    }
+
+    /// Recomputes what the local retention snapshot and unfinished exports keep. Call it without
+    /// the install lock, after anything that changes them. A snapshot checked with its stored
+    /// continuation keeps nothing.
+    pub(crate) fn refresh_retention_state_floor(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+    ) -> Result<(), StateHistoryError> {
+        let mut locators = self.incomplete_pending_snapshot_locators(genesis)?;
+        if let Some(metadata) = self.load_retention_metadata(genesis)?
+            && metadata.manifest().is_some()
+            && !self.keeps_retention_continuation(&metadata)?
+        {
+            let snapshot = metadata.checkpoint().snapshot();
+            locators.push(FinalizedStateLocator::new(
+                snapshot.height(),
+                snapshot.cut_id(),
+                snapshot.state_root(),
+            ));
+        }
+        let mut retention: Option<u64> = None;
+        for locator in locators {
+            let floor = self.snapshot_state_floor(genesis, rules, locator)?;
+            retention = Some(retention.map_or(floor, |current| current.min(floor)));
+        }
+        let mut bounds = self.state_history.lock()?;
+        if let Some(height) = retention
+            && height < bounds.floor
+        {
+            tracing::warn!(
+                height,
+                floor = bounds.floor,
+                "the local snapshot reads a state that is no longer complete"
+            );
+        }
+        bounds.retention = retention;
+        Ok(())
+    }
+}

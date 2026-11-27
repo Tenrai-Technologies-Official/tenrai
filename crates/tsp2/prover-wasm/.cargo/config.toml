@@ -1,0 +1,6 @@
+# SIMD128 carries the prover's portable SIMD; every current browser runs it. The proving thread builds
+# the circuit by deep recursion and gets the stack the native prover gives its own thread. The largest
+# proof ends at 2.7 GiB; 3.25 GiB is the memory this module can ever hold, so a proof that goes wrong
+# stops there.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128", "-C", "link-arg=-zstack-size=67108864", "-C", "link-arg=--max-memory=3489660928"]

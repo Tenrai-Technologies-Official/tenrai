@@ -1,0 +1,34 @@
+[package]
+name = "tenraid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+measurement = ["tenrai-node/measurement"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+libp2p.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tenrai-metrics = { path = "../../crates/metrics" }
+tenrai-mining = { path = "../../crates/mining" }
+tenrai-auth = { path = "../../crates/auth" }
+tenrai-primitives = { path = "../../crates/primitives" }
+tenrai-platform.workspace = true
+tenrai-transport = { path = "../../crates/transport" }
+tenrai-node = { path = "../../crates/node" }
+tenrai-traidag = { path = "../../crates/traidag" }
+tenrai-wallet = { path = "../../crates/wallet" }
+tenrai-wire = { path = "../../crates/wire" }
+
+[dev-dependencies]
+tenrai-auth = { path = "../../crates/auth" }
+tenrai-platform.workspace = true

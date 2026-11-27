@@ -1,0 +1,34 @@
+[package]
+name = "tenrai-tsp2-prover-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The TSP-2 prover for web pages: the code of the native prover, run in a browser worker"
+license = "Apache-2.0"
+
+# Like the native prover, this crate builds the stwo prover on nightly Rust in a workspace of its own;
+# the stable node workspace excludes it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tenrai-tsp2-circuits = { path = "../circuits" }
+getrandom = { version = "=0.2.17", features = ["js"] }
+# Spans above INFO are compiled out: they run in the inner loops and no page shows them.
+tracing = { version = "0.1.40", default-features = false, features = ["std", "max_level_info"] }
+wasm-bindgen = "=0.2.108"
+zeroize = { version = "=1.9.1", default-features = false }
+
+# Only the threaded build, whose target has atomics: rayon's pool on Web Workers over one shared memory.
+[target.'cfg(target_feature = "atomics")'.dependencies]
+wasm-bindgen-rayon = { version = "=1.3.0", features = ["no-bundler"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+
+[patch.crates-io]
+wasm-bindgen-shared = { path = "../../../vendor/wasm-bindgen-shared-0.2.108" }

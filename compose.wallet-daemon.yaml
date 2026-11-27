@@ -1,0 +1,49 @@
+services:
+  tenraid:
+    ports:
+      - "127.0.0.1:28703:28703/tcp"
+
+  wallet-daemon:
+    build:
+      context: .
+      target: wallet-daemon
+    network_mode: service:tenraid
+    depends_on:
+      tenraid:
+        condition: service_healthy
+        restart: true
+    command:
+      - --network
+      - mainnet
+      - daemon
+      - --file
+      - /var/lib/tenrai/wallet.vault
+      - --password-file
+      - /run/tenrai-wallet/password
+      - --service
+      - node
+      - --listen
+      - 0.0.0.0:28703
+      - --allow-remote
+      - --start-locked
+    volumes:
+      - wallet-data:/var/lib/tenrai
+      - type: bind
+        source: "${TENRAI_WALLET_PASSWORD_FILE:?Set TENRAI_WALLET_PASSWORD_FILE to the wallet password file}"
+        target: /run/tenrai-wallet/password
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 1m
+    logging:
+      driver: local
+
+volumes:
+  wallet-data:

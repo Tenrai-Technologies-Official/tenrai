@@ -1,0 +1,32 @@
+[package]
+name = "tenrai-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Browser bindings for Tenrai canonical protocol primitives"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bip39.workspace = true
+getrandom = { version = "=0.2.17", features = ["js"] }
+hex.workspace = true
+js-sys = "=0.3.85"
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasm-bindgen.workspace = true
+tenrai-auth = { path = "../auth" }
+tenrai-client-api = { path = "../client-api" }
+tenrai-multisig = { path = "../multisig" }
+tenrai-primitives = { path = "../primitives" }
+tenrai-traidag = { path = "../traidag" }
+tenrai-tsp2-verifier = { path = "../tsp2/verifier" }
+tenrai-wire = { path = "../wire" }
+zeroize.workspace = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

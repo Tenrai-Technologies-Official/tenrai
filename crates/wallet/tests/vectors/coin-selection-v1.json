@@ -1,0 +1,1246 @@
+{
+  "cases": [
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121"
+        },
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "address": "B",
+          "amount": "900000",
+          "output_index": 0,
+          "transaction_id": "232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "one address pays alone before addresses are mixed",
+      "registered": [],
+      "target": "1200000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121"
+        },
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "address": "B",
+          "amount": "900000",
+          "output_index": 0,
+          "transaction_id": "232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "addresses are mixed when none pays alone",
+      "registered": [],
+      "target": "1500000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121"
+        },
+        {
+          "address": "A",
+          "amount": "700000",
+          "output_index": 0,
+          "transaction_id": "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+        },
+        {
+          "address": "C",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "fewer inputs win between addresses that pay alone",
+      "registered": [],
+      "target": "1200000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "400000",
+          "output_index": 0,
+          "transaction_id": "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131"
+        },
+        {
+          "address": "A",
+          "amount": "400000",
+          "output_index": 0,
+          "transaction_id": "323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232"
+        },
+        {
+          "address": "A",
+          "amount": "400000",
+          "output_index": 0,
+          "transaction_id": "333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+        },
+        {
+          "address": "B",
+          "amount": "900000",
+          "output_index": 0,
+          "transaction_id": "343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434"
+        },
+        {
+          "address": "C",
+          "amount": "200000",
+          "output_index": 0,
+          "transaction_id": "353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "one address stays alone even when mixing needs fewer inputs",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+        },
+        {
+          "address": "A",
+          "amount": "3000000",
+          "output_index": 0,
+          "transaction_id": "424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242"
+        },
+        {
+          "address": "A",
+          "amount": "1200000",
+          "output_index": 0,
+          "transaction_id": "434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343"
+        },
+        {
+          "address": "A",
+          "amount": "900000",
+          "output_index": 0,
+          "transaction_id": "444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "the last input is the smallest that still pays",
+      "registered": [],
+      "target": "5500000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "1500000",
+          "output_index": 0,
+          "transaction_id": "454545454545454545454545454545454545454545454545454545454545454545454545454545454545454545454545"
+        },
+        {
+          "address": "A",
+          "amount": "1000000",
+          "output_index": 0,
+          "transaction_id": "464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "an exact coin beats a larger one",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "2000000",
+          "output_index": 0,
+          "transaction_id": "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151"
+        },
+        {
+          "address": "B",
+          "amount": "2500000",
+          "output_index": 0,
+          "transaction_id": "525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "a registered key wins when it costs no extra input",
+      "registered": [
+        "B"
+      ],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "2000000",
+          "output_index": 0,
+          "transaction_id": "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151"
+        },
+        {
+          "address": "B",
+          "amount": "2500000",
+          "output_index": 0,
+          "transaction_id": "525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "without a registered key the smaller change wins",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "800000",
+          "output_index": 0,
+          "transaction_id": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+        },
+        {
+          "address": "B",
+          "amount": "450000",
+          "output_index": 0,
+          "transaction_id": "626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262"
+        },
+        {
+          "address": "C",
+          "amount": "300000",
+          "output_index": 0,
+          "transaction_id": "636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "a registered coin is preferred as the last input",
+      "registered": [
+        "B"
+      ],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "800000",
+          "output_index": 0,
+          "transaction_id": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+        },
+        {
+          "address": "B",
+          "amount": "450000",
+          "output_index": 0,
+          "transaction_id": "626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262"
+        },
+        {
+          "address": "C",
+          "amount": "300000",
+          "output_index": 0,
+          "transaction_id": "636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "without registered coins the smallest last input wins",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "1000000",
+          "output_index": 0,
+          "transaction_id": "727272727272727272727272727272727272727272727272727272727272727272727272727272727272727272727272"
+        },
+        {
+          "address": "A",
+          "amount": "1000000",
+          "output_index": 0,
+          "transaction_id": "707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070"
+        },
+        {
+          "address": "A",
+          "amount": "1000000",
+          "output_index": 0,
+          "transaction_id": "717171717171717171717171717171717171717171717171717171717171717171717171717171717171717171717171"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "717171717171717171717171717171717171717171717171717171717171717171717171717171717171717171717171"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "equal amounts fall back to the transaction id",
+      "registered": [],
+      "target": "1500000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "500000",
+          "output_index": 10,
+          "transaction_id": "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080"
+        },
+        {
+          "address": "A",
+          "amount": "500000",
+          "output_index": 2,
+          "transaction_id": "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 2,
+            "transaction_id": "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "output indexes compare as numbers",
+      "registered": [],
+      "target": "400000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "1152921504606846976",
+          "output_index": 0,
+          "transaction_id": "818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181"
+        },
+        {
+          "address": "A",
+          "amount": "1152921504606846977",
+          "output_index": 0,
+          "transaction_id": "828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282"
+          }
+        ]
+      },
+      "limit": 8,
+      "name": "amounts above 2^53 stay exact",
+      "registered": [],
+      "target": "1152921504606846977"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191"
+        },
+        {
+          "address": "B",
+          "amount": "200000",
+          "output_index": 0,
+          "transaction_id": "929292929292929292929292929292929292929292929292929292929292929292929292929292929292929292929292"
+        }
+      ],
+      "expected": {
+        "available": "300000",
+        "error": "insufficient"
+      },
+      "limit": 8,
+      "name": "missing funds are reported with the available total",
+      "registered": [],
+      "target": "400000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8"
+        },
+        {
+          "address": "A",
+          "amount": "100000",
+          "output_index": 0,
+          "transaction_id": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9"
+        }
+      ],
+      "expected": {
+        "error": "compound-needed"
+      },
+      "limit": 5,
+      "name": "enough funds across too many inputs need a compound",
+      "registered": [],
+      "target": "600000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+        },
+        {
+          "address": "A",
+          "amount": "3000",
+          "output_index": 0,
+          "transaction_id": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+        },
+        {
+          "address": "A",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        },
+        {
+          "address": "A",
+          "amount": "9000",
+          "output_index": 0,
+          "transaction_id": "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3"
+        },
+        {
+          "address": "A",
+          "amount": "4000",
+          "output_index": 0,
+          "transaction_id": "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4"
+        },
+        {
+          "address": "A",
+          "amount": "5000",
+          "output_index": 0,
+          "transaction_id": "b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"
+        },
+        {
+          "address": "A",
+          "amount": "6000",
+          "output_index": 0,
+          "transaction_id": "b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6"
+        },
+        {
+          "address": "A",
+          "amount": "7000",
+          "output_index": 0,
+          "transaction_id": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7"
+        },
+        {
+          "address": "A",
+          "amount": "8000",
+          "output_index": 0,
+          "transaction_id": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8"
+        },
+        {
+          "address": "A",
+          "amount": "10000",
+          "output_index": 0,
+          "transaction_id": "b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "an address with more outputs than one transaction spends adds its smallest",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+        },
+        {
+          "address": "A",
+          "amount": "500",
+          "output_index": 0,
+          "transaction_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+        },
+        {
+          "address": "A",
+          "amount": "1000",
+          "output_index": 0,
+          "transaction_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+        },
+        {
+          "address": "A",
+          "amount": "1001",
+          "output_index": 0,
+          "transaction_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+        },
+        {
+          "address": "A",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+        },
+        {
+          "address": "A",
+          "amount": "3000",
+          "output_index": 0,
+          "transaction_id": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5"
+        },
+        {
+          "address": "A",
+          "amount": "4000",
+          "output_index": 0,
+          "transaction_id": "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6"
+        },
+        {
+          "address": "A",
+          "amount": "5000",
+          "output_index": 0,
+          "transaction_id": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7"
+        },
+        {
+          "address": "A",
+          "amount": "6000",
+          "output_index": 0,
+          "transaction_id": "c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8"
+        },
+        {
+          "address": "A",
+          "amount": "7000",
+          "output_index": 0,
+          "transaction_id": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "an output must be worth more than the fee it adds",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+        },
+        {
+          "address": "A",
+          "amount": "300",
+          "output_index": 0,
+          "transaction_id": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+        },
+        {
+          "address": "A",
+          "amount": "400",
+          "output_index": 0,
+          "transaction_id": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+        },
+        {
+          "address": "A",
+          "amount": "401",
+          "output_index": 0,
+          "transaction_id": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
+        },
+        {
+          "address": "A",
+          "amount": "500",
+          "output_index": 0,
+          "transaction_id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+        },
+        {
+          "address": "A",
+          "amount": "600",
+          "output_index": 0,
+          "transaction_id": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5"
+        },
+        {
+          "address": "A",
+          "amount": "700",
+          "output_index": 0,
+          "transaction_id": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6"
+        },
+        {
+          "address": "A",
+          "amount": "800",
+          "output_index": 0,
+          "transaction_id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7"
+        },
+        {
+          "address": "A",
+          "amount": "900",
+          "output_index": 0,
+          "transaction_id": "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8"
+        },
+        {
+          "address": "A",
+          "amount": "950",
+          "output_index": 0,
+          "transaction_id": "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "a registered key lowers what an output must be worth",
+      "registered": [
+        "A"
+      ],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0"
+        },
+        {
+          "address": "A",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+        },
+        {
+          "address": "A",
+          "amount": "3000",
+          "output_index": 0,
+          "transaction_id": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"
+        },
+        {
+          "address": "A",
+          "amount": "4000",
+          "output_index": 0,
+          "transaction_id": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+        },
+        {
+          "address": "A",
+          "amount": "5000",
+          "output_index": 0,
+          "transaction_id": "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
+        },
+        {
+          "address": "A",
+          "amount": "6000",
+          "output_index": 0,
+          "transaction_id": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+        },
+        {
+          "address": "A",
+          "amount": "7000",
+          "output_index": 0,
+          "transaction_id": "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6"
+        },
+        {
+          "address": "A",
+          "amount": "8000",
+          "output_index": 0,
+          "transaction_id": "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "an address one transaction can empty is left alone",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+        },
+        {
+          "address": "A",
+          "amount": "10000",
+          "output_index": 0,
+          "transaction_id": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+        },
+        {
+          "address": "A",
+          "amount": "11000",
+          "output_index": 0,
+          "transaction_id": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+        },
+        {
+          "address": "A",
+          "amount": "12000",
+          "output_index": 0,
+          "transaction_id": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+        },
+        {
+          "address": "A",
+          "amount": "13000",
+          "output_index": 0,
+          "transaction_id": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4"
+        },
+        {
+          "address": "A",
+          "amount": "14000",
+          "output_index": 0,
+          "transaction_id": "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5"
+        },
+        {
+          "address": "A",
+          "amount": "15000",
+          "output_index": 0,
+          "transaction_id": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+        },
+        {
+          "address": "A",
+          "amount": "16000",
+          "output_index": 0,
+          "transaction_id": "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7"
+        },
+        {
+          "address": "A",
+          "amount": "17000",
+          "output_index": 0,
+          "transaction_id": "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8"
+        },
+        {
+          "address": "B",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9"
+        },
+        {
+          "address": "B",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "other addresses are not drawn in",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "5000000",
+          "output_index": 0,
+          "transaction_id": "101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010"
+        },
+        {
+          "address": "A",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "address": "A",
+          "amount": "3000",
+          "output_index": 0,
+          "transaction_id": "121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212"
+        },
+        {
+          "address": "A",
+          "amount": "4000",
+          "output_index": 0,
+          "transaction_id": "131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313"
+        },
+        {
+          "address": "A",
+          "amount": "5000",
+          "output_index": 0,
+          "transaction_id": "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212121212"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 3,
+      "name": "the input limit bounds what is added",
+      "registered": [],
+      "target": "1000000"
+    },
+    {
+      "coins": [
+        {
+          "address": "A",
+          "amount": "600000",
+          "output_index": 0,
+          "transaction_id": "181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818"
+        },
+        {
+          "address": "B",
+          "amount": "600000",
+          "output_index": 0,
+          "transaction_id": "191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919"
+        },
+        {
+          "address": "A",
+          "amount": "2000",
+          "output_index": 0,
+          "transaction_id": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+        },
+        {
+          "address": "A",
+          "amount": "3000",
+          "output_index": 0,
+          "transaction_id": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+        },
+        {
+          "address": "A",
+          "amount": "4000",
+          "output_index": 0,
+          "transaction_id": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+        },
+        {
+          "address": "A",
+          "amount": "5000",
+          "output_index": 0,
+          "transaction_id": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+        },
+        {
+          "address": "B",
+          "amount": "2500",
+          "output_index": 0,
+          "transaction_id": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+        },
+        {
+          "address": "B",
+          "amount": "3500",
+          "output_index": 0,
+          "transaction_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+        },
+        {
+          "address": "B",
+          "amount": "4500",
+          "output_index": 0,
+          "transaction_id": "202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020"
+        },
+        {
+          "address": "B",
+          "amount": "5500",
+          "output_index": 0,
+          "transaction_id": "282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828"
+        },
+        {
+          "address": "B",
+          "amount": "6500",
+          "output_index": 0,
+          "transaction_id": "292929292929292929292929292929292929292929292929292929292929292929292929292929292929292929292929"
+        }
+      ],
+      "expected": {
+        "selected": [
+          {
+            "output_index": 0,
+            "transaction_id": "181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+          },
+          {
+            "output_index": 0,
+            "transaction_id": "202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020"
+          }
+        ]
+      },
+      "fill": {
+        "inline": "1000",
+        "referenced": "400"
+      },
+      "limit": 8,
+      "name": "a payment from several addresses takes small outputs of each",
+      "registered": [],
+      "target": "1000000"
+    }
+  ],
+  "version": 1
+}

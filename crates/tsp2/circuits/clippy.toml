@@ -1,0 +1,3 @@
+# Gadgets take their wires one by one; tests list their mutations as boxed closures.
+too-many-arguments-threshold = 13
+type-complexity-threshold = 500

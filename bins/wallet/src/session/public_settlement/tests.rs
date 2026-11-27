@@ -1,0 +1,381 @@
+use super::*;
+pub(crate) mod fixture;
+pub(crate) mod harness;
+use fixture::{Proofs, input};
+use harness::Harness;
+fn intent() -> crate::transfer::PublicIntent {
+    let signer = tenrai_auth::MlDsa65KeygenSeed::from_bytes([41; 32]);
+    let address =
+        tenrai_primitives::Address::new(SpendLock::for_mldsa65(signer.public_key().as_bytes()))
+            .to_text(AddressNetwork::Development);
+    crate::transfer::PublicIntent::send(
+        AddressNetwork::Development,
+        &address,
+        "0.9",
+        "0.2",
+        &[],
+        false,
+        false,
+    )
+    .unwrap()
+}
+#[tokio::test]
+async fn malformed_or_vanished_plaintext_outbox_cannot_erase_sealed_public_holds() {
+    let source = Proofs::new(9, |sent| vec![input(sent, 0), input(sent, 1)]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    std::fs::write(&session.outbox_path, b"untrusted broken advisory cache").unwrap();
+    drop(session);
+    let mut restored = harness.session().await;
+    assert_eq!(restored.waiting().count(), 1);
+    assert_eq!(restored.reserved().len(), 2);
+    let closed = restored.settle_public(Some(&operation)).await.unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].1, Settlement::Expired);
+    assert!(restored.reserved().is_empty());
+    assert!(
+        restored
+            .with_public_journal(|journal| journal.public_pending())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn certified_unknown_retains_the_request_identity_and_never_posts_or_replans_its_original() {
+    let source = Proofs::new(9, |sent| vec![input(sent, 0)]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some("original"), intent(), None)
+        .unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    let done = session.settle_public(Some(&operation)).await.unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].1, Settlement::Unknown);
+    assert!(session.reserved().is_empty());
+    session.tip = 0; // An adversarial/stale locator must not resurrect a cryptographically closed artifact.
+    let error = crate::transfer::earlier(&mut session, Some("original"), &operation)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::transfer::OutcomeUnknown>()
+            .is_some()
+    );
+    assert_eq!(harness.posts(), 0);
+    assert!(
+        session
+            .public_request_recovery("original")
+            .unwrap()
+            .is_some()
+    );
+}
+#[tokio::test]
+async fn changed_payment_intent_or_recovery_only_absence_never_leaves_a_post() {
+    let source = Proofs::new(9, |_| vec![]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let _operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some("same"), intent(), None)
+        .unwrap();
+    assert!(
+        session
+            .begin_public_request(
+                Some("same"),
+                crate::transfer::PublicIntent::burn("2", "minimum").unwrap(),
+                None
+            )
+            .is_err()
+    );
+    drop(session);
+    let mut session = harness.session().await;
+    let identity = session.public_archive_identity().unwrap();
+    let scope = crate::journal::RequestScope::from_fields(
+        Some("missing"),
+        Some(identity),
+        Some(0),
+        Some(session.chain_id().to_hex()),
+        Some(true),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        session
+            .begin_public_request(Some("missing"), intent(), Some(&scope))
+            .is_err()
+    );
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn a_real_operation_lease_prevents_a_second_native_sender() {
+    let source = Proofs::new(9, |_| vec![]);
+    let harness = Harness::new(source).await;
+    let _first = OperationLock::acquire(&harness.vault).unwrap();
+    assert!(OperationLock::acquire(&harness.vault).is_err());
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_sealed_original_blob_refuses_recovery_and_preserves_existing_holds() {
+    let source = Proofs::new(9, |_| vec![]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some("original"), intent(), None)
+        .unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    let (db, _) = session
+        .with_public_journal(|journal| Ok(journal.fixture_paths()))
+        .unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        connection
+            .execute("DELETE FROM private_artifacts", [])
+            .unwrap(),
+        1
+    );
+    drop(connection);
+    assert!(session.public_request_recovery("original").is_err());
+    assert_eq!(session.reserved().len(), 2);
+    assert!(
+        crate::transfer::earlier(&mut session, Some("original"), &operation)
+            .await
+            .is_err()
+    );
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn operational_database_rollback_is_detected_before_recovery_or_another_post() {
+    let source = Proofs::new(9, |_| vec![]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session.public_archive_identity().unwrap();
+    let (db, _) = session
+        .with_public_journal(|journal| Ok(journal.fixture_paths()))
+        .unwrap();
+    let previous = std::fs::read(&db).unwrap();
+    session
+        .begin_public_request(Some("original"), intent(), None)
+        .unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    std::fs::write(&db, previous).unwrap();
+    assert!(session.public_request_recovery("original").is_err());
+    assert_eq!(session.reserved().len(), 2);
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn thin_finalized_and_unused_receipts_survive_reopen_without_original_wire_or_another_post() {
+    use crate::private_pending::PublicRecovery;
+    for finalized in [false, true] {
+        let source = Proofs::new(9, |sent| {
+            if finalized {
+                vec![fixture::output(sent, 0)]
+            } else {
+                vec![input(sent, 0), input(sent, 1)]
+            }
+        });
+        let harness = Harness::new(source).await;
+        let mut session = harness.session().await;
+        let operation = OperationLock::acquire(&harness.vault).unwrap();
+        session
+            .begin_public_request(Some("original"), intent(), None)
+            .unwrap();
+        session
+            .remember(vec![harness.source.sent.clone()], &operation)
+            .unwrap();
+        let done = session.settle_public(Some(&operation)).await.unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done[0].1,
+            if finalized {
+                Settlement::Finalized
+            } else {
+                Settlement::Expired
+            }
+        );
+        let (db, _) = session
+            .with_public_journal(|journal| Ok(journal.fixture_paths()))
+            .unwrap();
+        let connection = rusqlite::Connection::open(db).unwrap();
+        let blobs: i64 = connection
+            .query_row("SELECT COUNT(*) FROM private_artifacts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            blobs, 0,
+            "known terminal originals are compacted atomically"
+        );
+        drop(connection);
+        drop(session);
+        let mut restored = harness.session().await;
+        assert!(restored.reserved().is_empty());
+        restored
+            .begin_public_request(Some("original"), intent(), None)
+            .unwrap();
+        let originals = restored
+            .public_request_recovery("original")
+            .unwrap()
+            .unwrap();
+        let PublicRecovery::Closed(receipt) = &originals[0] else {
+            panic!("thin terminal receipt expected")
+        };
+        receipt.matches(&harness.source.sent).unwrap();
+        assert!(
+            restored
+                .with_public_journal(|journal| journal.public_original(receipt))
+                .unwrap()
+                .is_none()
+        );
+        let recovered = crate::transfer::earlier(&mut restored, Some("original"), &operation).await;
+        if finalized {
+            let docs = recovered.unwrap().unwrap();
+            assert_eq!(docs.len(), 1);
+            let value = serde_json::to_value(&docs[0]).unwrap();
+            assert_eq!(
+                value["transaction"],
+                harness.source.sent.transaction_id.to_hex()
+            );
+            assert_eq!(value["outcome"], "finalized");
+        } else {
+            assert!(
+                recovered
+                    .unwrap_err()
+                    .downcast_ref::<crate::transfer::RequestExpiredUnused>()
+                    .is_some()
+            );
+        }
+        assert_eq!(harness.posts(), 0);
+    }
+}
+#[tokio::test]
+async fn unknown_keeps_forensic_original_and_authenticated_floor_blocks_a_stale_public_cache() {
+    let source = Proofs::new(9, |sent| vec![input(sent, 0)]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some("original"), intent(), None)
+        .unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    assert_eq!(
+        session.settle_public(Some(&operation)).await.unwrap()[0].1,
+        Settlement::Unknown
+    );
+    let receipt = session
+        .public_closed(&harness.source.sent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session
+            .with_public_journal(|journal| journal.public_original(&receipt))
+            .unwrap(),
+        Some(harness.source.sent.clone())
+    );
+    assert_eq!(
+        session
+            .with_public_journal(|journal| journal.public_spend_floor())
+            .unwrap(),
+        9
+    );
+    drop(session);
+    harness.switch_source(Proofs::new(5, |_| vec![]));
+    let stale = harness.session().await;
+    assert_eq!(stale.account.indexed_height(), 5);
+    assert_eq!(stale.public_spend_floor, 9);
+    assert!(stale.ensure_public_coins_current().is_err());
+    assert!(stale.spendable().is_err());
+    assert!(stale.coin_source().is_err());
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn only_preparatory_compounds_cannot_be_reported_as_a_primary_payment_or_replanned() {
+    let source = Proofs::new(9, |_| vec![]);
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some("original"), intent(), None)
+        .unwrap();
+    let mut compound = harness.source.sent.clone();
+    compound.kind = "compound".into();
+    session.remember(vec![compound], &operation).unwrap();
+    let error = crate::transfer::earlier(&mut session, Some("original"), &operation)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::transfer::OutcomeUnknown>()
+            .is_some()
+    );
+    assert_eq!(session.reserved().len(), 2);
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
+async fn a_genuine_same_height_quorum_conflict_is_durable_across_a_new_native_session() {
+    let first = Proofs::new(9, |sent| vec![input(sent, 0)]);
+    let harness = Harness::new(first).await;
+    let mut session = harness.session().await;
+    let block = Hash384([77; 48]).to_hex();
+    let lock = hex::encode(SpendLock::key_mldsa65([9; 40]).unwrap().as_bytes());
+    session
+        .work_reward_evidence(&block, Some(&lock), None, 0)
+        .await
+        .unwrap();
+    harness.switch_source(Proofs::new(9, |sent| vec![input(sent, 1)]));
+    assert!(
+        session
+            .work_reward_evidence(&block, Some(&lock), None, 0)
+            .await
+            .is_err()
+    );
+    assert!(session.ensure_private_journal_ready().is_err());
+    drop(session);
+    assert!(
+        harness.try_session().await.is_err(),
+        "a new endpoint/session must not erase a genuine recorded fork"
+    );
+    assert_eq!(harness.posts(), 0);
+}
+
+mod registration_conflict;
+
+#[tokio::test]
+async fn a_slow_inventory_cohort_does_not_pin_financial_closure_to_an_old_point_root() {
+    let harness = Harness::new(Proofs::new(2, |sent| vec![input(sent, 0), input(sent, 1)])).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    harness.switch_source(Proofs::new(9, |sent| vec![input(sent, 0)]));
+    let closed = session.settle_public(Some(&operation)).await.unwrap();
+    assert_eq!(closed[0].1, Settlement::Unknown);
+    assert_eq!(session.account.indexed_height(), 2);
+    assert!(session.reserved().is_empty());
+    assert_eq!(session.public_spend_floor, 9);
+    assert!(session.ensure_public_coins_current().is_err());
+    assert_eq!(harness.posts(), 0);
+}
+
+mod selected_inputs;
+
+mod quotes;

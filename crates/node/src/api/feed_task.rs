@@ -1,0 +1,357 @@
+use super::{
+    block_routes::stored_summary,
+    feed::{Feed, now_millis},
+    live::{self, saturating_u32},
+    pending::{PendingTracker, finalized_outcomes, removal},
+    snapshot,
+};
+use crate::chain::{
+    bootstrap::ChainStore,
+    events::NodeEvent,
+    follow::RawWorkPayload,
+    transaction_status::{finalized_status, finalized_status_from_store},
+};
+use crate::p2p::host::NodeHost;
+use std::{sync::Arc, time::Duration};
+use tenrai_client_api::{
+    AtomAmount, BlockSummary, CutFinalizedEvent, CutSummary, Hash384Hex, MempoolInfo, MinerTag,
+    SocketEvent, SyncStatus, TransactionLifecycle, TransactionSummary, WorkTally,
+};
+use tenrai_primitives::{Address, Hash384};
+use tenrai_traidag::{FinalizedAnchorDescriptor, miner_tag};
+use tokio::{
+    sync::broadcast::{self, error::RecvError},
+    time::{MissedTickBehavior, interval},
+};
+
+const BACKFILL_CUTS: u64 = 32;
+const TRANSACTIONS_PER_CUT: usize = 256;
+const TICK: Duration = Duration::from_secs(1);
+const PENDING_TICK: Duration = Duration::from_millis(50);
+
+pub(crate) async fn run(node: NodeHost, feed: Arc<Feed>) {
+    let Some(mut cuts) = subscribe(&node) else {
+        tracing::warn!("node API could not subscribe to finalized cuts");
+        return;
+    };
+    let Ok(chain) = node.chain_store() else {
+        tracing::warn!("node API could not open the chain store");
+        return;
+    };
+    let mut work = node.subscribe_work();
+    let mut transactions = node.subscribe_transactions();
+    refresh(&node, &feed).await;
+    backfill(&node, &feed).await;
+
+    let mut tick = interval(TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending_tick = interval(PENDING_TICK);
+    pending_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending = PendingTracker::default();
+    let mut last_sync = None;
+    let mut last_mempool = None;
+    loop {
+        tokio::select! {
+            event = cuts.recv() => match event {
+                Ok(NodeEvent::CutFinalized(event)) => {
+                    let height = event.cut.height;
+                    on_cut(&node, &chain, &feed, event).await;
+                    settle_pending(&node, &chain, &feed, &mut pending, height).await;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {
+                    refresh(&node, &feed).await;
+                    count_work(&node, &feed).await;
+                }
+                Err(RecvError::Closed) => return,
+            },
+            raw = work.recv() => match raw {
+                Ok(raw) => on_block(&feed, &raw),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            id = transactions.recv() => match id {
+                Ok(id) => {
+                    on_transaction(&feed, id);
+                    if feed.wants_pending() {
+                        pending.queue(id);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            _ = tick.tick() => on_tick(&node, &feed, &mut last_sync, &mut last_mempool),
+            _ = pending_tick.tick() => pending.scan(&node, &feed),
+        }
+    }
+}
+
+fn subscribe(node: &NodeHost) -> Option<broadcast::Receiver<NodeEvent>> {
+    let shared = node.shared_engine();
+    let engine = shared.read().ok()?;
+    engine.subscribe_events().ok().map(|(_, events)| events)
+}
+
+fn chain_and_anchor(node: &NodeHost) -> Option<(ChainStore, Option<FinalizedAnchorDescriptor>)> {
+    let shared = node.shared_engine();
+    let engine = shared.read().ok()?;
+    Some((engine.chain().clone(), engine.work_anchor()))
+}
+
+async fn refresh(node: &NodeHost, feed: &Arc<Feed>) {
+    let node = node.clone();
+    let feed = Arc::clone(feed);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some((chain, anchor)) = chain_and_anchor(&node) else {
+            return;
+        };
+        match snapshot::build(&chain, anchor) {
+            Ok(snapshot) => feed.store_snapshot(snapshot),
+            Err(error) => tracing::warn!(%error, "node API could not rebuild its chain snapshot"),
+        }
+    })
+    .await;
+}
+
+async fn backfill(node: &NodeHost, feed: &Arc<Feed>) {
+    let node = node.clone();
+    let feed = Arc::clone(feed);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some((chain, _)) = chain_and_anchor(&node) else {
+            return;
+        };
+        let Ok(head) = chain.finalized_head() else {
+            return;
+        };
+        feed.replace_work(stored_work(&chain, head.height()));
+        let first = head
+            .height()
+            .saturating_sub(BACKFILL_CUTS.saturating_sub(1))
+            .max(1);
+        for summary in (first..=head.height()).filter_map(|height| stored_summary(&chain, height)) {
+            feed.push_cut(summary);
+        }
+    })
+    .await;
+}
+
+/// After missed cuts the tally has a gap, so it is read again from storage.
+async fn count_work(node: &NodeHost, feed: &Arc<Feed>) {
+    let node = node.clone();
+    let feed = Arc::clone(feed);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some((chain, _)) = chain_and_anchor(&node) else {
+            return;
+        };
+        if let Ok(head) = chain.finalized_head() {
+            feed.replace_work(stored_work(&chain, head.height()));
+        }
+    })
+    .await;
+}
+
+fn stored_work(chain: &ChainStore, newest: u64) -> WorkTally {
+    WorkTally::from_newest((1..=newest).rev().map_while(|height| {
+        chain
+            .store()
+            .historical_cut(chain.genesis(), chain.rules(), height)
+            .ok()
+            .flatten()
+            .map(|cut| (height, saturating_u32(cut.registrations.len())))
+    }))
+}
+
+/// Stored commit time, so it survives a restart.
+async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: CutFinalizedEvent) {
+    let now = now_millis();
+    feed.with_meter(|meter| meter.record_cut(now, event.registered_work, event.executed_work));
+    let (store, height) = (chain.clone(), event.cut.height);
+    let committed = tokio::task::spawn_blocking(move || {
+        store
+            .store()
+            .cut_summary(height)
+            .ok()
+            .flatten()
+            .map(|summary| summary.finalized_at_millis())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(now);
+    let rewards = event.rewards.iter().fold(0_u128, |total, reward| {
+        total.saturating_add(reward.amount.atoms())
+    });
+    let summary = CutSummary {
+        cut: event.cut,
+        registered_blocks: event.registered_work,
+        executed_blocks: event.executed_work,
+        rewards: Some(AtomAmount::new(rewards)),
+        stake_rewards: event.stake_rewards,
+        finalized_at_millis: Some(committed),
+    };
+    feed.push_cut(summary.clone());
+    feed.push_rewards(event.cut.height, event.rewards);
+    refresh(node, feed).await;
+    feed.publish(SocketEvent::CutFinalized(summary));
+    record_finalized(node, feed, event.cut.height, committed).await;
+}
+
+async fn settle_pending(
+    node: &NodeHost,
+    chain: &ChainStore,
+    feed: &Arc<Feed>,
+    pending: &mut PendingTracker,
+    height: u64,
+) {
+    if pending.is_idle() {
+        return;
+    }
+    let reader = node.clone();
+    let finalized = tokio::task::spawn_blocking(move || {
+        chain_and_anchor(&reader)
+            .map_or_else(Vec::new, |(chain, _)| finalized_outcomes(&chain, height))
+    })
+    .await
+    .unwrap_or_default();
+    let unresolved = pending.settle(node, feed, &finalized);
+    if unresolved.is_empty() {
+        return;
+    }
+    let store = chain.clone();
+    let to_lookup = unresolved.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        to_lookup
+            .into_iter()
+            .map(|transaction_id| {
+                finalized_status_from_store(&store, transaction_id).map(|status| {
+                    let outcome = status
+                        .as_ref()
+                        .and_then(removal)
+                        .map(|(reason, height)| (transaction_id, reason, height));
+                    (transaction_id, outcome)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await;
+    match checked {
+        Ok(Ok(outcomes)) => pending.settle_durable(node, feed, outcomes),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "node API could not read a finalized transaction status");
+            pending.retry(unresolved);
+        }
+        Err(_) => pending.retry(unresolved),
+    }
+}
+
+async fn record_finalized(node: &NodeHost, feed: &Arc<Feed>, height: u64, now: u64) {
+    let node = node.clone();
+    let feed = Arc::clone(feed);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some((chain, _)) = chain_and_anchor(&node) else {
+            return;
+        };
+        let Ok(funding) = chain
+            .store()
+            .private_funding_at_height(height, chain.rules())
+        else {
+            return;
+        };
+        for facts in funding {
+            feed.push_transaction(TransactionSummary {
+                transaction_id: Hash384Hex::new(facts.transaction().body().transaction_id()),
+                lifecycle: tenrai_client_api::TransactionLifecycle::Finalized,
+                failure: None,
+                finalized_height: Some(height),
+                block_id: None,
+                seen_at_millis: now,
+            });
+        }
+        let mut after = None;
+        loop {
+            let Ok(page) = chain.store().finalized_transaction_locations_at_height(
+                height,
+                after,
+                TRANSACTIONS_PER_CUT,
+            ) else {
+                return;
+            };
+            for record in page.records() {
+                let status = finalized_status(*record, None);
+                feed.push_transaction(TransactionSummary {
+                    transaction_id: status.transaction_id,
+                    lifecycle: status.lifecycle,
+                    failure: status.failure,
+                    finalized_height: Some(height),
+                    block_id: Some(Hash384Hex::new(record.location().work_id())),
+                    seen_at_millis: now,
+                });
+            }
+            match page.next_after() {
+                Some(next) => after = Some(next),
+                None => return,
+            }
+        }
+    })
+    .await;
+}
+
+fn on_block(feed: &Feed, raw: &RawWorkPayload) {
+    let now = now_millis();
+    feed.with_meter(|meter| meter.record_received(now));
+    let summary = BlockSummary {
+        block_id: Hash384Hex::new(raw.header.block_id()),
+        parents: raw
+            .body
+            .parents()
+            .ids()
+            .iter()
+            .copied()
+            .map(Hash384Hex::new)
+            .collect(),
+        transactions: live::saturating_u32(raw.body.transactions().len()),
+        reward_address: Address::new(raw.header.reward_lock()).to_text(feed.address_network()),
+        miner_tag: miner_tag(&raw.header.extranonce()).and_then(|tag| MinerTag::new(tag).ok()),
+        seen_at_millis: now,
+    };
+    feed.push_block(summary.clone());
+    feed.publish(SocketEvent::BlockAccepted(summary));
+}
+
+fn on_transaction(feed: &Feed, id: Hash384) {
+    let now = now_millis();
+    feed.with_meter(|meter| meter.record_transaction(now));
+    feed.push_transaction(TransactionSummary {
+        transaction_id: Hash384Hex::new(id),
+        lifecycle: TransactionLifecycle::Processing,
+        failure: None,
+        finalized_height: None,
+        block_id: None,
+        seen_at_millis: now,
+    });
+}
+
+fn on_tick(
+    node: &NodeHost,
+    feed: &Feed,
+    last_sync: &mut Option<SyncStatus>,
+    last_mempool: &mut Option<MempoolInfo>,
+) {
+    feed.publish(SocketEvent::Rates(feed.rates()));
+    if let Some(snapshot) = feed.snapshot() {
+        let sync = live::sync_status(node, snapshot.head.height());
+        if last_sync.as_ref() != Some(&sync) {
+            *last_sync = Some(sync.clone());
+            feed.publish(SocketEvent::Sync(sync));
+        }
+    }
+    let shared = node.shared_engine();
+    let info = match shared.try_read() {
+        Ok(engine) => live::mempool_info(&engine),
+        Err(_) => return,
+    };
+    if last_mempool.as_ref() != Some(&info) {
+        *last_mempool = Some(info.clone());
+        feed.publish(SocketEvent::Mempool(info));
+    }
+}

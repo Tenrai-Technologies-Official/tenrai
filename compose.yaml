@@ -1,0 +1,43 @@
+name: tenrai-node
+
+services:
+  tenraid:
+    build:
+      context: .
+      target: tenraid
+    command:
+      - --no-color
+      - run
+      - --network
+      - mainnet
+      - --data-dir
+      - /var/lib/tenrai/mainnet
+      - --storage-mode
+      - "${TENRAI_STORAGE_MODE:-full}"
+      - --tenq-threads
+      - "${TENRAI_TENQ_THREADS:-4}"
+    ports:
+      - "28700:28700/tcp"
+      - "28700:28700/udp"
+    volumes:
+      - node-data:/var/lib/tenrai
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 10m
+    restart: on-failure
+    logging:
+      driver: local
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://127.0.0.1:28701/health]
+      interval: 30s
+      timeout: 5s
+      start_period: 3m
+      retries: 3
+
+volumes:
+  node-data:

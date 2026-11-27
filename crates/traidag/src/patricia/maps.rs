@@ -1,0 +1,76 @@
+use super::PatriciaConfig;
+use crate::block_status::{BLOCK_STATUS_MAP_DOMAIN, BLOCK_STATUS_RECORD_BYTES};
+use crate::key_registry::{KEY_REGISTRY_MAP_DOMAIN, KEY_REGISTRY_RECORD_BYTES};
+use crate::pos::{
+    ATTENDANCE_STATE_MAP_DOMAIN, EPOCH_STATE_MAP_DOMAIN, MAX_ATTENDANCE_STATE_RECORD_BYTES,
+    MAX_EPOCH_SNAPSHOT_RECORD_BYTES, STAKE_POSITION_RECORD_BYTES, STAKE_STATE_MAP_DOMAIN,
+    VALIDATOR_POSITION_INDEX_MAP_DOMAIN, VALIDATOR_POSITION_INDEX_VALUE_BYTES,
+    VALIDATOR_RECORD_BYTES, VALIDATOR_REGISTRY_MAP_DOMAIN,
+};
+use crate::settlement::{
+    ANCHOR_SETTLEMENT_RECORD_BYTES, SETTLEMENT_ANCHOR_MAP_DOMAIN,
+    SETTLEMENT_SLASH_FORFEITURE_MAP_DOMAIN, SETTLEMENT_STAKE_POOL_MAP_DOMAIN,
+    SLASH_FORFEITURE_RECORD_BYTES, STAKE_POOL_RECORD_BYTES,
+};
+use crate::utxo_schema::{UTXO_MAP_DOMAIN, UTXO_RECORD_BYTES};
+
+const fn config(domain: &'static [u8], record_bytes: usize) -> PatriciaConfig {
+    assert!(record_bytes <= u32::MAX as usize);
+    PatriciaConfig::new(domain, record_bytes as u32)
+}
+
+pub const UTXO_MAP: PatriciaConfig = config(UTXO_MAP_DOMAIN, UTXO_RECORD_BYTES);
+pub const BLOCK_STATUS_MAP: PatriciaConfig =
+    config(BLOCK_STATUS_MAP_DOMAIN, BLOCK_STATUS_RECORD_BYTES);
+pub const KEY_REGISTRY_MAP: PatriciaConfig =
+    config(KEY_REGISTRY_MAP_DOMAIN, KEY_REGISTRY_RECORD_BYTES);
+pub const VALIDATOR_REGISTRY_MAP: PatriciaConfig =
+    config(VALIDATOR_REGISTRY_MAP_DOMAIN, VALIDATOR_RECORD_BYTES);
+pub const STAKE_STATE_MAP: PatriciaConfig =
+    config(STAKE_STATE_MAP_DOMAIN, STAKE_POSITION_RECORD_BYTES);
+pub const VALIDATOR_POSITION_INDEX_MAP: PatriciaConfig = config(
+    VALIDATOR_POSITION_INDEX_MAP_DOMAIN,
+    VALIDATOR_POSITION_INDEX_VALUE_BYTES,
+);
+pub const EPOCH_STATE_MAP: PatriciaConfig =
+    config(EPOCH_STATE_MAP_DOMAIN, MAX_EPOCH_SNAPSHOT_RECORD_BYTES);
+pub const ATTENDANCE_STATE_MAP: PatriciaConfig = config(
+    ATTENDANCE_STATE_MAP_DOMAIN,
+    MAX_ATTENDANCE_STATE_RECORD_BYTES,
+);
+pub const SETTLEMENT_ANCHOR_MAP: PatriciaConfig =
+    config(SETTLEMENT_ANCHOR_MAP_DOMAIN, ANCHOR_SETTLEMENT_RECORD_BYTES);
+pub const SETTLEMENT_STAKE_POOL_MAP: PatriciaConfig =
+    config(SETTLEMENT_STAKE_POOL_MAP_DOMAIN, STAKE_POOL_RECORD_BYTES);
+pub const SETTLEMENT_SLASH_FORFEITURE_MAP: PatriciaConfig = config(
+    SETTLEMENT_SLASH_FORFEITURE_MAP_DOMAIN,
+    SLASH_FORFEITURE_RECORD_BYTES,
+);
+
+pub const CONSENSUS_MAPS: [PatriciaConfig; 11] = [
+    UTXO_MAP,
+    BLOCK_STATUS_MAP,
+    KEY_REGISTRY_MAP,
+    VALIDATOR_REGISTRY_MAP,
+    STAKE_STATE_MAP,
+    VALIDATOR_POSITION_INDEX_MAP,
+    EPOCH_STATE_MAP,
+    ATTENDANCE_STATE_MAP,
+    SETTLEMENT_ANCHOR_MAP,
+    SETTLEMENT_STAKE_POOL_MAP,
+    SETTLEMENT_SLASH_FORFEITURE_MAP,
+];
+
+const _: () = {
+    assert!(UTXO_MAP.max_value_bytes() == 118);
+    assert!(BLOCK_STATUS_MAP.max_value_bytes() == 145);
+    assert!(KEY_REGISTRY_MAP.max_value_bytes() == 1_952);
+    assert!(VALIDATOR_REGISTRY_MAP.max_value_bytes() == 7_678);
+    assert!(STAKE_STATE_MAP.max_value_bytes() == 238);
+    assert!(VALIDATOR_POSITION_INDEX_MAP.max_value_bytes() == 48);
+    assert!(EPOCH_STATE_MAP.max_value_bytes() == 415);
+    assert!(ATTENDANCE_STATE_MAP.max_value_bytes() == 3_187);
+    assert!(SETTLEMENT_ANCHOR_MAP.max_value_bytes() == 263);
+    assert!(SETTLEMENT_STAKE_POOL_MAP.max_value_bytes() == 123);
+    assert!(SETTLEMENT_SLASH_FORFEITURE_MAP.max_value_bytes() == 238);
+};

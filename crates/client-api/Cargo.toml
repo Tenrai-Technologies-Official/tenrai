@@ -1,0 +1,16 @@
+[package]
+name = "tenrai-client-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Versioned public client schemas for Tenrai nodes"
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tenrai-auth = { path = "../auth" }
+tenrai-primitives = { path = "../primitives" }
+tenrai-wire = { path = "../wire" }

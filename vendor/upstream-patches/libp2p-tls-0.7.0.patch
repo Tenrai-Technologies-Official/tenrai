@@ -1,0 +1,74 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -43,10 +43,17 @@
+     keypair: &Keypair,
+     remote_peer_id: Option<PeerId>,
+ ) -> Result<rustls::ClientConfig, certificate::GenError> {
+-    let (certificate, private_key) = certificate::generate(keypair)?;
+-
+     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+     provider.cipher_suites = verifier::CIPHERSUITES.to_vec();
++    make_client_config_with_provider(keypair, remote_peer_id, provider)
++}
++
++pub fn make_client_config_with_provider(
++    keypair: &Keypair,
++    remote_peer_id: Option<PeerId>,
++    provider: rustls::crypto::CryptoProvider,
++) -> Result<rustls::ClientConfig, certificate::GenError> {
++    let (certificate, private_key) = certificate::generate(keypair)?;
+ 
+     let cert_resolver = Arc::new(
+         AlwaysResolvesCert::new(certificate, &private_key)
+@@ -71,10 +78,16 @@
+ pub fn make_server_config(
+     keypair: &Keypair,
+ ) -> Result<rustls::ServerConfig, certificate::GenError> {
+-    let (certificate, private_key) = certificate::generate(keypair)?;
+-
+     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+     provider.cipher_suites = verifier::CIPHERSUITES.to_vec();
++    make_server_config_with_provider(keypair, provider)
++}
++
++pub fn make_server_config_with_provider(
++    keypair: &Keypair,
++    provider: rustls::crypto::CryptoProvider,
++) -> Result<rustls::ServerConfig, certificate::GenError> {
++    let (certificate, private_key) = certificate::generate(keypair)?;
+ 
+     let cert_resolver = Arc::new(
+         AlwaysResolvesCert::new(certificate, &private_key)
+@@ -66,7 +79,6 @@
+         ))
+         .with_client_cert_resolver(cert_resolver);
+     crypto.alpn_protocols = vec![P2P_ALPN.to_vec()];
+-    crypto.key_log = Arc::new(rustls::KeyLogFile::new());
+ 
+     Ok(crypto)
+ }
+@@ -95,7 +107,6 @@
+         .with_client_cert_verifier(Arc::new(verifier::Libp2pCertificateVerifier::new()))
+         .with_cert_resolver(cert_resolver);
+     crypto.alpn_protocols = vec![P2P_ALPN.to_vec()];
+-    crypto.key_log = Arc::new(rustls::KeyLogFile::new());
+ 
+     Ok(crypto)
+ }
+--- a/src/upgrade.rs
++++ b/src/upgrade.rs
+@@ -57,6 +57,16 @@
+             client: crate::make_client_config(identity, None)?,
+         })
+     }
++
++    pub fn new_with_provider(
++        identity: &identity::Keypair,
++        provider: rustls::crypto::CryptoProvider,
++    ) -> Result<Self, certificate::GenError> {
++        Ok(Self {
++            server: crate::make_server_config_with_provider(identity, provider.clone())?,
++            client: crate::make_client_config_with_provider(identity, None, provider)?,
++        })
++    }
+ }

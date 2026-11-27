@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tenrai Miner | Tenrai Technologies</title>
+    <meta name="description" content="Dashboard of a Tenrai miner: hash rate, accepted and rejected blocks or shares, and the connection it mines on." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tenrai Technologies" />
+    <meta property="og:title" content="Tenrai Miner | Tenrai Technologies" />
+    <meta property="og:description" content="Dashboard of a Tenrai miner: hash rate, accepted and rejected blocks or shares, and the connection it mines on." />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/tenrai-apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/dashboard.css" />
+    <script src="/common.js" defer></script>
+    <script src="/qr.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+
+  <body>
+    <header class="appbar">
+      <div class="wrap appbar__in">
+        <span class="brand"><img class="brand__logo" src="/tenrai-logo-white.png" alt="Tenrai" width="960" height="224" /><span class="brand__name">Miner</span></span>
+        <div class="pills" aria-live="polite">
+          <span class="pill" id="mode">connecting</span>
+          <span class="pill" id="state">loading</span>
+        </div>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false" aria-label="Light design" title="Light design"><svg class="theme-toggle__moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.6A8.2 8.2 0 0 1 9.4 4 8.2 8.2 0 1 0 20 14.6Z"/></svg><svg class="theme-toggle__sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg></button>
+      </div>
+    </header>
+
+    <main class="wrap page">
+      <section class="metrics" aria-label="Summary">
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 5 13h6l-1 9 8-11h-6l1-9Z" /></svg></span>Hashrate</p>
+          <p class="value" id="hashrate">-</p>
+          <p class="sub" id="hashrate-15m"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 5 4.5 9-10" /></svg></span><span id="accepted-label">Accepted</span></p>
+          <p class="value" id="accepted">-</p>
+          <p class="sub" id="refused"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v10l8 4 8-4V7l-8-4Z" /><path d="m4 7 8 4 8-4" /><path d="M12 11v10" /></svg></span>Blocks found</p>
+          <p class="value" id="blocks">-</p>
+          <p class="sub" id="last-find"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0" /><path d="M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0" /><path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0" /></svg></span>Difficulty</p>
+          <p class="value" id="difficulty">-</p>
+          <p class="sub" id="network-difficulty"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 8.5l9 4.5 9-4.5L12 4Z" /><path d="m3 13 9 4.5 9-4.5" /><path d="m3 17.5 9 4.5 9-4.5" /></svg></span>Height</p>
+          <p class="value" id="height">-</p>
+          <p class="sub" id="epoch"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0" /><path d="M15 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0" /><path d="M15 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0" /><path d="m8.7 11 6.6-3.8" /><path d="m8.7 13 6.6 3.8" /></svg></span>Connection</p>
+          <p class="value" id="connection">-</p>
+          <p class="sub" id="connected"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7V7Z" /><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4" /></svg></span>Hardware errors</p>
+          <p class="value" id="hardware">-</p>
+          <p class="sub" id="tenq"></p>
+        </article>
+        <article class="card">
+          <p class="label"><span class="card__icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0" /><path d="M12 7v5l3 2" /></svg></span>Uptime</p>
+          <p class="value" id="uptime">-</p>
+          <p class="sub" id="version"></p>
+        </article>
+      </section>
+
+      <section class="part" id="payout" aria-labelledby="payout-heading" hidden>
+        <div class="section-title"><h2 id="payout-heading">Mining address</h2></div>
+        <div class="card address-head">
+          <dl class="facts" id="payout-facts"></dl>
+          <div id="payout-qr"></div>
+        </div>
+      </section>
+
+      <div class="pair pair--charts">
+        <section class="part" aria-labelledby="hashrate-chart-heading">
+          <div class="section-title"><h2 id="hashrate-chart-heading">Hashrate</h2><span class="muted">24 hours</span></div>
+          <div class="chart" id="hashrate-chart"></div>
+        </section>
+        <section class="part" aria-labelledby="difficulty-chart-heading">
+          <div class="section-title"><h2 id="difficulty-chart-heading">Network difficulty</h2><span class="muted">24 hours</span></div>
+          <div class="chart" id="difficulty-chart"></div>
+        </section>
+      </div>
+
+      <section class="part" aria-labelledby="devices-heading">
+        <div class="section-title"><h2 id="devices-heading">Devices</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Device</th><th>API</th><th>Hashrate</th><th>15 min</th><th>Temp</th><th>Fan</th><th>Power</th><th>H/W</th><th>Shares</th><th>Blocks</th><th>State</th><th>Health</th></tr></thead>
+            <tbody id="device-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="part" aria-labelledby="finds-heading">
+        <div class="section-title"><h2 id="finds-heading">Recent finds</h2></div>
+        <div class="list">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Time</th><th>Device</th><th>Kind</th><th>Height</th><th>Result</th></tr></thead>
+              <tbody id="find-rows"></tbody>
+            </table>
+          </div>
+          <p class="list__empty" id="finds-empty" hidden>Nothing found yet.</p>
+          <div class="pager" id="finds-pager" data-size="10" hidden>
+            <span class="pager__text"></span>
+            <span class="pager__buttons"><button type="button" class="page-button" data-step="-1">Newer</button><button type="button" class="page-button" data-step="1">Older</button></span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-foot">
+      <div class="wrap site-foot__in">
+        <img class="site-foot__logo" src="/tenrai-logo-technologies-white.png" alt="Tenrai Technologies" width="960" height="224" />
+        <nav class="site-foot__links" aria-label="Tenrai">
+          <a href="https://tenrai-technologies.org/">Website</a>
+          <a href="https://wallet.tenrai-technologies.org/">Wallet</a>
+          <a href="https://explorer.tenrai-technologies.org/">Explorer</a>
+          <a href="https://api.tenrai-technologies.org/">API</a>
+          <a href="https://docs.tenrai-technologies.org/">Docs</a>
+          <a href="https://github.com/tenrai-technologies/">GitHub</a>
+        </nav>
+        <p class="site-foot__copy">&copy; <a href="https://tenrai-technologies.org/">Tenrai Technologies</a></p>
+      </div>
+    </footer>
+  </body>
+</html>

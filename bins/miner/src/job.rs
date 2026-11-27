@@ -1,0 +1,198 @@
+use std::{
+    sync::{
+        Arc, Condvar, Mutex, RwLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tenrai_mining::{NONCE_OFFSET, POW_PREIMAGE_BYTES, TenQContext, TenQContextError, nonce};
+
+const GPU_UNIT_BASE: u32 = 0x8000_0000;
+
+pub(crate) struct Job {
+    pub id: String,
+    pub serial: u64,
+    pub preimage: [u8; POW_PREIMAGE_BYTES],
+    pub target: [u8; 32],
+    pub block_target: [u8; 32],
+    pub prefix: Vec<u8>,
+    pub tenq: TenQContext,
+}
+
+pub(crate) struct Solution {
+    pub device: usize,
+    pub serial: u64,
+    pub job_id: String,
+    pub block: bool,
+    pub nonce: [u8; 32],
+}
+
+#[derive(Default)]
+pub(crate) struct Work {
+    current: RwLock<Option<Arc<Job>>>,
+    serial: AtomicU64,
+    stopped: AtomicBool,
+    gate: Mutex<()>,
+    published: Condvar,
+}
+
+#[derive(Default)]
+pub(crate) struct Cursor {
+    job: Option<Arc<Job>>,
+    preimage: Option<[u8; POW_PREIMAGE_BYTES]>,
+    counter: u64,
+}
+
+pub(crate) const fn gpu_unit(index: usize) -> u32 {
+    GPU_UNIT_BASE | index as u32
+}
+
+impl Job {
+    pub(crate) fn new(
+        id: String,
+        preimage: [u8; POW_PREIMAGE_BYTES],
+        share_target: Option<[u8; 32]>,
+        block_target: [u8; 32],
+        prefix: Vec<u8>,
+        tenq: TenQContext,
+    ) -> Self {
+        Self {
+            id,
+            serial: 0,
+            preimage,
+            target: share_target.map_or(block_target, |share| share.max(block_target)),
+            block_target,
+            prefix,
+            tenq,
+        }
+    }
+
+    pub(crate) fn nonce(&self, unit: u32, counter: u64) -> [u8; 32] {
+        nonce::compose(&self.prefix, unit, counter)
+    }
+
+    pub(crate) fn preimage_for(&self, unit: u32, counter: u64) -> [u8; POW_PREIMAGE_BYTES] {
+        let mut preimage = self.preimage;
+        preimage[NONCE_OFFSET..NONCE_OFFSET + 32].copy_from_slice(&self.nonce(unit, counter));
+        preimage
+    }
+
+    pub(crate) fn value(&self, unit: u32, counter: u64) -> Result<[u8; 32], TenQContextError> {
+        self.tenq.evaluate(&self.preimage_for(unit, counter))
+    }
+
+    pub(crate) fn solution(
+        &self,
+        device: usize,
+        unit: u32,
+        counter: u64,
+        value: [u8; 32],
+    ) -> Solution {
+        Solution {
+            device,
+            serial: self.serial,
+            job_id: self.id.clone(),
+            block: self.is_block(&value),
+            nonce: self.nonce(unit, counter),
+        }
+    }
+
+    pub(crate) fn is_block(&self, value: &[u8; 32]) -> bool {
+        value <= &self.block_target
+    }
+}
+
+impl Work {
+    pub(crate) fn publish(&self, job: Option<Job>) -> u64 {
+        self.replace(job).0
+    }
+
+    /// Removes the current job and returns a handle for waiting on device cursors.
+    pub(crate) fn retire(&self) -> Option<Weak<Job>> {
+        let (_, job) = self.replace(None);
+        job.map(|job| Arc::downgrade(&job))
+    }
+
+    fn replace(&self, job: Option<Job>) -> (u64, Option<Arc<Job>>) {
+        let serial = self.serial.fetch_add(1, Ordering::SeqCst) + 1;
+        let job = job.map(|mut job| {
+            job.serial = serial;
+            Arc::new(job)
+        });
+        let previous = {
+            let mut current = self
+                .current
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *current, job)
+        };
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.published.notify_all();
+        (serial, previous)
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Job>> {
+        self.current.read().ok().and_then(|current| current.clone())
+    }
+
+    /// Sleeps until a job is published or `limit` passes, so an idle device starts at once.
+    pub(crate) fn wait_for_job(&self, limit: Duration) {
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.current().is_some() || self.stopped() {
+            return;
+        }
+        let _ = self.published.wait_timeout(gate, limit);
+    }
+
+    pub(crate) fn is_current(&self, job: &Job) -> bool {
+        self.is_current_serial(job.serial)
+    }
+
+    pub(crate) fn is_current_serial(&self, serial: u64) -> bool {
+        self.serial.load(Ordering::Acquire) == serial
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+impl Cursor {
+    /// Restarts the counter only when the work changes, so a new share target never repeats nonces.
+    pub(crate) fn job(&mut self, work: &Work) -> Option<Arc<Job>> {
+        if self.job.as_ref().is_some_and(|job| work.is_current(job)) {
+            return self.job.clone();
+        }
+        self.job = None;
+        let next = work.current()?;
+        if !work.is_current(&next) {
+            return None;
+        }
+        if self.preimage != Some(next.preimage) {
+            self.counter = 0;
+        }
+        self.preimage = Some(next.preimage);
+        self.job = Some(Arc::clone(&next));
+        Some(next)
+    }
+
+    pub(crate) fn take(&mut self, count: u64) -> u64 {
+        let start = self.counter;
+        self.counter = self.counter.wrapping_add(count);
+        start
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/job.rs"]
+pub(crate) mod tests;

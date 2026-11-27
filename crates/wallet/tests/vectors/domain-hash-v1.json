@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "domain": "TRAI_EXAMPLE_V1",
+      "fields": [],
+      "sha384": "77cb722af619ca033b12b3e11e81168fa1513dd109e26c1c87a185a2caa838eb62c0458087d33c1bc8710921657bc1d0"
+    },
+    {
+      "domain": "TRAI_EXAMPLE_V1",
+      "fields": [
+        ""
+      ],
+      "sha384": "a5cd79d8fbc64423286a23e36c3c05404dc447c3f080acf5751f5a2b023dcb5f08e9399a9fb4135594ce96c12a067193"
+    },
+    {
+      "domain": "TRAI_EXAMPLE_V1",
+      "fields": [
+        "61",
+        "62"
+      ],
+      "sha384": "8b4cff9c78b94abba017cb796c5c7731c3138e6b9709bd37cd17b3a0165cbeec64e4af47843fe423c823c1454f3214d9"
+    },
+    {
+      "domain": "TRAI_EXAMPLE_V1",
+      "fields": [
+        "6162"
+      ],
+      "sha384": "ab762878361f642ef86394c1b4004a52a6abc537ecc5972fa956aee2abd8abe7ca22a8ffa53e0f25627b178bfbe416f8"
+    },
+    {
+      "domain": "TRAI_EXAMPLE_V1A",
+      "fields": [
+        "62"
+      ],
+      "sha384": "dc0d282a2e0787b954e52630ad48532da1d4e2add3915f66d2034d8c06ccfd33542675a16dc737520fb21fd829815b23"
+    }
+  ],
+  "description": "SHA-384 over u16_be(len(domain)) || domain || u64_be(field count) || for each field u64_be(len) || field, protocol/traidag-commitments-v1.md.",
+  "version": 1
+}

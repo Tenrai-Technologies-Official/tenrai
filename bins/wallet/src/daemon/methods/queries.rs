@@ -1,0 +1,604 @@
+use super::*;
+
+pub(super) async fn balance(state: &State, params: BalanceParams) -> Result<Doc, Fault> {
+    let session = state.session.lock().await;
+    if params.addresses.len() > MAX_QUERIED {
+        return Err(Fault::invalid(format!(
+            "ask for at most {MAX_QUERIED} addresses"
+        )));
+    }
+    for address in &params.addresses {
+        transfer::recipient(address, session.network()).map_err(Fault::invalid)?;
+    }
+    let document = session.balance_doc(params.funded)?;
+    if params.addresses.is_empty() {
+        return Ok(document);
+    }
+    Ok(document.list(
+        "queried",
+        session.queried_balances(&params.addresses).await?,
+    ))
+}
+
+pub(super) async fn addresses(state: &State, params: AddressesParams) -> Result<Doc, Fault> {
+    let branch = params
+        .branch
+        .as_deref()
+        .map(parse_branch)
+        .transpose()
+        .map_err(Fault::invalid)?;
+    let session = state.session.lock().await;
+    Ok(Doc::new().list("addresses", session.address_rows(branch, params.funded)))
+}
+
+pub(super) async fn new_address(state: &State, params: LabelParams) -> Result<Doc, Fault> {
+    if let Some(label) = &params.label {
+        check_label(label).map_err(Fault::invalid)?;
+    }
+    let mut session = state.session.lock().await;
+    let operation = session.begin(false).await?;
+    let owned = session.issue_address(params.label, &operation)?;
+    drop(operation);
+    let document = session.owned_address(&owned);
+    let _ = state.watch.send(vec![owned.address]);
+    state.emit("address", document.clone());
+    Ok(document)
+}
+
+pub(super) async fn receive(state: &State, _: Nothing) -> Result<Doc, Fault> {
+    let mut session = state.session.lock().await;
+    let owned = session.receive_address()?;
+    let _ = state.watch.send(vec![owned.address.clone()]);
+    Ok(session.owned_address(&owned))
+}
+
+pub(super) async fn set_label(state: &State, params: SetLabelParams) -> Result<Doc, Fault> {
+    if let Some(label) = &params.label {
+        check_label(label).map_err(Fault::invalid)?;
+    }
+    let mut session = state.session.lock().await;
+    let address = transfer::recipient(&params.address, session.network())
+        .map_err(Fault::invalid)?
+        .to_text(session.network());
+    let operation = session.begin(false).await?;
+    session
+        .set_label(&address, params.label.clone(), &operation)
+        .map_err(Fault::invalid)?;
+    Ok(Doc::new()
+        .put("address", address)
+        .put("label", params.label))
+}
+
+pub(super) async fn validate_address(state: &State, params: AddressParams) -> Doc {
+    let session = state.session.lock().await;
+    let network = session.network();
+    match transfer::recipient(&params.address, network) {
+        Ok(address) => {
+            let text = address.to_text(network);
+            let owned = session.account.owned(&text);
+            Doc::new()
+                .put("valid", true)
+                .put("address", text.clone())
+                .put("verification_words", proof::words(&address, network))
+                .put("mine", owned.is_some())
+                .put(
+                    "branch",
+                    owned.map(|owned| branch_name(owned.path.branch())),
+                )
+                .put("index", owned.map(|owned| owned.path.index()))
+                .put("label", session.address_label(&text).map(str::to_owned))
+        }
+        Err(error) => Doc::new()
+            .put("valid", false)
+            .put("reason", format!("{error:#}")),
+    }
+}
+
+pub(super) async fn outputs(state: &State, params: OutputsParams) -> Result<Doc, Fault> {
+    let session = state.session.lock().await;
+    session
+        .outputs_page_doc(
+            params.address.as_deref(),
+            params.largest,
+            params.after.as_deref(),
+            params.limit,
+        )
+        .map_err(Fault::invalid)
+}
+
+pub(super) async fn history(state: &State, params: HistoryParams) -> Result<Doc, Fault> {
+    if params.limit == 0 || params.limit > MAX_HISTORY {
+        return Err(Fault::invalid(format!(
+            "limit must be between 1 and {MAX_HISTORY}"
+        )));
+    }
+    let session = state.session.lock().await;
+    Ok(session.history_doc(params.limit).await?)
+}
+
+pub(super) async fn received(state: &State, params: ReceivedParams) -> Result<Doc, Fault> {
+    let session = state.session.lock().await;
+    Ok(session
+        .received_doc(params.since_height, params.change)
+        .await?)
+}
+
+pub(super) async fn incoming(state: &State, _: Nothing) -> Doc {
+    let session = state.session.lock().await;
+    Doc::new()
+        .put("unconfirmed_incoming", trai(session.incoming.total()))
+        .list("payments", session.incoming_rows())
+}
+
+pub(super) async fn pending(state: &State, _: Nothing) -> Doc {
+    let session = state.session.lock().await;
+    Doc::new().list("pending", session.pending_rows())
+}
+
+pub(super) async fn transaction(state: &State, params: TransactionParams) -> Result<Doc, Fault> {
+    let id = parse_id(&params.transaction, "transaction").map_err(Fault::invalid)?;
+    let session = state.session.lock().await;
+    let document = lookup(&session.service, id, session.ignore_payloads).await?;
+    Ok(
+        match session.waiting().find(|sent| sent.transaction_id == id) {
+            Some(sent) => document
+                .put("pending_send", true)
+                .put("kind", sent.kind.clone())
+                .put("amount", trai(sent.sent))
+                .put("fee", trai(sent.fee))
+                .put("valid_until", sent.valid_until),
+            None => document.put("pending_send", false),
+        },
+    )
+}
+
+pub(super) fn check_fee(fee: &str) -> Result<(), Fault> {
+    match fee.trim() {
+        "minimum" | "normal" | "priority" => Ok(()),
+        total => parse_trai_amount(total).map(|_| ()).map_err(|_| {
+            Fault::invalid("fee must be minimum, normal, priority or a total in TRAI")
+        }),
+    }
+}
+
+pub(super) fn check_amount(amount: &str) -> Result<(), Fault> {
+    match parse_trai_amount(amount.trim()) {
+        Ok(atoms) if atoms > 0 => Ok(()),
+        _ => Err(Fault::invalid(
+            "amounts are TRAI strings above zero with at most 8 decimals",
+        )),
+    }
+}
+
+/// Plans the payment before `compound_first` changes any wallet outputs.
+#[allow(clippy::too_many_arguments)]
+async fn spend_payment(
+    state: &State,
+    request: Option<&str>,
+    dry_run: bool,
+    request_scope: Option<&RequestScope>,
+    intent: transfer::PublicIntent,
+    fee: &str,
+    maximum_fee: Option<u128>,
+    subtract_fee: bool,
+    compound_first: bool,
+    build: impl FnOnce(&Session, &Rules) -> anyhow::Result<(Vec<TxOutput>, Vec<u8>, transfer::Outgoing)>,
+) -> Result<Doc, Fault> {
+    if let Some(request) = request {
+        check_request_id(request).map_err(Fault::invalid)?;
+    }
+    let mut session = state.session.lock().await;
+    let operation = session.begin(false).await?;
+    session.begin_public_request(request, intent, request_scope)?;
+    if let Some(receipt) = session.public_budget_outcome(request, maximum_fee)? {
+        return Ok(receipt);
+    }
+    let prior = if dry_run {
+        transfer::earlier_export(&mut session, request, &operation).await?
+    } else {
+        transfer::earlier(&mut session, request, &operation).await?
+    };
+    if let Some(done) = prior {
+        return first(done);
+    }
+    let rules = transfer::rules(&session).await?;
+    let (payments, payload, outgoing) = build(&session, &rules)?;
+    let step = transfer::pay(
+        &session,
+        &rules,
+        payments.clone(),
+        payload.clone(),
+        fee,
+        outgoing.clone(),
+        subtract_fee,
+    )
+    .await;
+    let step = match step {
+        Ok(step) => step,
+        Err(error) if compound_first && !dry_run && transfer::compound_needed(&error) => {
+            let submit = Submit {
+                fee: fee.to_owned(),
+                dry_run: false,
+                wait: false,
+                confirm: false,
+                compound_first: true,
+            };
+            if !transfer::compound_first(
+                &mut session,
+                &operation,
+                outgoing.sent,
+                &submit,
+                Format::Json,
+            )
+            .await?
+            {
+                return Err(Fault::new(
+                    -32000,
+                    "the compound limit was reached; retry the payment after those transfers are final",
+                ));
+            }
+            let rules = transfer::rules(&session).await?;
+            let step = transfer::pay(
+                &session,
+                &rules,
+                payments,
+                payload,
+                fee,
+                outgoing,
+                subtract_fee,
+            )
+            .await?;
+            if let Some(receipt) =
+                super::fee_cap::finish_budget(&session, request, &step.0, maximum_fee)?
+            {
+                return Ok(receipt);
+            }
+            return first(
+                execute(state, &mut session, &operation, &rules, vec![step], false).await?,
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(receipt) = super::fee_cap::finish_budget(&session, request, &step.0, maximum_fee)? {
+        return Ok(receipt);
+    }
+    first(execute(state, &mut session, &operation, &rules, vec![step], dry_run).await?)
+}
+
+pub(super) async fn spend(
+    state: &State,
+    request: Option<&str>,
+    intent: Option<transfer::PublicIntent>,
+    request_scope: Option<&RequestScope>,
+    dry_run: bool,
+    build: impl AsyncFnOnce(&Session, &Rules) -> anyhow::Result<Vec<Step>>,
+) -> Result<Vec<Doc>, Fault> {
+    if let Some(request) = request {
+        check_request_id(request).map_err(Fault::invalid)?;
+    }
+    let mut session = state.session.lock().await;
+    let operation = session.begin(false).await?;
+    if let Some(intent) = intent {
+        session.begin_public_request(request, intent, request_scope)?;
+    }
+    if request.is_some() && session.public_state_request() != request {
+        return Err(Fault::invalid("public request has no validated intent"));
+    }
+    let prior = if dry_run {
+        transfer::earlier_export(&mut session, request, &operation).await?
+    } else {
+        transfer::earlier(&mut session, request, &operation).await?
+    };
+    if let Some(done) = prior {
+        return Ok(done);
+    }
+    let rules = transfer::rules(&session).await?;
+    let steps = build(&session, &rules).await?;
+    Ok(execute(state, &mut session, &operation, &rules, steps, dry_run).await?)
+}
+
+pub(super) fn first(documents: Vec<Doc>) -> Result<Doc, Fault> {
+    documents
+        .into_iter()
+        .next()
+        .ok_or_else(|| Fault::new(-32000, "nothing was sent"))
+}
+
+pub(super) async fn send(state: &State, params: SendParams) -> Result<Doc, Fault> {
+    let payload = transfer::payload(
+        params.payload_hex.as_deref(),
+        params.payload_text.as_deref(),
+    )
+    .map_err(Fault::invalid)?;
+    check_fee(&params.fee)?;
+    let scope = RequestScope::from_fields(
+        params.request_id.as_deref(),
+        params.expected_request_archive_id.clone(),
+        params.expected_account,
+        params.expected_chain_id.clone(),
+        params.recovery_only,
+    )
+    .map_err(Fault::invalid)?;
+
+    check_amount(&params.amount)?;
+    let network = state.session.lock().await.network();
+    transfer::recipient(&params.to, network).map_err(Fault::invalid)?;
+    let SendParams {
+        to,
+        amount,
+        fee,
+        dry_run,
+        request_id,
+        subtract_fee,
+        compound_first,
+        ..
+    } = params;
+    let intent = transfer::PublicIntent::send(
+        network,
+        &to,
+        &amount,
+        &fee,
+        &payload,
+        subtract_fee,
+        compound_first,
+    )?;
+    let journal_request = request_id.clone();
+    spend_payment(
+        state,
+        journal_request.as_deref(),
+        dry_run,
+        scope.as_ref(),
+        intent,
+        &fee,
+        None,
+        subtract_fee,
+        compound_first,
+        move |session, _| {
+            let (payments, outgoing) = transfer::single_payment(session, &to, &amount, request_id)?;
+            Ok((payments, payload, outgoing))
+        },
+    )
+    .await
+}
+
+pub(super) async fn burn(state: &State, params: BurnParams) -> Result<Doc, Fault> {
+    check_fee(&params.fee)?;
+    let scope = RequestScope::from_fields(
+        params.request_id.as_deref(),
+        params.expected_request_archive_id.clone(),
+        params.expected_account,
+        params.expected_chain_id.clone(),
+        params.recovery_only,
+    )
+    .map_err(Fault::invalid)?;
+
+    check_amount(&params.amount)?;
+    let request = params.request_id.clone();
+    let intent = transfer::PublicIntent::burn(&params.amount, &params.fee)?;
+    let documents = spend(
+        state,
+        request.as_deref(),
+        Some(intent),
+        scope.as_ref(),
+        params.dry_run,
+        async move |session, rules| {
+            let (payments, outgoing) = transfer::burn_payment(&params.amount, params.request_id)?;
+            let fee = &params.fee;
+            Ok(vec![
+                transfer::pay(session, rules, payments, Vec::new(), fee, outgoing, false).await?,
+            ])
+        },
+    )
+    .await?;
+    first(documents)
+}
+
+pub(super) async fn send_many(state: &State, params: SendManyParams) -> Result<Doc, Fault> {
+    let payload = transfer::payload(
+        params.payload_hex.as_deref(),
+        params.payload_text.as_deref(),
+    )
+    .map_err(Fault::invalid)?;
+    check_fee(&params.fee)?;
+    let maximum_fee = super::fee_cap::parse_maximum(params.max_fee.as_deref())?;
+    if maximum_fee.is_some() && params.compound_first {
+        return Err(Fault::invalid(
+            "max_fee cannot be combined with compound_first",
+        ));
+    }
+    let network = state.session.lock().await.network();
+    let recipients = super::quote::recipient_specs(network, &params.recipients, &payload)?;
+    let SendManyParams {
+        fee,
+        dry_run,
+        request_id,
+        subtract_fee,
+        compound_first,
+        expected_request_archive_id,
+        expected_account,
+        expected_chain_id,
+        recovery_only,
+        ..
+    } = params;
+    let scope = RequestScope::from_fields(
+        request_id.as_deref(),
+        expected_request_archive_id,
+        expected_account,
+        expected_chain_id,
+        recovery_only,
+    )
+    .map_err(Fault::invalid)?;
+    let intent = transfer::PublicIntent::many(
+        network,
+        &recipients,
+        &fee,
+        &payload,
+        subtract_fee,
+        compound_first,
+    )?
+    .with_fee_cap(maximum_fee);
+    let journal_request = request_id.clone();
+    spend_payment(
+        state,
+        journal_request.as_deref(),
+        dry_run,
+        scope.as_ref(),
+        intent,
+        &fee,
+        maximum_fee,
+        subtract_fee,
+        compound_first,
+        move |session, rules| {
+            let (payments, recipient_payloads, outgoing) =
+                transfer::many_payments(session, rules, &recipients, request_id)?;
+            let payload = transfer::batch_payload(payload, &recipient_payloads)?;
+            Ok((payments, payload, outgoing))
+        },
+    )
+    .await
+}
+
+pub(super) async fn sweep(state: &State, params: SweepParams) -> Result<Doc, Fault> {
+    check_fee(&params.fee)?;
+    let scope = RequestScope::from_fields(
+        params.request_id.as_deref(),
+        params.expected_request_archive_id.clone(),
+        params.expected_account,
+        params.expected_chain_id.clone(),
+        params.recovery_only,
+    )
+    .map_err(Fault::invalid)?;
+
+    let network = state.session.lock().await.network();
+    transfer::recipient(&params.to, network).map_err(Fault::invalid)?;
+    let request = params.request_id.clone();
+    let intent = transfer::PublicIntent::sweep(network, Some(&params.to), &params.fee)?;
+    let documents = spend(
+        state,
+        request.as_deref(),
+        Some(intent),
+        scope.as_ref(),
+        params.dry_run,
+        async move |session, rules| {
+            transfer::sweep_steps(
+                session,
+                rules,
+                transfer::Gather::To(&params.to),
+                &params.fee,
+                params.request_id,
+            )
+            .await
+        },
+    )
+    .await?;
+    Ok(Doc::new().list("transactions", documents))
+}
+
+pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Doc, Fault> {
+    check_fee(&params.fee)?;
+    let documents = spend(
+        state,
+        None,
+        None,
+        None,
+        params.dry_run,
+        async move |session, rules| {
+            transfer::sweep_steps(
+                session,
+                rules,
+                transfer::Gather::Compound(1),
+                &params.fee,
+                None,
+            )
+            .await
+        },
+    )
+    .await?;
+    Ok(Doc::new().list("transactions", documents))
+}
+
+pub(super) async fn positions(state: &State, _: Nothing) -> Result<Doc, Fault> {
+    let session = state.session.lock().await;
+    Ok(staking::positions_doc(&session).await?)
+}
+
+pub(super) async fn validators(state: &State, _: Nothing) -> Result<Doc, Fault> {
+    let session = state.session.lock().await;
+    Ok(staking::validators_doc(&session.service).await?)
+}
+
+pub(super) async fn stake(state: &State, params: StakeParams) -> Result<Doc, Fault> {
+    check_fee(&params.fee)?;
+    check_amount(&params.amount)?;
+    parse_id(&params.validator, "validator").map_err(Fault::invalid)?;
+    let documents = spend(
+        state,
+        None,
+        None,
+        None,
+        params.dry_run,
+        async move |session, rules| {
+            Ok(vec![
+                staking::stake_step(
+                    session,
+                    rules,
+                    &params.validator,
+                    &params.amount,
+                    &params.fee,
+                )
+                .await?,
+            ])
+        },
+    )
+    .await?;
+    first(documents)
+}
+
+pub(super) async fn leave(
+    state: &State,
+    params: PositionParams,
+    leave: Leave,
+) -> Result<Doc, Fault> {
+    check_fee(&params.fee)?;
+    parse_id(&params.position, "position").map_err(Fault::invalid)?;
+    let documents = spend(
+        state,
+        None,
+        None,
+        None,
+        params.dry_run,
+        async move |session, rules| {
+            Ok(vec![
+                staking::leave_step(session, rules, &params.position, leave, &params.fee).await?,
+            ])
+        },
+    )
+    .await?;
+    first(documents)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RescanParams {
+    #[serde(default)]
+    pub(super) depth: Option<u32>,
+}
+
+pub(super) async fn rescan(state: &State, params: RescanParams) -> Result<Doc, Fault> {
+    let depth = params.depth.unwrap_or(RESCAN_DEPTH);
+    if depth == 0 || depth as usize > MAX_TRACKED_ADDRESSES {
+        return Err(Fault::invalid(format!(
+            "depth must be from 1 to {MAX_TRACKED_ADDRESSES}"
+        )));
+    }
+    let mut session = state.session.lock().await;
+    let added = session.rescan(depth).await?;
+    let document = Doc::new()
+        .put("depth", depth)
+        .put("added", added.len())
+        .put("addresses", session.account.addresses().len());
+    if !added.is_empty() {
+        let _ = state.watch.send(added);
+    }
+    Ok(document)
+}

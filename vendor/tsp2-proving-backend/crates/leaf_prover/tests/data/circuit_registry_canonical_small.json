@@ -1,0 +1,92 @@
+{
+  "cairo_prover_params": {
+    "channel_hash": "blake2s",
+    "channel_salt": 0,
+    "fri_config": {
+      "pow_bits": 16,
+      "log_blowup_factor": 1,
+      "log_last_layer_degree_bound": 0,
+      "n_queries": 70,
+      "fold_step": 4
+    },
+    "preprocessed_trace": "canonical_small",
+    "store_polynomials_coefficients": false,
+    "include_all_preprocessed_columns": true,
+    "opt_n_id_to_big_components": 16,
+    "lifting_size_policy": "at_least_preprocessed"
+  },
+  "circuit_proof_configs": {
+    "default": {
+      "fri_config": {
+        "pow_bits": 26,
+        "log_blowup_factor": 1,
+        "log_last_layer_degree_bound": 0,
+        "n_queries": 35,
+        "fold_step": 4
+      },
+      "component_log_sizes": {
+        "eq": 20,
+        "qm31_ops": 23,
+        "m31_to_u32": 20,
+        "triple_xor": 19,
+        "blake_g_gate": 22
+      }
+    }
+  },
+  "leaf_verifiers": [
+    {
+      "config": "default",
+      "trace_log_size": 20,
+      "preprocessed_root": [
+        "0xe88d1044",
+        "0x62398b95",
+        "0xbca0f58c",
+        "0x5baebd61",
+        "0xed12334b",
+        "0x448358f6",
+        "0xb956dd48",
+        "0x2f3dee33"
+      ],
+      "circuit_hash": [
+        "0x736f2a1d",
+        "0xc79d6044",
+        "0xa929cb71",
+        "0x14875013",
+        "0xa7d07d0d",
+        "0x4ad556ec",
+        "0xff00e676",
+        "0xa417eb09"
+      ],
+      "zk_blinding": false
+    }
+  ],
+  "multiverifiers": [
+    {
+      "config": "default",
+      "input_configs": [
+        "default",
+        "default"
+      ],
+      "preprocessed_root": [
+        "0x423d20f4",
+        "0x312143fc",
+        "0x0efe65d0",
+        "0xaa8616b7",
+        "0xd2025eca",
+        "0x235a7ff5",
+        "0xe6551f2c",
+        "0xd96b8cd0"
+      ],
+      "circuit_hash": [
+        "0x27952554",
+        "0xe75f2d17",
+        "0xa1b4feba",
+        "0x1600442a",
+        "0x306012c1",
+        "0x2d5e8532",
+        "0x2dc73e99",
+        "0x449ee3ce"
+      ]
+    }
+  ]
+}

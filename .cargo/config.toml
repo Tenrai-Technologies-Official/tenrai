@@ -1,0 +1,3 @@
+# MSVC's import-library tool writes a status line to stdout; rustc reports it as a lint.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-A", "linker_messages"]

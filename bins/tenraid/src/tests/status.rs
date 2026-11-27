@@ -1,0 +1,195 @@
+use super::*;
+
+const TICK: Duration = Duration::from_secs(10);
+
+fn peers(connected: u32, synced: bool, best_height: Option<u64>) -> Option<Peers> {
+    Some(Peers {
+        connected,
+        outbound: connected as usize / 2,
+        synced,
+        best_height,
+        ..Peers::default()
+    })
+}
+
+fn at(height: u64, peers: Option<Peers>) -> Sample {
+    Sample {
+        height,
+        blocks: 500,
+        waiting_transactions: Some(2),
+        peers,
+        ..Sample::default()
+    }
+}
+
+fn syncing(height: u64, best: u64, received_bytes: u64) -> Sample {
+    at(
+        height,
+        Some(Peers {
+            received_bytes,
+            queued_cuts: 12,
+            queued_blocks: 340,
+            ..peers(3, false, Some(best)).unwrap()
+        }),
+    )
+}
+
+#[test]
+fn a_lone_development_node_shows_height_cuts_blocks_and_transactions() {
+    let line = line(
+        Sample {
+            height: 120,
+            new_cuts: 4,
+            blocks: 1,
+            waiting_transactions: Some(1),
+            peers: None,
+        },
+        None,
+    );
+    assert_eq!(
+        line,
+        "height 120, 4 new cuts and 1 block in the last 10s, 1 transaction waiting"
+    );
+}
+
+#[test]
+fn a_synced_node_shows_its_peers() {
+    let line = line(
+        Sample {
+            height: 120,
+            new_cuts: 1,
+            blocks: 125,
+            waiting_transactions: Some(0),
+            peers: peers(8, true, Some(120)),
+        },
+        None,
+    );
+    assert_eq!(
+        line,
+        "height 120, 1 new cut and 125 blocks in the last 10s, 0 transactions waiting, 8 peers (4 outbound)"
+    );
+}
+
+#[test]
+fn the_monitor_counts_new_cuts_since_the_last_line() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000).unwrap());
+    monitor.observe(at(10, None), TICK);
+    assert_eq!(
+        monitor.observe(at(14, None), TICK),
+        [Line::Info(
+            "height 14, 4 new cuts and 500 blocks in the last 10s, 2 transactions waiting".into()
+        )]
+    );
+}
+
+#[test]
+fn the_monitor_reports_a_new_epoch_once() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(100).unwrap());
+    monitor.observe(at(98, None), TICK);
+    let lines = monitor.observe(at(103, None), TICK);
+    assert_eq!(lines[0], Line::Info("epoch 1 started at height 100".into()));
+    assert_eq!(monitor.observe(at(107, None), TICK).len(), 1);
+}
+
+#[test]
+fn syncing_shows_progress_time_left_download_rate_and_queues() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
+    let lines = monitor.observe(syncing(1_000, 5_000, 0), TICK);
+    assert_eq!(
+        lines[0],
+        Line::Info("syncing from height 1000 to 5000".into())
+    );
+
+    let lines = monitor.observe(syncing(2_000, 5_000, 84_000_000), TICK);
+    assert_eq!(
+        lines,
+        [Line::Info(
+            "syncing: height 2000 of 5000, 25% done, about 30 s left, 1000 new cuts and 500 blocks in the last 10s, downloading at 8.4 MB/s, 12 cuts and 340 blocks queued, 2 transactions waiting, 3 peers (1 outbound)"
+                .into()
+        )]
+    );
+}
+
+#[test]
+fn the_estimate_accounts_for_peers_that_keep_growing() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
+    monitor.observe(syncing(1_000, 5_000, 0), TICK);
+    let lines = monitor.observe(syncing(1_200, 5_100, 0), TICK);
+    assert!(
+        matches!(&lines[0], Line::Info(text) if text.contains("about 7 min left")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn catching_up_and_falling_behind_are_reported() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
+    monitor.observe(syncing(10, 90, 0), TICK);
+    monitor.observe(syncing(50, 90, 0), TICK);
+    let lines = monitor.observe(at(90, peers(2, true, Some(90))), TICK);
+    assert_eq!(
+        lines[0],
+        Line::Info("caught up with the network at height 90, 80 cuts in 20 s".into())
+    );
+
+    let lines = monitor.observe(syncing(91, 120, 0), TICK);
+    assert_eq!(
+        lines[0],
+        Line::Warn("fell behind the network: height 91, best peer at 120".into())
+    );
+}
+
+#[test]
+fn a_node_without_peers_warns() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000).unwrap());
+    let lines = monitor.observe(at(7, peers(0, false, None)), TICK);
+    assert_eq!(
+        lines,
+        [Line::Warn(
+            "height 7, 0 new cuts and 500 blocks in the last 10s, 2 transactions waiting, no peers connected"
+                .into()
+        )]
+    );
+}
+
+#[test]
+fn submissions_are_summed_up_and_silent_when_there_were_none() {
+    assert_eq!(submitted("transaction", &Submitted::default()), None);
+    assert_eq!(
+        submitted(
+            "block",
+            &Submitted {
+                accepted: 13,
+                known: 1,
+                ..Submitted::default()
+            }
+        ),
+        Some(Line::Info(
+            "14 blocks submitted in the last 5s: 13 accepted, 1 already known".into()
+        ))
+    );
+    assert_eq!(
+        submitted(
+            "transaction",
+            &Submitted {
+                accepted: 2,
+                rejected: 1,
+                last_rejection: Some("the fee is too low"),
+                ..Submitted::default()
+            }
+        ),
+        Some(Line::Warn(
+            "3 transactions submitted in the last 5s: 2 accepted, 1 rejected (the fee is too low)"
+                .into()
+        ))
+    );
+}
+
+#[test]
+fn durations_and_rates_read_naturally() {
+    assert_eq!(duration(45), "45 s");
+    assert_eq!(duration(61), "2 min");
+    assert_eq!(duration(4_000), "1 h 6 min");
+    assert_eq!(rate(4_200), "5 kB/s");
+    assert_eq!(rate(8_400_000), "8.4 MB/s");
+}

@@ -1,0 +1,16 @@
+[package]
+name = "tenrai-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tenrai-platform.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true

@@ -1,0 +1,45 @@
+services:
+  tenraid:
+    ports:
+      - "${TENRAI_STRATUM_BIND:-127.0.0.1}:28721:28721/tcp"
+      - "${TENRAI_STRATUM_BIND:-127.0.0.1}:28722:28722/tcp"
+
+  stratum-bridge:
+    build:
+      context: .
+      target: stratum-bridge
+    network_mode: service:tenraid
+    depends_on:
+      tenraid:
+        condition: service_healthy
+        restart: true
+    command:
+      - --no-color
+      - --node
+      - 127.0.0.1:28702
+      - --listen-tls
+      - 0.0.0.0:28721
+      - --listen-v2-tls
+      - 0.0.0.0:28722
+      - --tls-cert
+      - /run/tenrai-stratum/bridge.crt
+      - --tls-key
+      - /run/tenrai-stratum/bridge.key
+      - --password-file
+      - /run/tenrai-stratum/miners.pass
+    volumes:
+      - type: bind
+        source: "${TENRAI_STRATUM_DIR:?Set TENRAI_STRATUM_DIR to the Stratum certificate and password directory}"
+        target: /run/tenrai-stratum
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local

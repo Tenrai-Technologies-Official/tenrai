@@ -1,0 +1,116 @@
+# Rust build output
+/.*-target/
+/target-wasm/
+/wasm-target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Local build and test scratch space
+/.build-tmp/
+/.cargo-home/
+/.recovery/
+/.tmp-*
+/.*-cache/
+/.ruff_cache/
+.pytest_cache/
+__pycache__/
+*.py[co]
+/tmp/
+coverage/
+/artifacts/
+/operations/
+*.log
+*.log.old
+
+# Local launch settings
+/start-*.bat
+/dev-miner.*
+/dev-user.*
+/tenrai-miner.json
+/tenrai-stratum-bridge.json
+
+# Local node state and generated storage
+/.tenrai/
+/.tenrai-private-testnet/
+/data/
+/node-data/
+*.rocks/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-*
+
+# Wallets, keys, and local secrets
+*.vault
+*.vault.*
+*.wallet
+*.wallet.*
+*.token
+*.operation.lock
+*.pending.json
+*.pending/
+*.addresses.json
+*.requests.json*
+*.nodes.json
+*.refund-watch.json*
+*.seed
+*.key
+*.pem
+*.pass
+*.password
+.env
+.env.*
+!.env.example
+*.local
+config/*.local.json
+config/*.local.toml
+
+# JavaScript and web build output
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Generated browser packages
+/crates/wasm/pkg/
+/crates/tenq-wasm/pkg/
+/crates/tenq-wasm/pkg-threads/
+/crates/tsp2/prover-wasm/pkg/
+/crates/tsp2/prover-wasm/pkg-threads/
+
+# Vendor build and registry output
+/vendor/**/Cargo.lock
+/vendor/**/.cargo-checksum.json
+
+# Editor and operating-system files
+/.claude/
+/.codex/
+.idea/
+.vscode/
+.fleet/
+*.code-workspace
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Scratch files
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# Generated qualification reports
+/docs/tsp2/z4-qualification-*.json
+/docs/tsp2/stwo-patch-set/
+/crates/tsp2/circuits/tools/generic-memory-*
+
+# Internal CI
+/.github/workflows/native-locks.yml

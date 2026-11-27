@@ -1,0 +1,55 @@
+[package]
+name = "tenrai-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Reads the measurement settings of the store and the node from the environment; never in a release.
+measurement = ["tenrai-traidag-storage/measurement"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+blake3.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libp2p.workspace = true
+num-bigint.workspace = true
+rand_core.workspace = true
+quinn = { version = "=0.11.9", default-features = false, features = ["rustls-aws-lc-rs"] }
+quinn-proto = { version = "=0.11.18", default-features = false }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+tenrai-auth = { path = "../auth" }
+tenrai-client-api = { path = "../client-api" }
+tenrai-metrics = { path = "../metrics" }
+tenrai-primitives = { path = "../primitives" }
+tenrai-platform.workspace = true
+tenrai-transport = { path = "../transport" }
+tenrai-traidag = { path = "../traidag" }
+tenrai-traidag-storage = { path = "../traidag-storage" }
+tenrai-tsp2-verifier = { path = "../tsp2/verifier" }
+tenrai-wire = { path = "../wire" }
+
+[dev-dependencies]
+rocksdb.workspace = true
+tenrai-traidag = { path = "../traidag", features = ["test-support"] }
+tenrai-traidag-storage = { path = "../traidag-storage", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect"] }
+tracing-subscriber.workspace = true

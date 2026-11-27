@@ -1,0 +1,444 @@
+use super::super::{
+    engine::{CutCandidateBuild, CutEngineError, PreparedProposalCandidate},
+    work_pool::WorkPoolError,
+};
+use super::{
+    FinalityActor, FinalityError, MAX_CERTIFIED_CATCHUP_CERTIFICATES, MAX_PREPARED_PROPOSALS,
+    MAX_STALE_PROPOSAL_CACHE,
+};
+use crate::p2p::consensus::ConsensusMessage;
+use std::cmp::Ordering;
+use tenrai_primitives::Hash384;
+use tenrai_traidag::{
+    Certificate, ProposalEnvelope, ProposalEnvelopeLimits, RoundError, VotePhase, nil_value,
+};
+
+impl FinalityActor {
+    pub(super) fn admit_proposal(
+        &mut self,
+        envelope: ProposalEnvelope,
+    ) -> Result<(), FinalityError> {
+        self.admit_proposal_with(envelope, None)
+    }
+
+    /// `built` is the cut the local proposer just produced for this envelope.
+    pub(super) fn admit_proposal_with(
+        &mut self,
+        envelope: ProposalEnvelope,
+        built: Option<CutCandidateBuild>,
+    ) -> Result<(), FinalityError> {
+        let started = std::time::Instant::now();
+        let cpu_started = tenrai_platform::thread_cpu_time();
+        let candidate_id = envelope.candidate().id();
+        if let Some(certificate) =
+            self.certified_catchup_certificate(candidate_id, envelope.proposal().body().view())
+        {
+            return self.admit_certified_catchup_proposal(envelope, certificate);
+        }
+        match self
+            .round()
+            .validate_proposal(envelope.proposal(), envelope.polc())
+        {
+            Ok(()) => {}
+            Err(RoundError::FutureView) => {
+                self.round()
+                    .validate_future_proposal(envelope.proposal(), envelope.polc())?;
+                self.validate_certified_availability_receipt(envelope.availability_receipt())?;
+                self.defer_message(ConsensusMessage::Proposal(Box::new(envelope)))?;
+                return Ok(());
+            }
+            Err(RoundError::StaleView) => return self.retain_stale_proposal(envelope),
+            Err(error) => return Err(error.into()),
+        }
+        match self.round().validate_proposal_slot(envelope.proposal()) {
+            Ok(()) | Err(RoundError::DuplicateProposal) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.validate_certified_availability_receipt(envelope.availability_receipt())?;
+
+        if !self.prepared.contains_key(&candidate_id)
+            && self.prepared.len() >= MAX_PREPARED_PROPOSALS
+        {
+            return Err(FinalityError::ProposalCacheFull);
+        }
+        let mut ran = false;
+        let fresh = if self.holds_cut_of(&envelope)? {
+            None
+        } else {
+            let prepared = match built {
+                Some(build) => build.into_prepared(envelope.clone())?,
+                None => {
+                    ran = true;
+                    match self.run_proposed_cut(&envelope)? {
+                        Some(prepared) => prepared,
+                        None => return Ok(()),
+                    }
+                }
+            };
+            if prepared.candidate().id() != candidate_id {
+                return Err(FinalityError::MissingPreparedProposal);
+            }
+            Some(prepared)
+        };
+
+        let chain = self.chain()?;
+        let limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
+        chain.store().record_prepared_proposal(&envelope, limits)?;
+
+        let previous_valid = self.round().valid_value();
+        let mut next_round = self.round().clone();
+        match next_round.admit_validated_proposal(envelope.proposal().clone(), envelope.polc()) {
+            Ok(()) => {}
+            Err(RoundError::DuplicateProposal) => {
+                // A retry may need work that was unavailable on the first attempt.
+                if let Some(prepared) = fresh {
+                    self.prepared.entry(candidate_id).or_insert(prepared);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.round = Some(next_round);
+        match fresh {
+            Some(prepared) => {
+                self.prepared.insert(candidate_id, prepared);
+            }
+            None => {
+                if let Some(held) = self.prepared.get_mut(&candidate_id) {
+                    held.replace_envelope(envelope.clone());
+                }
+            }
+        }
+        if self.round().valid_value() != previous_valid {
+            self.persist_view_recovery()?;
+        }
+        self.blocked_certificates.remove(&candidate_id);
+        let body = envelope.proposal().body();
+        tracing::debug!(
+            height = body.height(),
+            view = body.view(),
+            ran,
+            millis = started.elapsed().as_millis(),
+            cpu = crate::chain::engine::cpu_millis_since(cpu_started),
+            "finality proposal accepted"
+        );
+        Ok(())
+    }
+
+    /// A cut this validator already ran on the current head serves every proposal that names it.
+    fn holds_cut_of(&self, envelope: &ProposalEnvelope) -> Result<bool, FinalityError> {
+        match self.prepared.get(&envelope.candidate().id()) {
+            Some(held) if held.carries(envelope) => Ok(!self.head_changed(held.predecessor())?),
+            _ => Ok(false),
+        }
+    }
+
+    /// Asks the node's relay for the private items a proposal at this round's height names.
+    fn want_private_items(&self, error: &FinalityError) {
+        let Some(items) = error.missing_private_items() else {
+            return;
+        };
+        let height = self.round().context().height();
+        let noted = self.with_engine_read(|engine| {
+            engine.want_private_items(items, height);
+            Ok(())
+        });
+        if let Err(error) = noted {
+            tracing::debug!(%error, "the wanted private items could not be noted");
+        }
+    }
+
+    /// Runs a proposed cut on a copy of the engine; `None` when it has to wait or the head moved.
+    pub(super) fn run_proposed_cut(
+        &mut self,
+        envelope: &ProposalEnvelope,
+    ) -> Result<Option<PreparedProposalCandidate>, FinalityError> {
+        // Use the head on which this round opened.
+        // Sync may already have installed the cut being considered here.
+        let expected_head = self.observed_head;
+        match self.with_engine_copy(|engine| engine.prepare_proposal_candidate(envelope.clone())) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(FinalityError::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact))) => {
+                self.defer_message(ConsensusMessage::Proposal(Box::new(envelope.clone())))?;
+                Ok(None)
+            }
+            Err(FinalityError::Engine(CutEngineError::HeadMoved)) => {
+                self.rebase()?;
+                Ok(None)
+            }
+            Err(error) if error.missing_private_items().is_some() => {
+                // Fetch the missing work before retrying the proposal.
+                self.want_private_items(&error);
+                self.defer_message(ConsensusMessage::Proposal(Box::new(envelope.clone())))?;
+                Ok(None)
+            }
+            Err(error) => {
+                if self.head_changed(expected_head)? {
+                    self.rebase()?;
+                    return Ok(None);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn admit_certificate(
+        &mut self,
+        certificate: Certificate,
+    ) -> Result<(), FinalityError> {
+        match self.round().validate_certificate(&certificate) {
+            Ok(()) => {
+                for (held, certified) in self.round().contradicted_by(&certificate) {
+                    self.note_equivocation(&held, &certified);
+                }
+                self.ensure_active_certificate_matches_catchup(&certificate)?;
+                let previous_valid = self.round().valid_value();
+                self.round
+                    .as_mut()
+                    .expect("active finality round")
+                    .admit_certificate(certificate)?;
+                if self.round().valid_value() != previous_valid {
+                    self.persist_view_recovery()?;
+                }
+                Ok(())
+            }
+            Err(RoundError::FutureView) => {
+                self.round().validate_stale_certificate(&certificate)?;
+                self.ensure_active_certificate_matches_catchup(&certificate)?;
+                let body = certificate.body();
+                self.certified_future_view = Some(
+                    self.certified_future_view
+                        .map_or(body.view(), |view| view.max(body.view())),
+                );
+                for signed in certificate.signatures() {
+                    if signed.signer_index != self.seat.signer_index {
+                        self.future_view_progress
+                            .entry(signed.signer_index)
+                            .and_modify(|view| *view = (*view).max(body.view()))
+                            .or_insert(body.view());
+                    }
+                }
+                if self.round().retains_view(body.view()) {
+                    self.defer_message(ConsensusMessage::Certificate(certificate))?;
+                } else {
+                    self.ingress_needs_retry = true;
+                }
+                Ok(())
+            }
+            Err(RoundError::StaleView) => self.admit_certified_catchup(certificate),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn admit_certified_catchup(&mut self, certificate: Certificate) -> Result<(), FinalityError> {
+        self.round().validate_stale_certificate(&certificate)?;
+        let body = certificate.body();
+        if body.phase() != VotePhase::Precommit || body.value_digest() == nil_value() {
+            return Ok(());
+        }
+        let candidate_id = body.value_digest();
+        if self
+            .round()
+            .certified_precommit_value()
+            .is_some_and(|active| active != candidate_id)
+        {
+            return Err(FinalityError::ConflictingCertifiedCut);
+        }
+        if !self.certified_catchup.is_empty() && !self.certified_catchup.contains_key(&candidate_id)
+        {
+            return Err(FinalityError::ConflictingCertifiedCut);
+        }
+        let view = body.view();
+        let key = (candidate_id, view);
+        let pairs_with_proposal = self.stale_proposals.contains_key(&key);
+        let certificates = self.certified_catchup.entry(candidate_id).or_default();
+        match certificates.get(&view) {
+            Some(existing) if existing == &certificate => {}
+            Some(existing) if certificate_precedes(&certificate, existing) => {
+                certificates.insert(view, certificate);
+            }
+            Some(_) => {}
+            None if certificates.len() < MAX_CERTIFIED_CATCHUP_CERTIFICATES => {
+                certificates.insert(view, certificate);
+            }
+            None if pairs_with_proposal => {
+                let discard = certificates
+                    .iter()
+                    .max_by(|(_, left), (_, right)| certificate_order(left, right))
+                    .map(|(view, _)| *view)
+                    .expect("full catch-up certificate set has an entry");
+                certificates.remove(&discard);
+                certificates.insert(view, certificate);
+            }
+            None => {
+                self.ingress_needs_retry = true;
+                return Ok(());
+            }
+        }
+        let certificate = self
+            .certified_catchup_certificate(candidate_id, view)
+            .expect("accepted certified catch-up entry");
+        if let Some(envelope) = self.stale_proposals.remove(&key)
+            && let Err(error) = self.admit_certified_catchup_proposal(envelope, certificate)
+        {
+            if error.requires_finality_halt() {
+                return Err(error);
+            }
+            tracing::debug!(%error, "cached proposal rejected during certified catch-up");
+        }
+        Ok(())
+    }
+
+    fn ensure_active_certificate_matches_catchup(
+        &self,
+        certificate: &Certificate,
+    ) -> Result<(), FinalityError> {
+        let body = certificate.body();
+        if body.phase() != VotePhase::Precommit || body.value_digest() == nil_value() {
+            return Ok(());
+        }
+        if self
+            .round()
+            .certified_precommit_value()
+            .is_some_and(|value| value != body.value_digest())
+        {
+            return Err(FinalityError::ConflictingCertifiedCut);
+        }
+        if !self.certified_catchup.is_empty()
+            && !self.certified_catchup.contains_key(&body.value_digest())
+        {
+            return Err(FinalityError::ConflictingCertifiedCut);
+        }
+        Ok(())
+    }
+
+    fn retain_stale_proposal(&mut self, envelope: ProposalEnvelope) -> Result<(), FinalityError> {
+        self.round()
+            .validate_stale_proposal_context(envelope.proposal(), envelope.polc())?;
+        let candidate_id = envelope.candidate().id();
+        let view = envelope.proposal().body().view();
+        if let Some(certificate) = self.certified_catchup_certificate(candidate_id, view) {
+            return self.admit_certified_catchup_proposal(envelope, certificate);
+        }
+        self.validate_certified_availability_receipt(envelope.availability_receipt())?;
+        let key = (candidate_id, view);
+        if let Some(existing) = self.stale_proposals.get(&key) {
+            // The relay must be able to redeliver a different envelope once the proof arrives.
+            self.ingress_needs_retry |= existing != &envelope;
+            return Ok(());
+        }
+        if self.stale_proposals.len() >= MAX_STALE_PROPOSAL_CACHE {
+            self.ingress_needs_retry = true;
+            return Ok(());
+        }
+        self.stale_proposals.insert(key, envelope);
+        Ok(())
+    }
+
+    fn admit_certified_catchup_proposal(
+        &mut self,
+        envelope: ProposalEnvelope,
+        certificate: Certificate,
+    ) -> Result<(), FinalityError> {
+        let body = certificate.body();
+        if body.height() != envelope.candidate().commitment().height()
+            || body.value_digest() != envelope.candidate().id()
+        {
+            return Err(FinalityError::ConflictingCertifiedCut);
+        }
+        self.round().validate_certified_stale_proposal(
+            envelope.proposal(),
+            envelope.polc(),
+            &certificate,
+        )?;
+        self.validate_certified_availability_receipt(envelope.availability_receipt())?;
+        if self.holds_cut_of(&envelope)? {
+            if let Some(held) = self.prepared.get_mut(&body.value_digest()) {
+                held.replace_envelope(envelope);
+            }
+            return Ok(());
+        }
+        let expected_head = self.observed_head;
+        let copy = envelope.clone();
+        let prepared = match self.with_engine_copy(|engine| engine.prepare_proposal_candidate(copy))
+        {
+            Ok(prepared) => prepared,
+            Err(FinalityError::Engine(CutEngineError::HeadMoved)) => {
+                self.rebase()?;
+                return Ok(());
+            }
+            Err(error) if error.is_missing_work() => {
+                self.defer_message(ConsensusMessage::Proposal(Box::new(envelope)))?;
+                return Ok(());
+            }
+            Err(error) if error.missing_private_items().is_some() => {
+                // A certified proposal can still be missing local items.
+                // Fetch them from peers before retrying it.
+                self.want_private_items(&error);
+                self.defer_message(ConsensusMessage::Proposal(Box::new(envelope)))?;
+                return Ok(());
+            }
+            Err(error) => {
+                if self.head_changed(expected_head)? {
+                    self.rebase()?;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let candidate_id = prepared.candidate().id();
+        if candidate_id != body.value_digest() {
+            return Err(FinalityError::MissingPreparedProposal);
+        }
+        if !self.prepared.contains_key(&candidate_id)
+            && self.prepared.len() >= MAX_PREPARED_PROPOSALS
+        {
+            self.prepared.clear();
+            self.blocked_certificates.clear();
+        }
+        self.prepared.insert(candidate_id, prepared);
+        Ok(())
+    }
+
+    pub(super) fn ready_certified_catchup(&self) -> Option<Certificate> {
+        let (candidate_id, certificates) = self.certified_catchup.iter().next()?;
+        self.prepared.contains_key(candidate_id).then(|| {
+            certificates
+                .values()
+                .min_by(|left, right| certificate_order(left, right))
+                .expect("nonempty catch-up certificate map")
+                .clone()
+        })
+    }
+
+    fn certified_catchup_certificate(
+        &self,
+        candidate_id: Hash384,
+        view: u64,
+    ) -> Option<Certificate> {
+        self.certified_catchup
+            .get(&candidate_id)
+            .and_then(|certificates| certificates.get(&view))
+            .cloned()
+    }
+}
+
+fn certificate_order(left: &Certificate, right: &Certificate) -> Ordering {
+    if certificate_precedes(left, right) {
+        Ordering::Less
+    } else if certificate_precedes(right, left) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn certificate_precedes(candidate: &Certificate, current: &Certificate) -> bool {
+    candidate.body().view() < current.body().view()
+        || (candidate.body().view() == current.body().view()
+            && candidate.encode() < current.encode())
+}
+
+#[cfg(test)]
+#[path = "catchup_tests.rs"]
+mod tests;

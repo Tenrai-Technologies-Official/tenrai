@@ -1,0 +1,35 @@
+[package]
+name = "tenrai-miner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
+futures-util.workspace = true
+hex.workspace = true
+nvml-wrapper = "=0.13.0"
+opencl3 = "=0.12.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tenq = { package = "tenrai-tenq", path = "../../crates/tenq" }
+tenrai-metrics = { path = "../../crates/metrics" }
+tenrai-mining = { path = "../../crates/mining" }
+tenrai-primitives = { path = "../../crates/primitives" }
+tenrai-transport = { path = "../../crates/transport" }
+tenrai-traidag = { path = "../../crates/traidag" }
+
+[dev-dependencies]
+rcgen.workspace = true
+reqwest.workspace = true
+tower.workspace = true
+tenrai-node = { path = "../../crates/node" }
+tenrai-stratum-bridge = { path = "../stratum-bridge" }

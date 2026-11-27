@@ -1,0 +1,39 @@
+{
+  "derivation_version": 1,
+  "entries": [
+    {
+      "account": 0,
+      "chain_id": "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131",
+      "ml_kem768_public_key_sha3_256": "47df1cb1371625db90d235791ee198f06d62c52b61d0db49b3d5c5808a173049",
+      "owner_authorization_secret": "2477f7691cf4058fbc48d793c44964357e0e645f3c3c3c9b26681a1d5109e771",
+      "passphrase": "",
+      "registration_public_key_sha3_256": "f98dbb5336191dae02af1ce95bb1e2798c6d6ae2ec791295f3bdaa7b6b60fade"
+    },
+    {
+      "account": 1,
+      "chain_id": "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131",
+      "ml_kem768_public_key_sha3_256": "9a7448c93f48f6cdc5a017d0b3a67f3d34c2076b504c0ddc05a3a0c223e10c27",
+      "owner_authorization_secret": "9bdb34501d94fdf8f92a5531f64e4fc8adcb0b3240b5c01bc482aae07ae750cb",
+      "passphrase": "",
+      "registration_public_key_sha3_256": "42f2b4225eebda257e9ee37bf4ed614c8389457821582662694086201a9ddf95"
+    },
+    {
+      "account": 0,
+      "chain_id": "323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232",
+      "ml_kem768_public_key_sha3_256": "da3b5c8c5af48b096144479c7398bf88b8f35f40cc809941f320482cfc62f365",
+      "owner_authorization_secret": "bd65a0e9afd71a5d4e73e9e0390d001c054dde21dbfb75f5d4c9618c6374caa3",
+      "passphrase": "",
+      "registration_public_key_sha3_256": "9d05139a9951d001aa5374d9fa8ab627197470d6fd283ff650e715b4e30edab5"
+    },
+    {
+      "account": 0,
+      "chain_id": "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131",
+      "ml_kem768_public_key_sha3_256": "d319e0d4edbb8b6f5f9a17af7d600de6de89136a77e5e4de1772498127f81209",
+      "owner_authorization_secret": "fff58ddbaecf7aadb244134c16ef2893b460e03e15b1a44ab4eea6a82767edd8",
+      "passphrase": "tenrai",
+      "registration_public_key_sha3_256": "161a3433106eda8e924447188ca4f56441e85c09404dc53670f37d472ac3ca49"
+    }
+  ],
+  "entropy": "1111111111111111111111111111111111111111111111111111111111111111",
+  "format": "tenrai-tsp2-key-derivation-test-vector-1"
+}

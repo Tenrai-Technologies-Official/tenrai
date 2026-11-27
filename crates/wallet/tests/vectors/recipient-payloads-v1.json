@@ -1,0 +1,95 @@
+{
+  "format": "recipient-payloads-v1",
+  "valid": [
+    {
+      "name": "one recipient",
+      "entries": [
+        {
+          "output": 0,
+          "payload_hex": "496e766f696365203432"
+        }
+      ],
+      "payload_hex": "005452500100000a496e766f696365203432"
+    },
+    {
+      "name": "three recipients, the third payment without one",
+      "entries": [
+        {
+          "output": 0,
+          "payload_hex": "52656e74204f63746f626572"
+        },
+        {
+          "output": 1,
+          "payload_hex": "44616e6b6520e29c93"
+        },
+        {
+          "output": 3,
+          "payload_hex": "4f726465722037"
+        }
+      ],
+      "payload_hex": "005452500100000c52656e74204f63746f62657201000944616e6b6520e29c930300074f726465722037"
+    },
+    {
+      "name": "bytes that are not text",
+      "entries": [
+        {
+          "output": 2,
+          "payload_hex": "00ff10"
+        }
+      ],
+      "payload_hex": "005452500102000300ff10"
+    },
+    {
+      "name": "the last output a transaction can have",
+      "entries": [
+        {
+          "output": 7,
+          "payload_hex": "78"
+        }
+      ],
+      "payload_hex": "005452500107000178"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty",
+      "payload_hex": ""
+    },
+    {
+      "name": "plain text",
+      "payload_hex": "496e766f696365203432"
+    },
+    {
+      "name": "the marker without entries",
+      "payload_hex": "0054525001"
+    },
+    {
+      "name": "another version",
+      "payload_hex": "005452500200000161"
+    },
+    {
+      "name": "an empty entry",
+      "payload_hex": "0054525001000000"
+    },
+    {
+      "name": "the same output twice",
+      "payload_hex": "00545250010100016101000162"
+    },
+    {
+      "name": "outputs out of order",
+      "payload_hex": "00545250010200016101000162"
+    },
+    {
+      "name": "a cut length",
+      "payload_hex": "00545250010000"
+    },
+    {
+      "name": "a cut payload",
+      "payload_hex": "00545250010000036162"
+    },
+    {
+      "name": "a byte after the last entry",
+      "payload_hex": "005452500100000161ff"
+    }
+  ]
+}

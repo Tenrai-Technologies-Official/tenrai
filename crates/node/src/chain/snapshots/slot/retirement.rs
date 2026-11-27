@@ -1,0 +1,527 @@
+use super::*;
+
+pub(super) fn read_store_retirement_unchecked(
+    data_dir: &Path,
+) -> Result<Option<StoreRetirementRecord>, SnapshotSlotError> {
+    let path = store_retirement_path(data_dir);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(SnapshotSlotError::RetirementMalformed);
+    }
+    let bytes = read_fixed_regular_file::<STORE_RETIREMENT_RECORD_BYTES>(&path)
+        .map_err(map_retirement_read_error)?;
+    Ok(Some(StoreRetirementRecord::decode(&bytes)?))
+}
+
+pub(super) fn read_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+) -> Result<Option<StoreRetirementRecord>, SnapshotSlotError> {
+    let retirement = read_store_retirement_unchecked(data_dir)?;
+    if let Some(retirement) = retirement {
+        retirement.validate_against(genesis)?;
+    }
+    Ok(retirement)
+}
+
+pub(super) fn write_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    retirement: StoreRetirementRecord,
+) -> Result<(), SnapshotSlotError> {
+    retirement.validate_against(genesis)?;
+    if let Some(previous) = read_store_retirement(data_dir, genesis)? {
+        previous.permits_update_to(retirement)?;
+        if previous == retirement {
+            return Ok(());
+        }
+    }
+
+    remove_stale_store_retirement_temporary(data_dir)?;
+    let temporary = store_retirement_temporary_path(data_dir);
+    let bytes = retirement.encode();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    let destination = store_retirement_path(data_dir);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(SnapshotSlotError::RetirementMalformed);
+        }
+        Ok(_) => replace_file_atomically(&temporary, &destination)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            install_file_atomically(&temporary, &destination)?
+        }
+        Err(error) => return Err(error.into()),
+    }
+    sync_directory(data_dir)
+}
+
+fn clear_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+) -> Result<(), SnapshotSlotError> {
+    let Some(_) = read_store_retirement(data_dir, genesis)? else {
+        return Ok(());
+    };
+    match fs::remove_file(store_retirement_path(data_dir)) {
+        Ok(()) => sync_directory(data_dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_stale_store_retirement_temporary(data_dir: &Path) -> Result<(), SnapshotSlotError> {
+    let temporary = store_retirement_temporary_path(data_dir);
+    match fs::symlink_metadata(&temporary) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(SnapshotSlotError::RetirementMalformed)
+        }
+        Ok(_) => {
+            fs::remove_file(&temporary)?;
+            sync_directory(data_dir)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn discard_prepared_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    slot_id: [u8; SLOT_ID_BYTES],
+) -> Result<(), SnapshotSlotError> {
+    let Some(record) = read_store_retirement(data_dir, genesis)? else {
+        return Ok(());
+    };
+    if record.phase != StoreRetirementPhase::Prepared || record.successor.id() != slot_id {
+        return Err(SnapshotSlotError::RetirementInProgress);
+    }
+    clear_store_retirement(data_dir, genesis)
+}
+
+fn retirement_predecessor(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    successor: RecoveredSlot,
+) -> Result<Option<StoreRetirementPredecessor>, SnapshotSlotError> {
+    if let Some(active) = read_active_slot(data_dir)? {
+        if active.genesis_id != genesis.genesis_id() {
+            return Err(SnapshotSlotError::SelectorGenesis);
+        }
+        require_directory(&slots_root(data_dir))?;
+        require_directory(&active.database_path(data_dir))?;
+        return Ok(
+            (active != successor).then_some(StoreRetirementPredecessor::Recovered(active.id()))
+        );
+    }
+
+    let main_store = data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY);
+    match fs::symlink_metadata(&main_store) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(SnapshotSlotError::ResetTargetType)
+        }
+        Ok(_) => Ok(Some(StoreRetirementPredecessor::Main)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Record the active store before publishing a verified successor.
+///
+/// A prepared record cannot delete anything. It only survives a selector switch that completes
+/// after the process has already lost its in-memory predecessor.
+pub(in crate::chain) fn prepare_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    successor: RecoveredSlot,
+) -> Result<(), SnapshotSlotError> {
+    reject_preserved_recovery_activation(
+        data_dir,
+        genesis,
+        read_recovery_journal(data_dir, genesis, rules)?,
+        Some(successor),
+    )?;
+    // The caller has already verified and opened the successor store.
+    if successor.genesis_id != genesis.genesis_id() {
+        return Err(SnapshotSlotError::SelectorGenesis);
+    }
+    if let Some(existing) = read_store_retirement(data_dir, genesis)? {
+        return (existing.successor == successor)
+            .then_some(())
+            .ok_or(SnapshotSlotError::RetirementInProgress);
+    }
+    let Some(predecessor) = retirement_predecessor(data_dir, genesis, successor)? else {
+        return Ok(());
+    };
+    write_store_retirement(
+        data_dir,
+        genesis,
+        StoreRetirementRecord::prepared(predecessor, successor),
+    )
+}
+
+/// Marks a prepared retirement as deletion-safe only after the successor selector is visible.
+pub(in crate::chain) fn activate_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    successor: RecoveredSlot,
+) -> Result<(), SnapshotSlotError> {
+    reject_preserved_recovery_activation(
+        data_dir,
+        genesis,
+        read_recovery_journal(data_dir, genesis, rules)?,
+        Some(successor),
+    )?;
+    let Some(record) = read_store_retirement(data_dir, genesis)? else {
+        return Ok(());
+    };
+    if record.successor != successor {
+        return match record.phase {
+            StoreRetirementPhase::Prepared => Ok(()),
+            StoreRetirementPhase::Active => Err(SnapshotSlotError::RetirementTargetMismatch),
+        };
+    }
+    let selected =
+        read_active_slot(data_dir)?.ok_or(SnapshotSlotError::RetirementTargetMismatch)?;
+    if selected != successor {
+        return Err(SnapshotSlotError::RetirementTargetMismatch);
+    }
+    require_directory(&slots_root(data_dir))?;
+    require_directory(&successor.database_path(data_dir))?;
+    if record.phase == StoreRetirementPhase::Prepared {
+        write_store_retirement(data_dir, genesis, record.activate())?;
+    }
+    Ok(())
+}
+
+/// Removes a predecessor only after the selected successor has been reopened and verified.
+///
+/// Ordinary deletion failures are retained for a later retry and never revoke the active store.
+pub(in crate::chain) fn finish_store_retirement(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    successor: RecoveredSlot,
+) -> Result<StoreRetirementStatus, SnapshotSlotError> {
+    reject_preserved_recovery_activation(
+        data_dir,
+        genesis,
+        read_recovery_journal(data_dir, genesis, rules)?,
+        Some(successor),
+    )?;
+    let Some(record) = read_store_retirement(data_dir, genesis)? else {
+        return Ok(StoreRetirementStatus::None);
+    };
+    if record.successor != successor {
+        return match record.phase {
+            StoreRetirementPhase::Prepared => Ok(StoreRetirementStatus::None),
+            StoreRetirementPhase::Active => Err(SnapshotSlotError::RetirementTargetMismatch),
+        };
+    }
+
+    activate_store_retirement(data_dir, genesis, rules, successor)?;
+    let record = read_store_retirement(data_dir, genesis)?
+        .ok_or(SnapshotSlotError::RetirementTargetMismatch)?;
+    if record.phase != StoreRetirementPhase::Active {
+        return Err(SnapshotSlotError::RetirementTargetMismatch);
+    }
+
+    let delete = match record.predecessor {
+        StoreRetirementPredecessor::Main => remove_optional_owned_directory(
+            &data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY),
+        )
+        .map(|_| ()),
+        StoreRetirementPredecessor::Recovered(id) => remove_unselected_staged_slot(data_dir, id),
+    };
+    match delete {
+        Ok(()) => match clear_store_retirement(data_dir, genesis) {
+            Ok(()) => Ok(StoreRetirementStatus::Retired),
+            Err(SnapshotSlotError::Io(_)) => Ok(StoreRetirementStatus::Deferred),
+            Err(error) => Err(error),
+        },
+        Err(SnapshotSlotError::Io(_)) => Ok(StoreRetirementStatus::Deferred),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn require_absent_bootstrap_target(path: &Path) -> Result<(), SnapshotSlotError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(SnapshotSlotError::BootstrapTargetNotFresh),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Deletes database state owned by this node without touching peer or identity data.
+///
+/// A reset marker is installed before deletion. If a deletion fails, the marker remains and
+/// normal opens fail closed until this operation is retried successfully.
+pub(in crate::chain) fn reset_database_layout(
+    data_dir: &Path,
+) -> Result<Vec<PathBuf>, SnapshotSlotError> {
+    let lock = acquire_data_directory_lock(data_dir)?;
+    let data_dir = lock.key.as_path();
+    begin_or_resume_reset(data_dir)?;
+
+    let [
+        walked_bridges,
+        main_store,
+        packages,
+        selector,
+        recovery,
+        recovery_temporary,
+        retirement,
+        retirement_temporary,
+        slots,
+        history,
+        history_check,
+        history_check_temporary,
+    ] = database_reset_target_paths(data_dir);
+
+    // Validate the whole layout before deleting any data.
+    // On a malformed or linked target, leave the retirement marker for the operator.
+    validate_optional_regular_file(&walked_bridges)?;
+    validate_optional_regular_file(&selector)?;
+    validate_optional_regular_file(&recovery)?;
+    validate_optional_regular_file(&recovery_temporary)?;
+    validate_optional_regular_file(&retirement)?;
+    validate_optional_regular_file(&retirement_temporary)?;
+    validate_optional_regular_file(&history_check)?;
+    validate_optional_regular_file(&history_check_temporary)?;
+    validate_optional_database_directory(&main_store)?;
+    validate_optional_database_directory(&packages)?;
+    validate_optional_database_directory(&history)?;
+    validate_optional_slots_directory(&slots)?;
+
+    let mut deleted = Vec::new();
+    remove_optional_regular_file(&walked_bridges, &mut deleted)?;
+    remove_optional_regular_file(&selector, &mut deleted)?;
+    remove_optional_regular_file(&recovery, &mut deleted)?;
+    remove_optional_regular_file(&recovery_temporary, &mut deleted)?;
+    remove_optional_regular_file(&retirement, &mut deleted)?;
+    remove_optional_regular_file(&retirement_temporary, &mut deleted)?;
+    remove_optional_regular_file(&history_check, &mut deleted)?;
+    remove_optional_regular_file(&history_check_temporary, &mut deleted)?;
+    remove_optional_slots_directory(&slots, &mut deleted)?;
+    remove_optional_directory_tree(&history, &mut deleted)?;
+    remove_optional_directory_tree(&packages, &mut deleted)?;
+    remove_optional_directory_tree(&main_store, &mut deleted)?;
+
+    clear_reset_marker(data_dir)?;
+    Ok(deleted)
+}
+
+/// Returns the database paths a database reset may remove, without including the lock or reset
+/// marker files.
+pub(in crate::chain) fn database_reset_targets(data_dir: &Path) -> Vec<PathBuf> {
+    Vec::from(database_reset_target_paths(data_dir))
+}
+
+fn database_reset_target_paths(data_dir: &Path) -> [PathBuf; 12] {
+    [
+        crate::p2p::bootstrap_client::walked_bridges_path(data_dir),
+        data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY),
+        data_dir.join(super::super::bootstrap::SNAPSHOT_PACKAGE_DIRECTORY),
+        active_slot_path(data_dir),
+        recovery_journal::path(data_dir),
+        recovery_journal::temporary_path(data_dir),
+        store_retirement_path(data_dir),
+        store_retirement_temporary_path(data_dir),
+        slots_root(data_dir),
+        super::super::bootstrap::history_store_root(data_dir),
+        super::super::history_journal::path(data_dir),
+        super::super::history_journal::temporary_path(data_dir),
+    ]
+}
+
+/// Moves a checked history store to the plain store path and retires the snapshot slot it
+/// replaces. Every step may run again after a crash: the snapshot slot stays selected until the
+/// checked store is in place, and the slot is removed only once nothing selects it.
+pub(in crate::chain) fn activate_history_store(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    anchor_head_record: [u8; FINALIZED_HEAD_RECORD_BYTES],
+    history: &Path,
+) -> Result<(), SnapshotSlotError> {
+    require_no_reset_in_progress(data_dir)?;
+    if read_recovery_journal(data_dir, genesis, rules)?.is_some() {
+        return Err(SnapshotSlotError::RecoveryInProgress);
+    }
+    if read_store_retirement_unchecked(data_dir)?.is_some() {
+        return Err(SnapshotSlotError::RetirementInProgress);
+    }
+    let selected = read_active_slot(data_dir)?;
+    if let Some(slot) = selected
+        && (slot.genesis_id != genesis.genesis_id()
+            || slot.recovery_head_record() != anchor_head_record)
+    {
+        return Err(SnapshotSlotError::HistoryActivation);
+    }
+    let main_store = data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY);
+    match (exists(history)?, exists(&main_store)?) {
+        (true, false) => {
+            validate_directory_tree(history)?;
+            fs::rename(history, &main_store)?;
+            sync_parent_directory(history)?;
+            sync_parent_directory(&main_store)?;
+        }
+        (false, true) => {}
+        _ => return Err(SnapshotSlotError::HistoryActivation),
+    }
+    if selected.is_some() {
+        fs::remove_file(active_slot_path(data_dir))?;
+        sync_directory(data_dir)?;
+    }
+    reclaim_inactive_slots(data_dir)
+}
+
+pub(super) fn exists(path: &Path) -> Result<bool, SnapshotSlotError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(SnapshotSlotError::ResetTargetType)
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn slots_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(SLOT_DIRECTORY)
+}
+
+pub(super) fn active_slot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ACTIVE_SLOT_FILE)
+}
+
+pub(super) fn store_retirement_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORE_RETIREMENT_FILE)
+}
+
+pub(super) fn store_retirement_temporary_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORE_RETIREMENT_TEMPORARY_FILE)
+}
+
+pub(super) fn reset_marker_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(RESET_MARKER_FILE)
+}
+
+pub(super) fn reset_marker_temporary_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(RESET_MARKER_TEMPORARY_FILE)
+}
+
+pub(super) fn slot_directory_name(id: [u8; SLOT_ID_BYTES]) -> String {
+    format!("snapshot-{}", hex::encode(id))
+}
+
+pub(super) fn temporary_slot_path(
+    data_dir: &Path,
+    id: [u8; SLOT_ID_BYTES],
+) -> Result<PathBuf, SnapshotSlotError> {
+    for _ in 0..MAX_SLOT_ID_ATTEMPTS {
+        let mut suffix = [0_u8; SLOT_ID_BYTES];
+        OsRng
+            .try_fill_bytes(&mut suffix)
+            .map_err(|_| SnapshotSlotError::Randomness)?;
+        let path = data_dir.join(format!(
+            ".{ACTIVE_SLOT_FILE}.{}-{}.tmp",
+            hex::encode(id),
+            hex::encode(suffix)
+        ));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(SnapshotSlotError::SlotNameExhausted)
+}
+
+pub(super) fn write_selector(
+    path: &Path,
+    bytes: &[u8; SLOT_RECORD_BYTES],
+) -> Result<(), SnapshotSlotError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn read_selector(path: &Path) -> Result<[u8; SLOT_RECORD_BYTES], SnapshotSlotError> {
+    read_fixed_regular_file(path).map_err(map_selector_read_error)
+}
+
+pub(super) fn read_active_slot(
+    data_dir: &Path,
+) -> Result<Option<RecoveredSlot>, SnapshotSlotError> {
+    let path = active_slot_path(data_dir);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(SnapshotSlotError::SelectorMalformed);
+    }
+    Ok(Some(RecoveredSlot::decode(&read_selector(&path)?)?))
+}
+
+pub(super) fn active_slot_id(
+    data_dir: &Path,
+) -> Result<Option<[u8; SLOT_ID_BYTES]>, SnapshotSlotError> {
+    Ok(read_active_slot(data_dir)?.map(RecoveredSlot::id))
+}
+
+/// What a restore that broke off before any journal named its slot left behind: as much as a
+/// whole state, which no later step can use.
+pub(in crate::chain) fn reclaim_unnamed_slots(data_dir: &Path) -> Result<(), SnapshotSlotError> {
+    if recovery_journal::read(data_dir)
+        .map_err(map_recovery_journal_error)?
+        .is_some()
+        || read_store_retirement_unchecked(data_dir)?.is_some()
+    {
+        return Ok(());
+    }
+    reclaim_inactive_slots(data_dir)
+}
+
+pub(super) fn reclaim_inactive_slots(data_dir: &Path) -> Result<(), SnapshotSlotError> {
+    let root = slots_root(data_dir);
+    let metadata = match fs::symlink_metadata(&root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(SnapshotSlotError::SlotType);
+    }
+    let active = active_slot_id(data_dir)?;
+    let recovery = recovery_journal::read(data_dir)
+        .map_err(map_recovery_journal_error)?
+        .map(RecoveryJournal::slot_id);
+    if let Some(id) = active {
+        require_directory(&RecoveredSlot::database_path_for_id(data_dir, id))?;
+    }
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let id = slot_id_from_directory_name(&entry.file_name())
+            .ok_or(SnapshotSlotError::SlotContents)?;
+        if Some(id) != active && Some(id) != recovery {
+            remove_directory_tree(&entry.path())?;
+        }
+    }
+    sync_directory(&root)
+}

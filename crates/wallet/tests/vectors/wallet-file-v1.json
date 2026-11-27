@@ -1,0 +1,29 @@
+{
+  "cases": [
+    {
+      "name": "right-password",
+      "password": "correct horse battery staple",
+      "result": {
+        "ok": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "wrong-password",
+      "password": "correct horse battery stapler",
+      "result": {
+        "error": "Unlock"
+      }
+    },
+    {
+      "file": "5452414953454544310100467c2384c383e6ff553a1fa91e1aa5dea7fcf9d76b6cf21187c3ebd057471b7a488f22d3145c0f65300000008bf94514ae6de2b29b99336ae8ac3eebb879804b7d126c1a57729164d40eebbd292761afb0eed97144f9f55e19b4a376",
+      "name": "changed-byte-60",
+      "password": "correct horse battery staple",
+      "result": {
+        "error": "Unlock"
+      }
+    }
+  ],
+  "description": "TRAISEED1 wallet files, protocol/wallet-file-v1.md: Argon2id (65536 KiB, 3 passes, 1 lane) and XChaCha20-Poly1305 with bytes 0..55 as associated data.",
+  "file": "5452414953454544310100467c2384c383e6ff553a1fa91e1aa5dea7fcf9d76b6cf21187c3ebd057471b7a488f22d3145c0f65300000008bf94514ae6ce2b29b99336ae8ac3eebb879804b7d126c1a57729164d40eebbd292761afb0eed97144f9f55e19b4a376",
+  "version": 1
+}

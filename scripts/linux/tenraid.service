@@ -1,0 +1,30 @@
+[Unit]
+Description=Tenrai mainnet node
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tenrai
+Group=tenrai
+UMask=0077
+WorkingDirectory=/var/lib/tenrai/mainnet
+ExecStartPre=/usr/bin/sha256sum --check --quiet /opt/tenrai/tenraid.sha256
+ExecStartPre=/bin/sh -c '/opt/tenrai/bin/tenraid --no-color genesis --network mainnet | cmp -s - /opt/tenrai/identity.txt'
+ExecStart=/opt/tenrai/bin/tenraid --no-color run --network mainnet --data-dir /var/lib/tenrai/mainnet
+KillSignal=SIGINT
+TimeoutStopSec=600
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=10
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/tenrai/mainnet
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[package]
+name = "stwo-air-utils"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Utility functions for AIR (Algebraic Intermediate Representation) in STWO"
+
+[dependencies]
+bytemuck = { workspace = true, features = ["extern_crate_alloc", "min_const_generics"] }
+itertools.workspace = true
+rayon.workspace = true
+stwo = { workspace = true, features = ["prover"] }
+stwo-air-utils-derive.workspace = true
+
+[lib]
+bench = false

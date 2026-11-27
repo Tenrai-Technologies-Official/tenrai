@@ -1,0 +1,42 @@
+[package]
+name = "tenrai-wallet-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tenrai-wallet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+qrcode.workspace = true
+rand_core.workspace = true
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "limits"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tower-http.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+tenrai-auth = { path = "../../crates/auth" }
+tenrai-client-api = { path = "../../crates/client-api" }
+tenrai-mining = { path = "../../crates/mining" }
+tenrai-platform.workspace = true
+tenrai-primitives = { path = "../../crates/primitives" }
+tenrai-traidag = { path = "../../crates/traidag" }
+tenrai-transport = { path = "../../crates/transport" }
+tenrai-wallet = { path = "../../crates/wallet" }
+tenrai-wire = { path = "../../crates/wire" }
+
+[dev-dependencies]
+reqwest.workspace = true
+tenrai-node = { path = "../../crates/node" }

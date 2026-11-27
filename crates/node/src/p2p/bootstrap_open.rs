@@ -1,0 +1,477 @@
+use super::{
+    bootstrap_client::{
+        BootstrapClient, SnapshotBridgeAdmission, SnapshotBridgeAdmissionError,
+        SnapshotBridgeRecoveryCoordinator, SnapshotBridgeRecoveryError, SnapshotBridgeSource,
+        VerifiedSnapshotBridgeRecovery, WalkedBridges, WalkedBridgesError, discard_download_stages,
+        seed_walked_bridges,
+    },
+    bootstrap_sync::{
+        BootstrapSegmentAdmissionError, MAX_BOOTSTRAP_PEERS, PeerBootstrapController,
+        PeerBootstrapError, PeerBootstrapInstallError, PeerBootstrapTarget,
+    },
+    bootstrap_wire::BootstrapSnapshotBridgeRequest,
+    host::NodeHost,
+    identity,
+    staged_tail_client::{StagedTailClient, TailHello},
+    staged_tail_recovery::{StagedTailRecoveryError, recover_staged_tail},
+    swarm::SwarmPeer,
+};
+use crate::{
+    ChainStoreError, CutEngine, DiskPressureConfig, DiskPressureMode, DiskPressureMonitor,
+    SharedCutEngine, StorageConfig, StorageStatus, TenQDatasetSettings, TraiDagChainStore,
+    chain::bootstrap::AutomaticSnapshotRecoveryTarget, load_or_create_mldsa_identity,
+    prepare_tenq_datasets, spawn_tenq_dataset_service,
+};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs, io,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tenrai_traidag::{
+    ActiveCommittee, CertifiedSnapshotBridgeLimits, FinalizedHead, GenesisState, RuleSchedule,
+    SegmentDescriptor, SnapshotSemanticLimits, TrustedFinalizedCheckpoint,
+    require_mainnet_finalized_checkpoint,
+};
+use tenrai_traidag_storage::BootstrapBundlePackageLimits;
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+mod bridge_walk;
+use bridge_walk::*;
+#[cfg(test)]
+pub(crate) use staged::GONE_BEFORE_THE_TAIL;
+mod staged;
+use staged::*;
+
+const MAX_PINNED_SNAPSHOT_PEERS: usize = super::bootstrap_sync::MAX_PINNED_BOOTSTRAP_PEERS;
+/// Epoch ends a bridge walk keeps as package targets; providers keep packages for the newest two.
+const KEPT_BRIDGE_TARGETS: usize = 3;
+/// Committees a bridge walk keeps: a package's state still names cuts that the committees of
+/// the two epochs before its own signed.
+const KEPT_BRIDGE_COMMITTEES: usize = KEPT_BRIDGE_TARGETS + 2;
+const RECOVERY_SEGMENT_WRITE_SLACK_BYTES: u64 = 64 * 1024;
+const TAIL_BUSY_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const TAIL_BUSY_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const AUTOMATIC_TAIL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Local services required while a staged snapshot catches up.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeerSnapshotRuntimeOptions {
+    pub tenq_dataset: Option<TenQDatasetSettings>,
+    pub disk_pressure: Option<DiskPressureConfig>,
+    pub replace_existing: bool,
+}
+
+/// A recovered engine that has reached its certified target and may serve the network.
+pub struct PeerSnapshotRuntime {
+    engine: SharedCutEngine,
+    disk_pressure: Option<DiskPressureMonitor>,
+}
+
+struct ScopedRecoveryTask(Option<tokio::task::JoinHandle<()>>);
+
+impl ScopedRecoveryTask {
+    async fn stop(&mut self) {
+        if let Some(task) = self.0.take() {
+            stop_recovery_task(task).await;
+        }
+    }
+}
+
+impl Drop for ScopedRecoveryTask {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl PeerSnapshotRuntime {
+    pub fn into_parts(self) -> (SharedCutEngine, Option<DiskPressureMonitor>) {
+        (self.engine, self.disk_pressure)
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "both variants are large and the value lives for one recovery only"
+)]
+enum PeerSnapshotStage {
+    Active(TraiDagChainStore),
+    Staged(crate::chain::bootstrap::StagedSnapshotRecovery),
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "decided once per recovery; boxing would lose Copy for no gain"
+)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SnapshotRecoveryIntent {
+    Explicit,
+    AutomaticFresh,
+    AutomaticHistoryReplacement { local: LocalChain },
+    AutomaticHistoryResume,
+}
+
+/// What a node that replaces its store finalized itself. Its head rarely is an epoch end, so no
+/// bridge starts there; the walk from genesis has to pass the last epoch end it knows instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LocalChain {
+    head_height: u64,
+    epoch_end: Option<FinalizedHead>,
+}
+
+impl LocalChain {
+    /// Whether a link from `from` up to `reached` stays on this chain.
+    fn allows(self, from: u64, reached: FinalizedHead) -> bool {
+        let Some(end) = self.epoch_end else {
+            return true;
+        };
+        match reached.height().cmp(&end.height()) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => reached == end,
+            std::cmp::Ordering::Greater => from >= end.height(),
+        }
+    }
+}
+
+impl SnapshotRecoveryIntent {
+    const fn allows_absence(self) -> bool {
+        !matches!(self, Self::Explicit)
+    }
+
+    /// Only a fresh node chooses a recovery target from peers.
+    const fn selects_automatic_target(self) -> bool {
+        matches!(self, Self::AutomaticFresh)
+    }
+
+    const fn preserves_active_store(self) -> bool {
+        matches!(
+            self,
+            Self::AutomaticHistoryReplacement { .. } | Self::AutomaticHistoryResume
+        )
+    }
+
+    /// A durable preserved handoff may only reopen its existing staged slot.
+    const fn resumes_preserved_recovery(self) -> bool {
+        matches!(self, Self::AutomaticHistoryResume)
+    }
+
+    const fn starts_new_preserved_recovery(self) -> bool {
+        matches!(self, Self::AutomaticHistoryReplacement { .. })
+    }
+
+    const fn minimum_snapshot_height(self) -> Option<u64> {
+        match self {
+            Self::AutomaticHistoryReplacement { local } => Some(local.head_height),
+            Self::Explicit | Self::AutomaticFresh | Self::AutomaticHistoryResume => None,
+        }
+    }
+
+    const fn local_chain(self) -> Option<LocalChain> {
+        match self {
+            Self::AutomaticHistoryReplacement { local } => Some(local),
+            Self::Explicit | Self::AutomaticFresh | Self::AutomaticHistoryResume => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SnapshotRecoveryTargetPolicy {
+    Fresh,
+    ReplaceExisting,
+    PreserveExisting,
+}
+
+mod budget;
+use budget::RecoverySegmentBudget;
+
+/// Local inputs fixed before an authenticated peer snapshot download begins.
+#[derive(Clone)]
+pub(crate) struct PeerBootstrapOpen {
+    trust: RecoveryTrust,
+    peers: Vec<SwarmPeer>,
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryTrust {
+    checkpoint: Option<TrustedFinalizedCheckpoint>,
+    local_chain: Option<LocalChain>,
+    compiled_genesis_source: Option<SnapshotBridgeSource>,
+    package_limits: BootstrapBundlePackageLimits,
+    semantic_limits: SnapshotSemanticLimits,
+}
+
+#[derive(Clone)]
+struct RecoveryStore<'a> {
+    data_dir: &'a Path,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+}
+
+impl RecoveryStore<'_> {
+    fn begin_session(&self) -> Result<crate::chain::bootstrap::ChainStoreSession, ChainStoreError> {
+        TraiDagChainStore::begin_session(self.data_dir, self.rules, self.genesis.clone())
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum PeerBootstrapOpenError {
+    #[error("peer bootstrap checkpoint does not match the local genesis descriptor")]
+    CheckpointMismatch,
+    #[error("peer bootstrap requires between one and {MAX_BOOTSTRAP_PEERS} pinned peers")]
+    PeerCount,
+    #[error("peer bootstrap pins must use distinct transport identities")]
+    DuplicatePeer,
+    #[error("peer bootstrap pins must use distinct node identities")]
+    DuplicateNodeIdentity,
+    #[error("peer bootstrap pins must not reuse a transport address")]
+    DuplicateAddress,
+    #[error("a certified snapshot bridge did not advance its trusted source")]
+    BridgeProgress,
+    #[error(
+        "no certified snapshot offered by the pinned peers is newer than the local finalized head"
+    )]
+    NoNewerSnapshot,
+    #[error("the bridges peers serve leave the chain this node finalized at height {0}")]
+    LeavesLocalChain(u64),
+    #[error(transparent)]
+    WalkedBridges(#[from] WalkedBridgesError),
+    #[error("the authorized history recovery journal is no longer available")]
+    PreservedRecoveryResumeMissing,
+    #[error("peer bootstrap has no trusted checkpoint source")]
+    CheckpointRequired,
+    #[error(transparent)]
+    Chain(#[from] ChainStoreError),
+    #[error(transparent)]
+    Transport(#[from] io::Error),
+    #[error(transparent)]
+    Download(#[from] PeerBootstrapError),
+    #[error(transparent)]
+    Bridge(#[from] SnapshotBridgeRecoveryError),
+    #[error(transparent)]
+    Install(#[from] PeerBootstrapInstallError),
+}
+
+impl PeerBootstrapOpen {
+    fn new(trust: RecoveryTrust, peers: Vec<SwarmPeer>) -> Result<Self, PeerBootstrapOpenError> {
+        require_peer_count(&peers)?;
+        Ok(Self { trust, peers })
+    }
+}
+
+/// Recovers a selected node before public services start.
+///
+/// The configured peers are transport pins, not a source of checkpoint or chain identity.
+pub async fn start_compiled_mainnet_peer_bootstrap(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    peers: Vec<SwarmPeer>,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<PeerSnapshotRuntime> {
+    start_compiled_mainnet_peer_bootstrap_with_intent(
+        data_dir,
+        rules,
+        genesis,
+        storage_config,
+        peers,
+        options,
+        SnapshotRecoveryIntent::Explicit,
+    )
+    .await?
+    .ok_or_else(|| io::Error::other("peer snapshot recovery did not start"))
+}
+
+/// Attempts startup recovery without replacing an existing local database.
+pub async fn try_start_compiled_mainnet_peer_bootstrap(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    peers: Vec<SwarmPeer>,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    start_compiled_mainnet_peer_bootstrap_with_intent(
+        data_dir,
+        rules,
+        genesis,
+        storage_config,
+        peers,
+        options,
+        SnapshotRecoveryIntent::AutomaticFresh,
+    )
+    .await
+}
+
+/// Attempts a persisted history recovery of a node that holds a store.
+///
+/// This path bypasses the ordinary direct-tail source selection. The walk from genesis has to pass
+/// the last epoch end this node finalized, and the store stays until the new one is whole.
+pub async fn try_start_history_handoff_peer_bootstrap(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    peers: Vec<SwarmPeer>,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    require_snapshot_recovery_storage_config(storage_config)?;
+    let data_dir = data_dir.as_ref();
+    let intent = history_handoff_recovery_intent(data_dir, rules, genesis.clone(), storage_config)?;
+
+    start_compiled_mainnet_peer_bootstrap_with_intent(
+        data_dir,
+        rules,
+        genesis,
+        storage_config,
+        peers,
+        options,
+        intent,
+    )
+    .await
+}
+
+fn history_handoff_recovery_intent(
+    data_dir: &Path,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+) -> io::Result<SnapshotRecoveryIntent> {
+    let mut session =
+        TraiDagChainStore::begin_session(data_dir, rules, genesis).map_err(io::Error::other)?;
+    if session
+        .has_authorized_preserved_snapshot_recovery()
+        .map_err(io::Error::other)?
+    {
+        return Ok(SnapshotRecoveryIntent::AutomaticHistoryResume);
+    }
+
+    let chain = session.open(storage_config).map_err(io::Error::other)?;
+    let status = chain.storage_status().map_err(io::Error::other)?;
+    if !allows_automatic_history_replacement(status) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history recovery cannot preserve this local storage profile",
+        ));
+    }
+    let head = chain.finalized_head().map_err(io::Error::other)?.height();
+    let path_end = seed_walked_bridges(data_dir, &chain).map_err(io::Error::other)?;
+    let epoch_end = chain
+        .store()
+        .held_epoch_end(chain.genesis(), chain.rules(), head)
+        .map_err(io::Error::other)?
+        .or(path_end);
+    Ok(SnapshotRecoveryIntent::AutomaticHistoryReplacement {
+        local: LocalChain {
+            head_height: head,
+            epoch_end,
+        },
+    })
+}
+
+async fn start_compiled_mainnet_peer_bootstrap_with_intent(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    peers: Vec<SwarmPeer>,
+    options: PeerSnapshotRuntimeOptions,
+    intent: SnapshotRecoveryIntent,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    require_snapshot_recovery_storage_config(storage_config)?;
+    let data_dir = data_dir.as_ref();
+    if peers.len() > MAX_PINNED_SNAPSHOT_PEERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "peer snapshot bootstrap accepts at most 48 pinned peers",
+        ));
+    }
+    if !peers.is_empty() {
+        require_distinct_pinned_peers(&peers).map_err(io::Error::other)?;
+    }
+    let automatic_target = if intent.selects_automatic_target() {
+        let session = TraiDagChainStore::begin_session(data_dir, rules, genesis.clone())
+            .map_err(io::Error::other)?;
+        Some(
+            session
+                .automatic_snapshot_recovery_target()
+                .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
+    if automatic_target == Some(AutomaticSnapshotRecoveryTarget::ExistingRecoveryPending) {
+        warn!("leaving an unselected snapshot recovery for later cleanup");
+        return Ok(None);
+    }
+    if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Existing) {
+        return Ok(None);
+    }
+    if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Fresh) && peers.is_empty() {
+        return Ok(None);
+    }
+    if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Resume) {
+        let completed = {
+            let mut session = TraiDagChainStore::begin_session(data_dir, rules, genesis.clone())
+                .map_err(io::Error::other)?;
+            session
+                .open_completed_snapshot_activation(storage_config)
+                .map_err(io::Error::other)?
+        };
+        if let Some(chain) = completed {
+            let monitor = recovery_disk_monitor(data_dir, options.disk_pressure)?;
+            let (engine, monitor) =
+                prepare_recovered_engine(chain, options.tenq_dataset, monitor, false).await?;
+            return Ok(Some(PeerSnapshotRuntime {
+                engine,
+                disk_pressure: Some(monitor),
+            }));
+        }
+    }
+    let fresh = automatic_target == Some(AutomaticSnapshotRecoveryTarget::Fresh);
+    // The recovery future is large; on the heap it stays off the caller's stack.
+    match Box::pin(recover_from_peers(
+        data_dir,
+        rules,
+        genesis,
+        storage_config,
+        peers,
+        options,
+        intent,
+    ))
+    .await
+    {
+        // Keep the verified snapshot staged if its pinned peers are unreachable.
+        // The next start can resume tail replay from that state.
+        Err(error) if fresh && keeps_the_staged_snapshot(&error) => {
+            warn!(%error, "the checked snapshot stays staged; the next start replays its tail");
+            Err(error)
+        }
+        // A fresh node can fall back to genesis if snapshot startup fails.
+        // Discard the files left by that incomplete attempt.
+        Err(error) if fresh => {
+            warn!(%error, "no snapshot start; syncing from genesis");
+            TraiDagChainStore::reset_database_layout(data_dir).map_err(io::Error::other)?;
+            discard_download_stages(data_dir)?;
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+/// Keep a verified snapshot if its pinned peers are temporarily unavailable.
+fn keeps_the_staged_snapshot(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StagedTailRecoveryError>())
+        .is_some_and(StagedTailRecoveryError::is_transient)
+}
+
+#[cfg(test)]
+#[path = "bootstrap_open_tests.rs"]
+mod tests;

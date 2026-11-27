@@ -1,0 +1,30 @@
+services:
+  tenraid:
+    command:
+      - --no-color
+      - run
+      - --network
+      - mainnet
+      - --data-dir
+      - /var/lib/tenrai/mainnet
+      - --config
+      - /run/tenrai-validator/node.json
+      - --storage-mode
+      - "${TENRAI_STORAGE_MODE:-full}"
+      - --tenq-threads
+      - "${TENRAI_TENQ_THREADS:-4}"
+    ports: !override
+      - "28700:28700/udp"
+      - "28704:28704/udp"
+    volumes:
+      - type: bind
+        source: "${TENRAI_VALIDATOR_DATA_ROOT:?Set TENRAI_VALIDATOR_DATA_ROOT to the parent of the mainnet data directory}"
+        target: /var/lib/tenrai
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${TENRAI_VALIDATOR_DIR:?Set TENRAI_VALIDATOR_DIR to the validator configuration directory}"
+        target: /run/tenrai-validator
+        read_only: true
+        bind:
+          create_host_path: false

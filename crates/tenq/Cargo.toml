@@ -1,0 +1,14 @@
+[package]
+name = "tenrai-tenq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TenQ proof-of-work engine for Tenrai"
+
+[lib]
+name = "tenq"
+path = "src/lib.rs"
+
+[dev-dependencies]
+serde_json.workspace = true

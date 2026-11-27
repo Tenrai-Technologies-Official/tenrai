@@ -1,0 +1,118 @@
+use super::*;
+use crate::chain::engine::tests::directory;
+
+fn packages(label: &str, heights: &[u64]) -> PathBuf {
+    let root = directory(label);
+    fs::create_dir_all(&root).unwrap();
+    for height in heights {
+        fs::create_dir(root.join(package_name(*height))).unwrap();
+    }
+    root
+}
+
+#[test]
+fn newer_unbridged_exports_do_not_displace_the_last_usable_package() {
+    let root = packages("package-prune-usable", &[10, 20, 30, 40]);
+    let (kept, removed) = prune_packages(&root, 2, Some(10)).unwrap();
+    assert_eq!(kept, vec![40, 30, 10]);
+    assert_eq!(removed, vec![20]);
+    for height in [10, 30, 40] {
+        assert!(package_written(&root, height));
+    }
+    // Publication of a replacement makes the older directory reclaimable next pass.
+    let (_, removed) = prune_packages(&root, 2, Some(40)).unwrap();
+    assert_eq!(removed, vec![10]);
+    assert!(!package_written(&root, 10));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_pruned_provider_holds_one_usable_package_beside_a_newer_export() {
+    let root = packages("package-prune-pruned-usable", &[10, 20, 30]);
+    let (_, removed) = prune_packages(&root, 1, Some(10)).unwrap();
+    assert_eq!(removed, vec![20]);
+    assert!(package_written(&root, 10));
+    assert!(package_written(&root, 30));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_failed_directory_publication_keeps_the_previous_usable_directory() {
+    let root = packages("package-publication-failure", &[10, 20]);
+    let stage = root.join("staging");
+    fs::create_dir(&stage).unwrap();
+    assert!(
+        tenrai_platform::install_directory_durably(&stage, &root.join(package_name(20))).is_err()
+    );
+    assert!(package_written(&root, 10));
+    assert!(package_written(&root, 20));
+    assert!(stage.is_dir());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn new_packages_do_not_delete_bounded_active_final_phase_packages() {
+    let root = packages("package-prune-active-transfer", &[10, 20, 30, 40, 50]);
+    let (kept, removed) = prune_packages_with_transfers(&root, 1, Some(40), &[10, 20]).unwrap();
+    assert_eq!(kept, vec![50, 40, 20, 10]);
+    assert_eq!(removed, vec![30]);
+    let (_, removed) = prune_packages_with_transfers(&root, 1, Some(50), &[]).unwrap();
+    assert_eq!(removed, vec![40, 20, 10]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_epoch_end_a_restart_passed_by_is_due_until_its_package_is_written() {
+    use crate::chain::engine::{CutEngine, tests::seats};
+    use crate::chain::snapshot_bridge_tests::{DAY_CUTS, grow, short_day_manifest};
+
+    let manifest = short_day_manifest();
+    let path = directory("missed-package");
+    let root = directory("missed-package-packages");
+    let mut engine = CutEngine::new(ChainStore::open(&path, &manifest).unwrap(), seats()).unwrap();
+    grow(&mut engine, DAY_CUTS + 3);
+    let chain = engine.chain().clone();
+    let end =
+        crate::chain::snapshot_bridges::newest_bridge_target(chain.rules(), DAY_CUTS + 3).unwrap();
+    assert_eq!(end, DAY_CUTS - 1);
+    let due = missed_package_end(&chain, &root, end).expect("the package of the end is due");
+    let locator = chain
+        .store()
+        .finalized_locator_at(chain.genesis(), chain.rules(), end)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (due.height(), due.cut_id(), due.state_root()),
+        (end, locator.cut_id(), locator.state_root())
+    );
+    let written = export_snapshot_package(&chain, due, &root)
+        .unwrap()
+        .unwrap();
+    assert!(missed_package_end(&chain, &root, end).is_none());
+
+    // A node that started from that package has no package of it to write.
+    let package = BootstrapBundlePackage::open(
+        &written,
+        chain.genesis(),
+        chain.rules(),
+        bootstrap_package_limits().unwrap(),
+    )
+    .unwrap();
+    let checkpoint =
+        tenrai_traidag::TrustedFinalizedCheckpoint::for_test(chain.genesis().genesis_id(), due);
+    let recovery = package
+        .verify(checkpoint, &[], snapshot_semantic_limits().unwrap())
+        .unwrap();
+    let (rules, genesis) = manifest.build().unwrap();
+    let restored = ChainStore::restore_from_verified_snapshot(
+        directory("missed-package-restored"),
+        rules,
+        genesis,
+        crate::StorageConfig::default(),
+        recovery,
+    )
+    .unwrap();
+    assert!(
+        missed_package_end(&restored, &directory("missed-package-restored-root"), end).is_none()
+    );
+}

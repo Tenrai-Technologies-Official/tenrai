@@ -1,0 +1,11 @@
+[package]
+name = "tenrai-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tenrai-auth = { path = "../auth" }
+tenrai-primitives = { path = "../primitives" }
