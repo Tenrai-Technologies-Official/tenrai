@@ -119,7 +119,7 @@ fn a_peer_on_the_command_line_starts_a_swarm_on_the_default_port() {
 }
 
 #[test]
-fn an_identity_pinned_sync_peer_keeps_the_recovery_pin_while_a_bare_address_is_tail_only() {
+fn sync_peer_settings_keep_explicit_pins_and_addresses_separate() {
     let address = pinned_address();
     let swarm = settings(
         None,

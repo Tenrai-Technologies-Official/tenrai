@@ -14,9 +14,10 @@ tenraid genesis --network mainnet
 tenraid inspect --network mainnet
 ```
 
-Running `tenraid` without a subcommand starts mainnet and accepts the options
-of `tenraid run`. Command-line options override the settings file. See the
-[Linux installation guide](../../docs/operations/linux-servers.md) for systemd.
+Running `tenraid` starts mainnet. A fresh node connects to the built-in seeds
+and starts from a verified snapshot when available. Command-line options
+override the settings file. The [Linux installation guide](../../docs/operations/linux-servers.md)
+covers systemd setup.
 
 ## Docker
 
@@ -156,7 +157,7 @@ listener. Peer addresses also accept hostnames.
 | --- | --- | --- |
 | `--listen <IP[:PORT]>` | `0.0.0.0:28700`, testnet 28705, development 28710 | Listens on QUIC and TCP, a validator on QUIC only; a multiaddr listens on exactly that, and a validator refuses a TCP one. Repeatable |
 | `--peer <HOST[:PORT]>` | built-in peers on mainnet | Peer to connect to, e.g. `198.51.100.7` or `node.example.org:28700`. The node at that address is bound to the identity it shows until the restart. `IDENTITY@MULTIADDR`, e.g. `3fa2…@/ip4/198.51.100.7/udp/28700/quic-v1/p2p/12D3Koo…`, accepts only that node. Repeatable |
-| `--sync-peer <HOST[:PORT] \| IDENTITY@MULTIADDR>` | | Prefer this peer for sync. A bare host is an authenticated tail-sync preference only; an identity pin also permits certified snapshot recovery. Automatic replacement is limited to storage that already has a history gap. It is not exclusive: busy, offline, or unsuitable peers fall back to other peers |
+| `--sync-peer <HOST[:PORT] \| IDENTITY@MULTIADDR>` | | Prefer this peer for sync. An identity pin verifies the peer against a known key. Automatic snapshot recovery can use a peer named by address after authenticating it. Busy, offline, or unsuitable peers fall back to other sources |
 | `--relay-peer <IDENTITY@MULTIADDR>` | | Peer that relays for nodes behind NAT. Repeatable |
 | `--max-inbound <N>` | 24, bootstrap 64 | Inbound peers, at most the default |
 | `--max-outbound <N>` | 8, bootstrap 16 | Outbound peers, at most the default |

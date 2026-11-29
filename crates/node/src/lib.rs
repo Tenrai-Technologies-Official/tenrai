@@ -73,6 +73,7 @@ pub use p2p::{
     host_key_path, peer_book_path, prepare_validator_overlay_endpoint, run_history_check,
     run_public_swarm, run_validator_overlay, snapshot_recovery_sources,
     start_compiled_mainnet_peer_bootstrap, try_start_compiled_mainnet_peer_bootstrap,
+    try_start_configured_history_handoff, try_start_configured_peer_snapshot,
     try_start_history_handoff_peer_bootstrap,
 };
 pub(crate) use storage_mode::StorageCapability;

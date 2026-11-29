@@ -14,7 +14,7 @@ use super::{
     identity,
     staged_tail_client::{StagedTailClient, TailHello},
     staged_tail_recovery::{StagedTailRecoveryError, recover_staged_tail},
-    swarm::SwarmPeer,
+    swarm::{PublicP2pConfig, SwarmPeer, discover_snapshot_peers, snapshot_recovery_sources},
 };
 use crate::{
     ChainStoreError, CutEngine, DiskPressureConfig, DiskPressureMode, DiskPressureMonitor,
@@ -279,7 +279,7 @@ pub async fn start_compiled_mainnet_peer_bootstrap(
         rules,
         genesis,
         storage_config,
-        peers,
+        SnapshotPeers::Known(peers),
         options,
         SnapshotRecoveryIntent::Explicit,
     )
@@ -301,7 +301,28 @@ pub async fn try_start_compiled_mainnet_peer_bootstrap(
         rules,
         genesis,
         storage_config,
-        peers,
+        SnapshotPeers::Known(peers),
+        options,
+        SnapshotRecoveryIntent::AutomaticFresh,
+    )
+    .await
+}
+
+/// Starts a fresh store using configured peers, including seeds named by address.
+pub async fn try_start_configured_peer_snapshot(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    config: &PublicP2pConfig,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    start_compiled_mainnet_peer_bootstrap_with_intent(
+        data_dir,
+        rules,
+        genesis,
+        storage_config,
+        SnapshotPeers::Configured(config),
         options,
         SnapshotRecoveryIntent::AutomaticFresh,
     )
@@ -320,8 +341,46 @@ pub async fn try_start_history_handoff_peer_bootstrap(
     peers: Vec<SwarmPeer>,
     options: PeerSnapshotRuntimeOptions,
 ) -> io::Result<Option<PeerSnapshotRuntime>> {
+    start_history_handoff_peer_bootstrap(
+        data_dir.as_ref(),
+        rules,
+        genesis,
+        storage_config,
+        SnapshotPeers::Known(peers),
+        options,
+    )
+    .await
+}
+
+/// Continues history recovery using configured peers.
+pub async fn try_start_configured_history_handoff(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    config: &PublicP2pConfig,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    start_history_handoff_peer_bootstrap(
+        data_dir.as_ref(),
+        rules,
+        genesis,
+        storage_config,
+        SnapshotPeers::Configured(config),
+        options,
+    )
+    .await
+}
+
+async fn start_history_handoff_peer_bootstrap(
+    data_dir: &Path,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    sources: SnapshotPeers<'_>,
+    options: PeerSnapshotRuntimeOptions,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
     require_snapshot_recovery_storage_config(storage_config)?;
-    let data_dir = data_dir.as_ref();
     let intent = history_handoff_recovery_intent(data_dir, rules, genesis.clone(), storage_config)?;
 
     start_compiled_mainnet_peer_bootstrap_with_intent(
@@ -329,7 +388,7 @@ pub async fn try_start_history_handoff_peer_bootstrap(
         rules,
         genesis,
         storage_config,
-        peers,
+        sources,
         options,
         intent,
     )
@@ -374,17 +433,12 @@ fn history_handoff_recovery_intent(
     })
 }
 
-async fn start_compiled_mainnet_peer_bootstrap_with_intent(
-    data_dir: impl AsRef<Path>,
-    rules: RuleSchedule,
-    genesis: GenesisState,
-    storage_config: StorageConfig,
-    peers: Vec<SwarmPeer>,
-    options: PeerSnapshotRuntimeOptions,
-    intent: SnapshotRecoveryIntent,
-) -> io::Result<Option<PeerSnapshotRuntime>> {
-    require_snapshot_recovery_storage_config(storage_config)?;
-    let data_dir = data_dir.as_ref();
+enum SnapshotPeers<'a> {
+    Known(Vec<SwarmPeer>),
+    Configured(&'a PublicP2pConfig),
+}
+
+fn validate_snapshot_peers(peers: &[SwarmPeer]) -> io::Result<()> {
     if peers.len() > MAX_PINNED_SNAPSHOT_PEERS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -392,7 +446,24 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
         ));
     }
     if !peers.is_empty() {
-        require_distinct_pinned_peers(&peers).map_err(io::Error::other)?;
+        require_distinct_pinned_peers(peers).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+async fn start_compiled_mainnet_peer_bootstrap_with_intent(
+    data_dir: impl AsRef<Path>,
+    rules: RuleSchedule,
+    genesis: GenesisState,
+    storage_config: StorageConfig,
+    sources: SnapshotPeers<'_>,
+    options: PeerSnapshotRuntimeOptions,
+    intent: SnapshotRecoveryIntent,
+) -> io::Result<Option<PeerSnapshotRuntime>> {
+    require_snapshot_recovery_storage_config(storage_config)?;
+    let data_dir = data_dir.as_ref();
+    if let SnapshotPeers::Known(peers) = &sources {
+        validate_snapshot_peers(peers)?;
     }
     let automatic_target = if intent.selects_automatic_target() {
         let session = TraiDagChainStore::begin_session(data_dir, rules, genesis.clone())
@@ -410,9 +481,6 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
         return Ok(None);
     }
     if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Existing) {
-        return Ok(None);
-    }
-    if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Fresh) && peers.is_empty() {
         return Ok(None);
     }
     if automatic_target == Some(AutomaticSnapshotRecoveryTarget::Resume) {
@@ -434,6 +502,32 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
         }
     }
     let fresh = automatic_target == Some(AutomaticSnapshotRecoveryTarget::Fresh);
+    let peers = match sources {
+        SnapshotPeers::Known(peers) => peers,
+        SnapshotPeers::Configured(config) => {
+            let chain_id = genesis.descriptor().chain_id();
+            let mut peers = snapshot_recovery_sources(
+                config,
+                data_dir,
+                &chain_id.to_hex(),
+                storage_config.mode,
+            )?;
+            if peers.is_empty() {
+                match discover_snapshot_peers(config, data_dir, chain_id).await {
+                    Ok(discovered) => peers = discovered,
+                    Err(error) if fresh || intent.preserves_active_store() => {
+                        warn!(%error, "snapshot seed discovery failed");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            validate_snapshot_peers(&peers)?;
+            peers
+        }
+    };
+    if fresh && peers.is_empty() {
+        return Ok(None);
+    }
     // The recovery future is large; on the heap it stays off the caller's stack.
     match Box::pin(recover_from_peers(
         data_dir,

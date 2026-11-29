@@ -26,6 +26,7 @@ mod relay_service;
 mod request_stats;
 mod request_tracker;
 mod runner;
+mod seed_recovery;
 mod serve_budget;
 mod session;
 mod silence;
@@ -89,6 +90,7 @@ pub(crate) use peerbook::is_public_discovery_address;
 pub(crate) use relay_service::config as relay_service_config;
 #[cfg(test)]
 pub(crate) use runner::SYNC_ANTI_ENTROPY_INTERVAL;
+pub(crate) use seed_recovery::discover_snapshot_peers;
 
 mod settings;
 pub use settings::*;

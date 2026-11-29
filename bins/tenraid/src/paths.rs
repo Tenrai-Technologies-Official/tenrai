@@ -2,10 +2,10 @@ use crate::cli::ChainArgs;
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use tenrai_node::{
-    PeerSnapshotRuntime, PeerSnapshotRuntimeOptions, StorageConfig, SwarmPeer, TraiDagChainStore,
-    TraiDagManifest, TraiDagNetwork, host_key_path, mldsa_identity_path, peer_book_path,
-    start_compiled_mainnet_peer_bootstrap, try_start_compiled_mainnet_peer_bootstrap,
-    try_start_history_handoff_peer_bootstrap,
+    PeerSnapshotRuntime, PeerSnapshotRuntimeOptions, PublicP2pConfig, StorageConfig, SwarmPeer,
+    TraiDagChainStore, TraiDagManifest, TraiDagNetwork, host_key_path, mldsa_identity_path,
+    peer_book_path, start_compiled_mainnet_peer_bootstrap, try_start_configured_history_handoff,
+    try_start_configured_peer_snapshot, try_start_history_handoff_peer_bootstrap,
 };
 
 const DEVELOPMENT_MANIFEST: &[u8] = include_bytes!("../../../config/development.traidag.json");
@@ -101,38 +101,46 @@ impl Chain {
     pub(crate) async fn try_start_from_peer_snapshot(
         &self,
         storage: StorageConfig,
-        peers: Vec<SwarmPeer>,
+        p2p: &PublicP2pConfig,
         options: PeerSnapshotRuntimeOptions,
     ) -> Result<Option<PeerSnapshotRuntime>> {
         let (profile, genesis) = self.manifest.build()?;
-        try_start_compiled_mainnet_peer_bootstrap(
-            &self.data_dir,
-            profile,
-            genesis,
-            storage,
-            peers,
-            options,
-        )
-        .await
-        .context("cannot automatically recover this node from a certified peer snapshot")
+        try_start_configured_peer_snapshot(&self.data_dir, profile, genesis, storage, p2p, options)
+            .await
+            .context("cannot automatically recover this node from a certified peer snapshot")
     }
 
     pub(crate) async fn try_start_from_history_recovery_handoff(
         &self,
         storage: StorageConfig,
-        peers: Vec<SwarmPeer>,
+        p2p: Option<&PublicP2pConfig>,
         options: PeerSnapshotRuntimeOptions,
     ) -> Result<Option<PeerSnapshotRuntime>> {
         let (profile, genesis) = self.manifest.build()?;
-        try_start_history_handoff_peer_bootstrap(
-            &self.data_dir,
-            profile,
-            genesis,
-            storage,
-            peers,
-            options,
-        )
-        .await
+        match p2p {
+            Some(p2p) => {
+                try_start_configured_history_handoff(
+                    &self.data_dir,
+                    profile,
+                    genesis,
+                    storage,
+                    p2p,
+                    options,
+                )
+                .await
+            }
+            None => {
+                try_start_history_handoff_peer_bootstrap(
+                    &self.data_dir,
+                    profile,
+                    genesis,
+                    storage,
+                    Vec::new(),
+                    options,
+                )
+                .await
+            }
+        }
         .context("cannot recover this node from its persisted history handoff")
     }
 

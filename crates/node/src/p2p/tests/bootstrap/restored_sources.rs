@@ -1,6 +1,113 @@
 use super::*;
 use crate::chain::engine::EngineLock;
 
+#[test]
+#[ignore = "acceptance: a pruned snapshot provider and a fresh node over QUIC"]
+fn a_fresh_node_bootstraps_from_a_dns_only_pruned_seed() {
+    let _guard = exclusive();
+    trace();
+    on_a_node_stack(|| {
+        trust();
+        let storage = kinds()[2].1;
+        let provider = source_of("dns-seed", storage, None, 2);
+        let client = directory("kinds-dns-client");
+        runtime().block_on(start_from_dns_seed(&provider, &client, storage));
+        let _ = std::fs::remove_dir_all(&client);
+        let _ = std::fs::remove_dir_all(&provider);
+    });
+}
+
+async fn start_from_dns_seed(dir: &Path, client: &Path, storage: StorageConfig) {
+    use libp2p::multiaddr::Protocol;
+
+    let funded = funded();
+    let chain = ChainStore::open_with_storage_mode(dir, &funded.manifest, storage).unwrap();
+    assert!(chain.storage_status().unwrap().body_history_floor > 1);
+    assert!(!crate::peer_book_path(client).exists());
+    let source = NodeHost::new(Arc::new(EngineLock::new(
+        CutEngine::new(chain, seats()).unwrap(),
+    )));
+
+    let listen = listen_addr(Transport::Quic);
+    let port = listen
+        .iter()
+        .find_map(|protocol| match protocol {
+            Protocol::Udp(port) => Some(port),
+            _ => None,
+        })
+        .unwrap();
+    let mut provider = config(vec![listen], vec![], "bootstrap", true);
+    provider.quic_only = true;
+    provider.serve_snapshot_packages(dir.join(PACKAGES));
+    let (serving, path) = (source.clone(), dir.to_path_buf());
+    let swarm = tokio::spawn(async move {
+        run_public_swarm(serving, path, provider)
+            .await
+            .expect("the provider swarm runs");
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(probe) => {
+                    drop(probe);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => break,
+                Err(error) => panic!("cannot check provider listen port: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the provider listens on QUIC");
+
+    let mut settings = config(
+        vec![listen_addr(Transport::Quic)],
+        vec![],
+        "standard",
+        false,
+    );
+    settings.address_peers.push(crate::AddressPeer {
+        addresses: vec![
+            format!("/dns4/localhost/udp/{port}/quic-v1")
+                .parse()
+                .unwrap(),
+        ],
+        sync: false,
+    });
+    let (rules, genesis) = funded.manifest.build().unwrap();
+    let started = crate::try_start_configured_peer_snapshot(
+        client,
+        rules,
+        genesis,
+        storage,
+        &settings,
+        options(),
+    )
+    .await
+    .unwrap()
+    .expect("a fresh node can recover from the seed's DNS address alone");
+    let node = NodeHost::new(started.into_parts().0);
+    let snapshot = node
+        .chain_store()
+        .unwrap()
+        .recovery_snapshot_anchor()
+        .expect("the node installed a verified snapshot");
+    assert!(snapshot.height() > 0);
+
+    let (running, path) = (node.clone(), client.to_path_buf());
+    let syncing = tokio::spawn(async move {
+        run_public_swarm(running, path, settings)
+            .await
+            .expect("the client swarm runs");
+    });
+    let live = source.produce().expect("the source produces");
+    assert!(reach(&node, live.height(), SYNCED).await);
+    assert_eq!(finished(&node).head, live);
+    assert_eq!(finished(&node).roots, finished(&source).roots);
+    stop(syncing).await;
+    stop(swarm).await;
+}
+
 /// Nodes that keep only recent history carry a network by themselves: a new node starts from one of
 /// them and syncs on, and when that source goes away the other one brings it to the head.
 #[test]

@@ -143,22 +143,6 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
     } else {
         false
     };
-    let restart_recovery_peers = if restart_history_recovery && !authorized_history_recovery {
-        let p2p = runtime
-            .public_p2p
-            .as_ref()
-            .expect("live history recovery requires public P2P settings");
-        snapshot_recovery_sources(
-            p2p,
-            &chain.data_dir,
-            &snapshot_chain_id.to_hex(),
-            runtime.storage.mode,
-        )
-        .context("cannot load trusted peer snapshot recovery sources")?
-    } else {
-        Vec::new()
-    };
-
     let snapshot_runtime = if runtime.peer_snapshot_bootstrap {
         let p2p = runtime
             .public_p2p
@@ -188,7 +172,10 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         match chain
             .try_start_from_history_recovery_handoff(
                 runtime.storage,
-                restart_recovery_peers,
+                runtime
+                    .public_p2p
+                    .as_ref()
+                    .filter(|_| !authorized_history_recovery),
                 PeerSnapshotRuntimeOptions {
                     tenq_dataset: runtime.tenq_dataset,
                     disk_pressure: runtime.disk_pressure,
@@ -208,19 +195,10 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
     } else if automatic_snapshot_recovery_allowed(&runtime, chain.network, args.dev_validator) {
         match runtime.public_p2p.as_ref() {
             Some(p2p) => {
-                let (_, genesis) = chain.manifest.build()?;
-                let chain_id = genesis.descriptor().chain_id().to_hex();
-                let peers = snapshot_recovery_sources(
-                    p2p,
-                    &chain.data_dir,
-                    &chain_id,
-                    runtime.storage.mode,
-                )
-                .context("cannot load automatic peer snapshot recovery sources")?;
                 chain
                     .try_start_from_peer_snapshot(
                         runtime.storage,
-                        peers,
+                        p2p,
                         PeerSnapshotRuntimeOptions {
                             tenq_dataset: runtime.tenq_dataset,
                             disk_pressure: runtime.disk_pressure,

@@ -72,11 +72,12 @@ and its assets.
 | `sync_peer` | like one bootstrap peer | Tried first for dialing and sync; the other peers stay available |
 | `relay_peers` | `IDENTITY@MULTIADDR` | Relays for nodes behind NAT |
 
-A peer named by address only is bound to the ML-DSA identity it shows at the first contact until the
-node restarts. `IDENTITY@MULTIADDR`, with the address ending in `/p2p/<peer id>`, accepts only that node;
-peer snapshot bootstrap needs a peer in this form. The parser rejects unknown fields and malformed
-addresses. The `bootstrap` role raises connection capacity and allows startup
-with no configured peers. Use it for a standalone development validator.
+A peer named by address is bound to the ML-DSA identity it proves at first contact.
+Automatic snapshot recovery can use an authenticated seed. With
+`IDENTITY@MULTIADDR`, the address ends in `/p2p/<peer id>` and the node also checks
+the configured ML-DSA identity. The explicit `--peer-snapshot-bootstrap` option
+requires a peer in this form. The `bootstrap` role raises connection capacity and
+allows startup with no configured peers. Use it for a standalone development validator.
 
 Bootstrap, sync, and relay entries are connectivity hints, never consensus authorities. UPnP is
 optional and maps only a locally supported IGD. Private discovery is restricted to an explicitly

@@ -42,7 +42,8 @@ pub(crate) mod wire;
 pub use bootstrap_client::forget_stale_snapshot_download;
 pub use bootstrap_open::{
     PeerSnapshotRuntime, PeerSnapshotRuntimeOptions, start_compiled_mainnet_peer_bootstrap,
-    try_start_compiled_mainnet_peer_bootstrap, try_start_history_handoff_peer_bootstrap,
+    try_start_compiled_mainnet_peer_bootstrap, try_start_configured_history_handoff,
+    try_start_configured_peer_snapshot, try_start_history_handoff_peer_bootstrap,
 };
 pub use history_check::run_history_check;
 pub use identity::host_key_path;
