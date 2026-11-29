@@ -7,6 +7,11 @@ const CHART_WIDTH = 1000;
 const CHART_HEIGHT = 200;
 
 const byId = (id) => document.getElementById(id);
+let serverClock = null;
+
+function serverNow() {
+  return serverClock === null ? Date.now() : serverClock.time + (performance.now() - serverClock.received);
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -65,7 +70,7 @@ function span(seconds) {
 
 function clock(unixSeconds) {
   const date = new Date(unixSeconds * 1000);
-  const today = new Date().toDateString() === date.toDateString();
+  const today = new Date(serverNow()).toDateString() === date.toDateString();
   return today ? date.toLocaleTimeString() : date.toLocaleString();
 }
 
@@ -158,6 +163,8 @@ function health(accepted, rejected, stale) {
 async function load(path) {
   const response = await fetch(path, { cache: "no-store" });
   if (!response.ok) throw new Error(String(response.status));
+  const time = Date.parse(response.headers.get("Date"));
+  if (Number.isFinite(time)) serverClock = { time, received: performance.now() };
   return response.json();
 }
 
@@ -170,7 +177,7 @@ function live(ok) {
 function series(history, name, now) {
   const values = history?.series?.[name] ?? [];
   const points = (history?.times ?? []).map((time, index) => [time * 1000, values[index]]);
-  points.push([Date.now(), now]);
+  points.push([Math.max(serverNow(), points.at(-1)?.[0] ?? 0), now]);
   return points.filter(([, value]) => Number.isFinite(value));
 }
 

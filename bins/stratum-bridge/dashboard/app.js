@@ -98,7 +98,7 @@ function showSummary(summary) {
   byId("blocks-lost").textContent = `${count(blocks.stale)} stale · ${count(blocks.rejected)} rejected`;
   byId("last-block").textContent = summary.last_block_seconds === null ? "none yet" : ago(summary.last_block_seconds);
   byId("last-block-time").textContent =
-    summary.last_block_seconds === null ? "" : clock(Date.now() / 1000 - summary.last_block_seconds);
+    summary.last_block_seconds === null ? "" : clock(serverNow() / 1000 - summary.last_block_seconds);
   byId("shares").textContent = count(shares.valid);
   byId("shares-bad").textContent = `${count(shares.invalid)} invalid · ${count(shares.stale)} stale · ${count(shares.limited)} limited`;
   byId("banned").textContent = `${count(summary.banned)} banned`;
