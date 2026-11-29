@@ -63,7 +63,7 @@ FROM runtime AS tenraid
 COPY --from=build-node /out/tenraid /usr/local/bin/tenraid
 COPY --chmod=0755 scripts/tenraid-recovery-supervisor.sh /usr/local/bin/tenraid-recovery-supervisor
 VOLUME ["/var/lib/tenrai"]
-EXPOSE 28700/tcp 28700/udp
+EXPOSE 28700/tcp 28700/udp 28760/udp
 # Treat the supervisor's SIGINT exit as a normal container stop.
 ENTRYPOINT ["/usr/bin/tini", "-g", "-e", "130", "--", "/usr/local/bin/tenraid-recovery-supervisor", "/usr/local/bin/tenraid"]
 CMD ["--no-color", "run", "--network", "mainnet", "--data-dir", "/var/lib/tenrai/mainnet", "--storage-mode", "full", "--tenq-threads", "4"]

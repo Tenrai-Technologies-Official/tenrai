@@ -14,18 +14,29 @@ pub(in crate::p2p::swarm) struct WorkQueues {
     pub(in crate::p2p::swarm) completions: mpsc::Sender<WorkCompletion>,
 }
 
+pub(in crate::p2p::swarm) struct AuxiliaryServices {
+    pub(in crate::p2p::swarm) bootstrap_responder: Option<Arc<BootstrapPackageResponder>>,
+    pub(in crate::p2p::swarm) directory: Option<DirectoryServer>,
+    pub(in crate::p2p::swarm) directory_lookup: Option<DirectoryLookup>,
+}
+
 pub(in crate::p2p::swarm) async fn run(
     node: NodeHost,
     swarm: &mut Swarm<Behaviour>,
     config: PublicP2pConfig,
     local_identity: NodeIdentityId,
     gate: Arc<PublicGate>,
-    bootstrap_responder: Option<Arc<BootstrapPackageResponder>>,
+    services: AuxiliaryServices,
     discovery: PeerDiscovery,
 ) -> io::Result<()> {
     let rules = node.rules().map_err(host_error)?;
     let relay_limits = super::super::session::RelayLimits::for_rules(rules);
     let live_work_limits = LiveWorkLimits::for_rules(rules);
+    let AuxiliaryServices {
+        bootstrap_responder,
+        mut directory,
+        directory_lookup,
+    } = services;
     let (bootstrap, mut bootstrap_completion_rx) = match bootstrap_responder {
         Some(responder) => {
             let (state, receiver) = BootstrapServeState::new(responder);
@@ -151,6 +162,12 @@ pub(in crate::p2p::swarm) async fn run(
     dial_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut peer_exchange_tick = time::interval(PEER_EXCHANGE_REFRESH_INTERVAL);
     peer_exchange_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut directory_tick = time::interval_at(
+        time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(30),
+    );
+    directory_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut directory_query: Option<futures_util::future::BoxFuture<'_, DirectoryPeers>> = None;
     let mut peerbook_flush_tick = time::interval_at(
         time::Instant::now() + PEERBOOK_INITIAL_FLUSH_DELAY,
         PEERBOOK_FLUSH_INTERVAL,
@@ -200,6 +217,35 @@ pub(in crate::p2p::swarm) async fn run(
                 state.request_range_ahead(swarm);
                 #[cfg(test)]
                 node.record_verified_backlog_for_test(state.has_local_sync_backlog());
+            }
+            event = async {
+                match directory.as_mut() {
+                    Some(server) => server.event().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(server) = directory.as_mut() {
+                    server.handle(event, &mut state.discovery);
+                }
+            }
+            _ = directory_tick.tick(), if directory_lookup.is_some() => {
+                if let Some(lookup) = directory_lookup.as_ref()
+                    && directory_query.is_none()
+                    && (state.history_gap_since.is_some()
+                        || !state.sessions.values().any(PeerSession::is_authenticated))
+                {
+                    directory_query = Some(Box::pin(lookup.lookup()));
+                }
+            }
+            peers = async {
+                match directory_query.as_mut() {
+                    Some(query) => query.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                directory_query = None;
+                state.discovery.observe_directory_peers(peers);
+                state.discovery.dial_due(swarm);
             }
             completion = async {
                 match bootstrap_completion_rx.as_mut() {

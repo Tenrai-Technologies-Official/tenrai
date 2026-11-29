@@ -1,5 +1,6 @@
 use super::*;
 use crate::chain::engine::EngineLock;
+use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 
 #[test]
 #[ignore = "acceptance: a pruned snapshot provider and a fresh node over QUIC"]
@@ -18,8 +19,6 @@ fn a_fresh_node_bootstraps_from_a_dns_only_pruned_seed() {
 }
 
 async fn start_from_dns_seed(dir: &Path, client: &Path, storage: StorageConfig) {
-    use libp2p::multiaddr::Protocol;
-
     let funded = funded();
     let chain = ChainStore::open_with_storage_mode(dir, &funded.manifest, storage).unwrap();
     assert!(chain.storage_status().unwrap().body_history_floor > 1);
@@ -29,36 +28,11 @@ async fn start_from_dns_seed(dir: &Path, client: &Path, storage: StorageConfig) 
     )));
 
     let listen = listen_addr(Transport::Quic);
-    let port = listen
-        .iter()
-        .find_map(|protocol| match protocol {
-            Protocol::Udp(port) => Some(port),
-            _ => None,
-        })
-        .unwrap();
+    let port = quic_port(&listen);
     let mut provider = config(vec![listen], vec![], "bootstrap", true);
-    provider.quic_only = true;
     provider.serve_snapshot_packages(dir.join(PACKAGES));
-    let (serving, path) = (source.clone(), dir.to_path_buf());
-    let swarm = tokio::spawn(async move {
-        run_public_swarm(serving, path, provider)
-            .await
-            .expect("the provider swarm runs");
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
-                Ok(probe) => {
-                    drop(probe);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => break,
-                Err(error) => panic!("cannot check provider listen port: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("the provider listens on QUIC");
+    let swarm = spawn_quic_swarm(&source, dir, provider);
+    wait_for_quic_listener(port).await;
 
     let mut settings = config(
         vec![listen_addr(Transport::Quic)],
@@ -106,6 +80,180 @@ async fn start_from_dns_seed(dir: &Path, client: &Path, storage: StorageConfig) 
     assert_eq!(finished(&node).roots, finished(&source).roots);
     stop(syncing).await;
     stop(swarm).await;
+}
+
+#[test]
+#[ignore = "acceptance: a full seed inbox, peer directory and pruned snapshot over QUIC"]
+fn a_fresh_node_recovers_via_the_seed_directory_when_inbound_is_full() {
+    let _guard = exclusive();
+    trace();
+    on_a_node_stack(|| {
+        trust();
+        let storage = kinds()[2].1;
+        let provider = source_of("directory-provider", storage, None, 2);
+        let seed = directory("directory-full-seed");
+        let occupied = directory("directory-occupied-slot");
+        let fresh = directory("directory-fresh-client");
+        runtime().block_on(start_from_full_seed(
+            &provider, &seed, &occupied, &fresh, storage,
+        ));
+        for path in [provider, seed, occupied, fresh] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    });
+}
+
+async fn start_from_full_seed(
+    provider_dir: &Path,
+    seed_dir: &Path,
+    occupied_dir: &Path,
+    fresh_dir: &Path,
+    storage: StorageConfig,
+) {
+    let funded = funded();
+    let open = |path: &Path| {
+        let chain = ChainStore::open_with_storage_mode(path, &funded.manifest, storage).unwrap();
+        NodeHost::new(Arc::new(EngineLock::new(
+            CutEngine::new(chain, Vec::new()).unwrap(),
+        )))
+    };
+    let provider = open(provider_dir);
+    assert!(
+        provider
+            .chain_store()
+            .unwrap()
+            .storage_status()
+            .unwrap()
+            .body_history_floor
+            > 1
+    );
+    let provider_listen = listen_addr(Transport::Quic);
+    let provider_port = quic_port(&provider_listen);
+    let provider_peer = peer_entry(&provider_dir.to_path_buf(), &provider_listen);
+    let mut provider_config = config(vec![provider_listen], vec![], "bootstrap", true);
+    provider_config.serve_snapshot_packages(provider_dir.join(PACKAGES));
+    let provider_swarm = spawn_quic_swarm(&provider, provider_dir, provider_config);
+    wait_for_quic_listener(provider_port).await;
+
+    let seed = open(seed_dir);
+    let seed_listen = listen_addr(Transport::Quic);
+    let seed_port = quic_port(&seed_listen);
+    let directory_port = quic_port(&listen_addr(Transport::Quic));
+    let seed_peer = peer_entry(&seed_dir.to_path_buf(), &seed_listen);
+    let mut seed_config = config(
+        vec![seed_listen.clone()],
+        vec![provider_peer.clone()],
+        "bootstrap",
+        true,
+    );
+    seed_config
+        .configure_capacity("bootstrap", Some(1), None)
+        .unwrap();
+    seed_config.set_seed_directory_port_for_test(directory_port);
+    let seed_swarm = spawn_quic_swarm(&seed, seed_dir, seed_config);
+    wait_for_quic_listener(seed_port).await;
+    wait_for_quic_listener(directory_port).await;
+    wait_for_authenticated_peer(&seed, provider_peer.peer_id, true).await;
+
+    let occupied = open(occupied_dir);
+    let occupied_listen = listen_addr(Transport::Quic);
+    let occupied_peer = peer_entry(&occupied_dir.to_path_buf(), &occupied_listen);
+    let occupied_config = config(vec![occupied_listen], vec![seed_peer], "standard", true);
+    let occupied_swarm = spawn_quic_swarm(&occupied, occupied_dir, occupied_config);
+    wait_for_authenticated_peer(&seed, occupied_peer.peer_id, false).await;
+
+    assert!(!crate::peer_book_path(fresh_dir).exists());
+    let mut fresh_config = config(vec![listen_addr(Transport::Quic)], vec![], "standard", true);
+    fresh_config.address_peers.push(crate::AddressPeer {
+        addresses: vec![seed_listen],
+        sync: false,
+    });
+    fresh_config.set_seed_directory_port_for_test(directory_port);
+    let (rules, genesis) = funded.manifest.build().unwrap();
+    let started = crate::try_start_configured_peer_snapshot(
+        fresh_dir,
+        rules,
+        genesis,
+        storage,
+        &fresh_config,
+        options(),
+    )
+    .await
+    .unwrap()
+    .expect("the new node reaches a snapshot provider through the directory");
+    let fresh = NodeHost::new(started.into_parts().0);
+    assert!(
+        fresh
+            .chain_store()
+            .unwrap()
+            .recovery_snapshot_anchor()
+            .is_some()
+    );
+    assert_eq!(finished(&fresh).head, finished(&provider).head);
+    assert_eq!(finished(&fresh).roots, finished(&provider).roots);
+    assert!(authenticated_peer(&seed, occupied_peer.peer_id, false));
+
+    stop(occupied_swarm).await;
+    stop(seed_swarm).await;
+    stop(provider_swarm).await;
+}
+
+fn spawn_quic_swarm(
+    node: &NodeHost,
+    dir: &Path,
+    mut settings: crate::PublicP2pConfig,
+) -> tokio::task::JoinHandle<()> {
+    settings.quic_only = true;
+    let (node, dir) = (node.clone(), dir.to_path_buf());
+    tokio::spawn(async move {
+        run_public_swarm(node, dir, settings)
+            .await
+            .expect("the QUIC test swarm runs");
+    })
+}
+
+fn quic_port(address: &Multiaddr) -> u16 {
+    address
+        .iter()
+        .find_map(|protocol| match protocol {
+            Protocol::Udp(port) => Some(port),
+            _ => None,
+        })
+        .expect("a QUIC address has a UDP port")
+}
+
+async fn wait_for_quic_listener(port: u16) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(probe) => {
+                    drop(probe);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => break,
+                Err(error) => panic!("cannot check QUIC listen port: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the swarm listens on QUIC");
+}
+
+fn authenticated_peer(node: &NodeHost, peer: PeerId, outbound: bool) -> bool {
+    let peer_id = peer.to_string();
+    node.network_status().peers.iter().any(|entry| {
+        entry.peer_id == peer_id && entry.authenticated && entry.outbound == Some(outbound)
+    })
+}
+
+async fn wait_for_authenticated_peer(node: &NodeHost, peer: PeerId, outbound: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !authenticated_peer(node, peer, outbound) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the test peer authenticates");
 }
 
 /// Nodes that keep only recent history carry a network by themselves: a new node starts from one of

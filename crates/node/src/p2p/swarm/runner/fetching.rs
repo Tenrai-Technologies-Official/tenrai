@@ -415,7 +415,10 @@ fn emit_history_recovery(node: &NodeHost, state: &RunnerState, peer: PeerId, gap
         .map(|(height, _, _)| height);
     let evidence = HandoffEvidence {
         recovery_source: state.discovery.is_initial_snapshot_recovery_source(peer)
-            || state.discovery.live_source_rank(peer).is_some(),
+            || state.discovery.live_source_rank(peer).is_some()
+            || state
+                .discovery
+                .is_directory_recovery_source(peer, session.node_identity()),
         authenticated: session.is_authenticated(),
         gap_held,
         remote_height,

@@ -9,11 +9,13 @@ use super::{
     inventory::InventoryId,
     live_work::{LiveWorkLimits, LiveWorkOutcome, LiveWorkQueue},
     partial_work::PartialWorkQueue,
+    peer_directory::DirectoryServer,
     relay::{RelayFetch, RelayState},
     relay_admission::RelayCircuitQuota,
     request_tracker::{
         MAX_PENDING_WORK_FETCHES_PER_PEER, PendingRequest, ProtocolLane, RequestTracker,
     },
+    seed_recovery::{DirectoryLookup, DirectoryPeers},
     serve_budget::ByteBudget,
     session::{
         CONFLICTING_FINALIZED_HEAD, CutPlanTicket, Deferred, PeerSession, ResponseClass, SyncFault,

@@ -14,7 +14,11 @@ use super::{
     identity,
     staged_tail_client::{StagedTailClient, TailHello},
     staged_tail_recovery::{StagedTailRecoveryError, recover_staged_tail},
-    swarm::{PublicP2pConfig, SwarmPeer, discover_snapshot_peers, snapshot_recovery_sources},
+    swarm::{
+        PublicP2pConfig, SwarmPeer, discover_directory_peers, discover_snapshot_peers,
+        snapshot_recovery_sources,
+    },
+    wire::WireLimits,
 };
 use crate::{
     ChainStoreError, CutEngine, DiskPressureConfig, DiskPressureMode, DiskPressureMonitor,
@@ -451,6 +455,37 @@ fn validate_snapshot_peers(peers: &[SwarmPeer]) -> io::Result<()> {
     Ok(())
 }
 
+fn append_snapshot_hints(peers: &mut Vec<SwarmPeer>, hints: Vec<SwarmPeer>) {
+    let mut peer_ids = peers
+        .iter()
+        .map(|peer| peer.peer_id)
+        .collect::<HashSet<_>>();
+    let mut identities = peers
+        .iter()
+        .map(|peer| peer.node_identity)
+        .collect::<HashSet<_>>();
+    let mut addresses = peers
+        .iter()
+        .flat_map(|peer| peer.addresses.iter().cloned())
+        .collect::<HashSet<_>>();
+    for mut peer in hints {
+        if peers.len() == MAX_PINNED_SNAPSHOT_PEERS {
+            break;
+        }
+        if peer_ids.contains(&peer.peer_id) || identities.contains(&peer.node_identity) {
+            continue;
+        }
+        peer.addresses
+            .retain(|address| addresses.insert(address.clone()));
+        if peer.addresses.is_empty() {
+            continue;
+        }
+        peer_ids.insert(peer.peer_id);
+        identities.insert(peer.node_identity);
+        peers.push(peer);
+    }
+}
+
 async fn start_compiled_mainnet_peer_bootstrap_with_intent(
     data_dir: impl AsRef<Path>,
     rules: RuleSchedule,
@@ -512,14 +547,26 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
                 &chain_id.to_hex(),
                 storage_config.mode,
             )?;
-            if peers.is_empty() {
-                match discover_snapshot_peers(config, data_dir, chain_id).await {
-                    Ok(discovered) => peers = discovered,
-                    Err(error) if fresh || intent.preserves_active_store() => {
-                        warn!(%error, "snapshot seed discovery failed");
+            let (direct, directory) = tokio::join!(
+                async {
+                    if peers.is_empty() {
+                        discover_snapshot_peers(config, data_dir, chain_id).await
+                    } else {
+                        Ok(Vec::new())
                     }
-                    Err(error) => return Err(error),
+                },
+                discover_directory_peers(config, data_dir, chain_id, WireLimits::for_rules(rules))
+            );
+            match direct {
+                Ok(discovered) => append_snapshot_hints(&mut peers, discovered),
+                Err(error) if fresh || intent.preserves_active_store() => {
+                    warn!(%error, "snapshot seed discovery failed");
                 }
+                Err(error) => return Err(error),
+            }
+            match directory {
+                Ok(hints) => append_snapshot_hints(&mut peers, hints),
+                Err(error) => warn!(%error, "snapshot peer directory lookup failed"),
             }
             validate_snapshot_peers(&peers)?;
             peers

@@ -77,6 +77,14 @@ impl NodeHandshake {
         self.signer.identity_id()
     }
 
+    pub(super) fn with_gate(&self, gate: Arc<dyn IdentityGate>) -> Self {
+        Self {
+            chain_id: self.chain_id,
+            signer: Arc::clone(&self.signer),
+            gate,
+        }
+    }
+
     /// Also signs the validator's address records.
     pub(super) fn signer(&self) -> Arc<NodeAuthenticator> {
         Arc::clone(&self.signer)

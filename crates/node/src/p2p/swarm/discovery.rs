@@ -3,12 +3,13 @@ use super::super::{
     wire::{MAX_PEER_ADVERTISEMENTS, PeerAdvertisement},
 };
 use super::{
-    AddressPeer, NodeIdentityId, SwarmPeer,
+    AddressPeer, MAX_BOOTSTRAP_PEERS, NodeIdentityId, SwarmPeer,
     behaviour::Behaviour,
     peerbook::{
         HistoryCapability, ISOLATED_RETRY, PeerBook, PeerBookError, PeerBookSnapshot,
         load_persisted_peers,
     },
+    seed_recovery::DirectoryPeers,
     subnet::{NetworkGroup, remote_network_group},
 };
 use crate::StorageCapability;
@@ -32,6 +33,7 @@ const PENDING_HISTORY_CAPABILITY_TTL: Duration = Duration::from_secs(5 * 60);
 const PEERBOOK_FILE: &str = "peerbook-v2.json";
 const ADDRESS_RETRY_BASE: Duration = Duration::from_secs(5);
 const ADDRESS_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+const DIRECTORY_HINT_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 pub fn peer_book_path(data_dir: &Path) -> PathBuf {
     data_dir.join("network").join(PEERBOOK_FILE)
@@ -41,6 +43,7 @@ pub fn peer_book_path(data_dir: &Path) -> PathBuf {
 pub(super) struct PeerDiscovery {
     peers: PeerBook,
     recovery_sources: HashSet<PeerId>,
+    directory_sources: HashMap<PeerId, (NodeIdentityId, Instant)>,
     address_peers: Vec<AddressDial>,
     identify_addresses: HashMap<PeerId, Vec<Multiaddr>>,
     connection_networks: HashMap<PeerId, Option<NetworkGroup>>,
@@ -123,6 +126,7 @@ impl PeerDiscovery {
         Ok(Self {
             peers: book,
             recovery_sources,
+            directory_sources: HashMap::new(),
             address_peers: address_peers
                 .iter()
                 .map(|peer| AddressDial {
@@ -184,6 +188,18 @@ impl PeerDiscovery {
     /// Recovery may only restart through sources trusted before this process started.
     pub(super) fn is_initial_snapshot_recovery_source(&self, peer_id: PeerId) -> bool {
         self.recovery_sources.contains(&peer_id)
+    }
+
+    pub(super) fn is_directory_recovery_source(
+        &self,
+        peer: PeerId,
+        identity: Option<NodeIdentityId>,
+    ) -> bool {
+        self.directory_sources
+            .get(&peer)
+            .is_some_and(|(expected, seen)| {
+                identity == Some(*expected) && seen.elapsed() < DIRECTORY_HINT_LIFETIME
+            })
     }
 
     /// Address-only sources become a local sync preference after their identity is bound.
@@ -375,6 +391,22 @@ impl PeerDiscovery {
                     advertisement.node_identity,
                     advertisement.addresses,
                 );
+            }
+        }
+    }
+
+    pub(super) fn observe_directory_peers(&mut self, peers: DirectoryPeers) {
+        let now = Instant::now();
+        self.directory_sources
+            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < DIRECTORY_HINT_LIFETIME);
+        for (source, peer) in peers {
+            self.peers
+                .observe_referral(source, peer.peer_id, peer.node_identity, peer.addresses);
+            if self.directory_sources.len() < MAX_BOOTSTRAP_PEERS
+                || self.directory_sources.contains_key(&peer.peer_id)
+            {
+                self.directory_sources
+                    .insert(peer.peer_id, (peer.node_identity, now));
             }
         }
     }

@@ -1,3 +1,4 @@
+use super::seed_recovery::{DirectoryLookup, directory_server};
 use super::*;
 
 impl AddressPeer {
@@ -113,6 +114,15 @@ pub async fn run_public_swarm(
         .collect();
     let gate = Arc::new(PublicGate::new(pinned));
     let handshake = NodeHandshake::new(chain_id, node_identity, gate.clone());
+    let directory = match directory_server(&config, &host_key, &handshake, chain_id, wire) {
+        Ok(directory) => directory,
+        Err(error) => {
+            tracing::warn!(%error, "peer directory listener could not start");
+            None
+        }
+    };
+    let directory_lookup =
+        DirectoryLookup::configured(&config, &host_key, &handshake, chain_id, wire);
     let quic_config = transport::with_congestion_control(
         transport::bounded_quic_config(transport::quic_config(&host_key).map_err(io_other)?),
         config.quic_congestion_control,
@@ -189,7 +199,11 @@ pub async fn run_public_swarm(
         config,
         handshake.local_identity(),
         gate,
-        bootstrap_responder,
+        runner::AuxiliaryServices {
+            bootstrap_responder,
+            directory,
+            directory_lookup,
+        },
         discovery,
     )
     .await

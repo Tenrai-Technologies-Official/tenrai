@@ -90,7 +90,8 @@ pub(crate) use peerbook::is_public_discovery_address;
 pub(crate) use relay_service::config as relay_service_config;
 #[cfg(test)]
 pub(crate) use runner::SYNC_ANTI_ENTROPY_INTERVAL;
-pub(crate) use seed_recovery::discover_snapshot_peers;
+mod peer_directory;
+pub(crate) use seed_recovery::{discover_directory_peers, discover_snapshot_peers};
 
 mod settings;
 pub use settings::*;
@@ -212,6 +213,8 @@ pub struct PublicP2pConfig {
     capacity: PublicSwarmCapacity,
     connections_per_ip: usize,
     relay_fanout: usize,
+    #[cfg(test)]
+    seed_directory_port_override: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +268,11 @@ impl PublicSwarmRole {
 }
 
 impl PublicP2pConfig {
+    #[cfg(test)]
+    pub(in crate::p2p) fn set_seed_directory_port_for_test(&mut self, port: u16) {
+        self.seed_directory_port_override = Some(port);
+    }
+
     /// Serves the snapshot packages in `dir`, as the setting does.
     #[cfg(test)]
     pub(crate) fn serve_snapshot_packages(&mut self, dir: PathBuf) {
@@ -346,6 +354,8 @@ impl PublicP2pConfig {
             capacity: PublicSwarmRole::Standard.capacity(),
             connections_per_ip: PUBLIC_CONNECTIONS_PER_IP,
             relay_fanout: RELAY_FANOUT,
+            #[cfg(test)]
+            seed_directory_port_override: None,
         }
     }
 

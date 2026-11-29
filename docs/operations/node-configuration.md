@@ -78,6 +78,9 @@ Automatic snapshot recovery can use an authenticated seed. With
 the configured ML-DSA identity. The explicit `--peer-snapshot-bootstrap` option
 requires a peer in this form. The `bootstrap` role raises connection capacity and
 allows startup with no configured peers. Use it for a standalone development validator.
+On mainnet, the same role serves a bounded peer directory on UDP 28760.
+Mainnet nodes find it at the built-in seed names and authenticate each peer
+they connect to. Open the port on public seeds.
 
 Bootstrap, sync, and relay entries are connectivity hints, never consensus authorities. UPnP is
 optional and maps only a locally supported IGD. Private discovery is restricted to an explicitly

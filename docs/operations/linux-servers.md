@@ -79,6 +79,9 @@ journalctl -u tenraid -f
 
 Open 28700 TCP and UDP for P2P. Validators use UDP on 28700 for P2P and 28704
 for the validator overlay.
+Open 28760 UDP on mainnet seeds running with the bootstrap role. This port
+answers short peer-address queries even when the regular P2P slots are full.
+Publish the same UDP port when running a seed in a container.
 
 Before startup the service checks the binary's SHA-256 and both pinned
 mainnet identifiers.
