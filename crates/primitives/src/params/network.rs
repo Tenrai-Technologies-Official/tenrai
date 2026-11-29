@@ -3,7 +3,7 @@ pub const MAINNET_ADDRESS_PREFIX: &str = "trai";
 pub const TESTNET_ADDRESS_PREFIX: &str = "ttrai";
 pub const DEVELOPMENT_ADDRESS_PREFIX: &str = "dtrai";
 
-pub const MAINNET_CHAIN_ID: &str = "8395f150390e8b3ac210696c2e095b09a219da031ed563f1a22664dbc31bfe571115fb8ef69d5bbc8250e6cb339489d1";
+pub const MAINNET_CHAIN_ID: &str = "b7bdd3aa3bf1bb86455abd4c400c8f075be3872e0d060b676739d81cf180a753afa55dfea559d495de7c60b9573a5577";
 
 /// URI schemes of payment requests.
 pub const MAINNET_PAYMENT_SCHEME: &str = "trai";
