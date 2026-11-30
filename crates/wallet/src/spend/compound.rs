@@ -257,14 +257,7 @@ pub fn compound_with_registered_locks_limited(
     // Use a window to take groups from both ends without shifting the remaining coins.
     let (mut start, mut end) = (0, ordered.len());
 
-    while start < end {
-        if plans.len() == max_plans {
-            return Ok(CompoundBatch {
-                plans,
-                skipped,
-                deferred: true,
-            });
-        }
+    while start < end && plans.len() < max_plans {
         let Some((planned, low_count, high_count)) = compound_next_group(
             rules,
             &ordered[start..end],
@@ -290,13 +283,19 @@ pub fn compound_with_registered_locks_limited(
         }
     }
 
-    let skipped = skipped
-        .checked_add(end - start)
-        .ok_or(SpendError::Arithmetic)?;
+    let deferred = start < end && plans.len() == max_plans;
+    if !deferred {
+        skipped = skipped
+            .checked_add(end - start)
+            .ok_or(SpendError::Arithmetic)?;
+    }
+    if minimum_inputs > 1 {
+        plans.sort_by_key(|plan| std::cmp::Reverse(plan.body.outputs()[0].amount));
+    }
     Ok(CompoundBatch {
         plans,
         skipped,
-        deferred: false,
+        deferred,
     })
 }
 
