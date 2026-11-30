@@ -376,6 +376,85 @@ async fn a_bound_batch_defers_only_with_opt_in_and_sends_after_sync() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragmented_inputs_defer_only_the_original_unsigned_request() {
+    let scratch = Scratch::new("daemon-compound-deferral");
+    let (first, recipient) = wallet(&scratch);
+    let max_inputs = support::manifest().transaction_limits.max_inputs;
+    let mut collect_addresses = [
+        "addresses",
+        "--from",
+        "1",
+        "--count",
+        &max_inputs.to_string(),
+        "--output",
+        "json",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    collect_addresses.extend(scratch.vault());
+    let addresses = run(&collect_addresses);
+    let mut funds = vec![(first, 100_000_000)];
+    funds.extend(
+        addresses["addresses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["address"].as_str().unwrap().to_owned(), 100_000_000)),
+    );
+    let fake = support::real::start_real_with_fundings(15, &scratch, &funds).await;
+    let (port, token, _daemon) = daemon(&scratch, &fake).await;
+    let status = result(port, &token, "status", json!({})).await;
+    assert_eq!(status["outputs"], max_inputs + 1);
+    let mut payment = json!({
+        "recipients": [{"address": recipient, "amount": "8.5"}],
+        "fee": "minimum",
+        "request_id": "payout-fragmented",
+        "expected_request_archive_id": status["request_archive_id"],
+        "expected_account": status["account"],
+        "expected_chain_id": status["chain_id"],
+        "recovery_only": false,
+    });
+    let legacy = call(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(legacy["error"]["code"], -32000, "{legacy}");
+    assert!(
+        legacy["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("compound them first"))
+    );
+
+    payment["allow_preflight_deferral"] = json!(true);
+    let expected = json!({
+        "outcome": "deferred",
+        "reason": "compound_needed",
+        "request_id": payment["request_id"],
+        "request_archive_id": status["request_archive_id"],
+        "account": status["account"],
+        "chain_id": status["chain_id"],
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            result(port, &token, "send_many", payment.clone()).await,
+            expected
+        );
+    }
+    let mut changed = payment.clone();
+    changed["recipients"][0]["amount"] = json!("8.4");
+    let conflict = call(port, &token, "send_many", changed).await;
+    assert_eq!(
+        conflict["error"]["data"]["reason"],
+        "request_intent_mismatch"
+    );
+
+    payment["recovery_only"] = json!(true);
+    let refused = call(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(refused["error"]["data"]["reason"], "request_not_archived");
+    let inspected = result(port, &token, "inspect_send_many", payment).await;
+    assert_eq!(inspected["state"], "empty");
+    assert_eq!(inspected["signed_artifacts"], 0);
+    assert!(fake.shared.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_answers_json_rpc_over_http_and_websocket() {
     let scratch = Scratch::new("daemon");
     let (first, recipient) = wallet(&scratch);

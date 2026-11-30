@@ -48,7 +48,7 @@ use tenrai_wire::{
 mod funding;
 pub use funding::*;
 
-mod real;
+pub(super) mod real;
 pub use real::{start_real, start_real_paid};
 
 mod scratch;

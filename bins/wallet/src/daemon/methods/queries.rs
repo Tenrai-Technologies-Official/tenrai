@@ -204,6 +204,12 @@ async fn spend_payment(
     }
     let rules = transfer::rules(&session).await?;
     let (payments, payload, outgoing) = build(&session, &rules)?;
+    let deferral_request = request.filter(|_| {
+        allow_preflight_deferral
+            && !dry_run
+            && !compound_first
+            && request_scope.is_some_and(|scope| !scope.recovery_only())
+    });
     let step = transfer::pay(
         &session,
         &rules,
@@ -258,29 +264,36 @@ async fn spend_payment(
                 execute(state, &mut session, &operation, &rules, vec![step], false).await?,
             );
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            if let Some(id) = deferral_request
+                && transfer::compound_needed(&error)
+            {
+                return defer_payment(&mut session, id, "compound_needed");
+            }
+            return Err(error.into());
+        }
     };
     if let Some(receipt) = super::fee_cap::finish_budget(&session, request, &step.0, maximum_fee)? {
         return Ok(receipt);
     }
     let result = execute(state, &mut session, &operation, &rules, vec![step], dry_run).await;
     // The sync check in reserve runs before the first submission.
-    if allow_preflight_deferral
-        && !dry_run
-        && !compound_first
-        && request_scope.is_some_and(|scope| !scope.recovery_only())
-        && let Some(id) = request
+    if let Some(id) = deferral_request
         && result.as_ref().is_err_and(|error| error.is::<NotSynced>())
     {
-        return Ok(Doc::new()
-            .put("outcome", "deferred")
-            .put("reason", "node_sync")
-            .put("request_id", id)
-            .put("request_archive_id", session.public_archive_identity()?)
-            .put("account", session.account.account())
-            .put("chain_id", session.chain_id().to_hex()));
+        return defer_payment(&mut session, id, "node_sync");
     }
     first(result?)
+}
+
+fn defer_payment(session: &mut Session, id: &str, reason: &str) -> Result<Doc, Fault> {
+    Ok(Doc::new()
+        .put("outcome", "deferred")
+        .put("reason", reason)
+        .put("request_id", id)
+        .put("request_archive_id", session.public_archive_identity()?)
+        .put("account", session.account.account())
+        .put("chain_id", session.chain_id().to_hex()))
 }
 
 pub(super) async fn spend(

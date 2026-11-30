@@ -37,18 +37,32 @@ pub(super) fn handed_through(path: &str) -> bool {
 
 /// The fake in front of a real chain whose genesis pays `amount` to `address`; manifest in `scratch`.
 pub async fn start_real(seed: u8, scratch: &Scratch, funded: (String, u128)) -> Fake {
-    start_on_a_real_chain(seed, scratch, funded, true).await
+    start_on_a_real_chain(seed, scratch, funded, &[], true).await
 }
 
 /// [`start_real`] with the wallet's coin paid in a real block at [`FUNDED_AT`], with a payload.
 pub async fn start_real_paid(seed: u8, scratch: &Scratch, funded: (String, u128)) -> Fake {
-    start_on_a_real_chain(seed, scratch, funded, false).await
+    start_on_a_real_chain(seed, scratch, funded, &[], false).await
+}
+
+#[allow(
+    dead_code,
+    reason = "Only the daemon test uses fragmented genesis funding."
+)]
+pub async fn start_real_with_fundings(
+    seed: u8,
+    scratch: &Scratch,
+    funds: &[(String, u128)],
+) -> Fake {
+    let (funded, additional) = funds.split_first().unwrap();
+    start_on_a_real_chain(seed, scratch, funded.clone(), additional, true).await
 }
 
 async fn start_on_a_real_chain(
     seed: u8,
     scratch: &Scratch,
     (address, amount): (String, u128),
+    additional: &[(String, u128)],
     genesis_coin: bool,
 ) -> Fake {
     let lock = Address::parse_for_network(&address, AddressNetwork::Development)
@@ -61,7 +75,19 @@ async fn start_on_a_real_chain(
     } else {
         (sender_lock, amount + SENDER_SPARE)
     };
-    let document = funded_document(funded, held);
+    let additional = additional
+        .iter()
+        .map(|(address, amount)| {
+            let lock = Address::parse_for_network(address, AddressNetwork::Development)
+                .unwrap()
+                .lock();
+            (address, lock, *amount)
+        })
+        .collect::<Vec<_>>();
+    let document = funded_document(
+        std::iter::once((funded, held))
+            .chain(additional.iter().map(|(_, lock, amount)| (*lock, *amount))),
+    );
     std::fs::write(scratch.file("manifest.json"), &document).unwrap();
     let manifest = TraiDagManifest::from_json(&document).unwrap();
     let outpoint = genesis_outpoint(&manifest, funded);
@@ -134,7 +160,12 @@ async fn start_on_a_real_chain(
         seed,
         None,
         Some(funding),
-        Vec::new(),
+        additional
+            .into_iter()
+            .map(|(address, lock, amount)| {
+                Funding::genesis(address.clone(), amount, genesis_outpoint(&manifest, lock))
+            })
+            .collect(),
         client,
         None,
         Vec::new(),
@@ -252,24 +283,27 @@ async fn mine_one(mining: SocketAddr) {
     panic!("no nonce met the development target");
 }
 
-/// The development manifest on the fake's chain ID with `amount` moved from the treasury to `lock`.
-fn funded_document(lock: SpendLock, amount: u128) -> Vec<u8> {
+/// The development manifest with test funding taken from the treasury.
+fn funded_document(fundings: impl IntoIterator<Item = (SpendLock, u128)>) -> Vec<u8> {
     let mut document: Value = serde_json::from_slice(include_bytes!(
         "../../../../config/development.traidag.json"
     ))
     .unwrap();
     document["chain_id"] = Value::String(CHAIN.to_hex());
     let allocations = document["allocations"].as_array_mut().unwrap();
+    let funding = fundings.into_iter().collect::<Vec<_>>();
     let treasury = allocations
         .iter_mut()
         .max_by_key(|entry| entry["amount"].as_u64())
         .expect("the development manifest has a treasury allocation");
     let available = treasury["amount"].as_u64().unwrap();
-    let amount = u64::try_from(amount).unwrap();
+    let amount = u64::try_from(funding.iter().map(|(_, amount)| amount).sum::<u128>()).unwrap();
     treasury["amount"] = Value::from(available.checked_sub(amount).unwrap());
-    allocations.push(serde_json::json!({
-        "address": Address::new(lock).to_text(AddressNetwork::Development),
-        "amount": amount,
+    allocations.extend(funding.into_iter().map(|(lock, amount)| {
+        serde_json::json!({
+            "address": Address::new(lock).to_text(AddressNetwork::Development),
+            "amount": u64::try_from(amount).unwrap(),
+        })
     }));
     serde_json::to_vec(&document).unwrap()
 }

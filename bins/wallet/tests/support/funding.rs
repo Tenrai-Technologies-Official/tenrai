@@ -2,8 +2,12 @@ use super::*;
 
 impl Shared {
     fn funded_record(&self, address: &str) -> Option<UtxoRecord> {
-        let funding = self.funded.as_ref()?;
-        (funding.address == address).then(|| UtxoRecord {
+        let funding = self
+            .funded
+            .iter()
+            .chain(&self.additional_funding)
+            .find(|funding| funding.address == address)?;
+        Some(UtxoRecord {
             outpoint: OutPointDto {
                 transaction_id: Hash384Hex::new(funding.transaction_id),
                 output_index: funding.output_index,
