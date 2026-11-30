@@ -92,10 +92,10 @@ export class TenqGpu {
    */
   async prepareAhead(miner, { light = false } = {}) {
     if (miner.aheadEpoch === undefined) return false;
-    const next = upcoming(miner);
-    if (!holds(this.ahead, next.seed, light)) {
+    const seed = new Uint8Array(miner.aheadEpochSeed());
+    if (!holds(this.ahead, seed, light)) {
       this.dropAhead();
-      this.ahead = await this.#tables(miner, next, light);
+      this.ahead = await this.#tables(miner, upcoming(miner, seed), light);
       return true;
     }
     return this.#buildStep(this.ahead);
@@ -334,8 +334,8 @@ function current(miner) {
   return { seed: new Uint8Array(miner.epochSeed()), cache: miner.cache(), templates: miner.templates() };
 }
 
-function upcoming(miner) {
-  return { seed: new Uint8Array(miner.aheadEpochSeed()), cache: miner.aheadCache(), templates: miner.aheadTemplates() };
+function upcoming(miner, seed) {
+  return { seed, cache: miner.aheadCache(), templates: miner.aheadTemplates() };
 }
 
 function holds(tables, seed, light) {
