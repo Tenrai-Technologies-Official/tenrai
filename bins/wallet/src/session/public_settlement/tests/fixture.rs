@@ -81,8 +81,38 @@ impl Basis {
         }
     }
     pub fn sent(&self) -> Sent {
+        self.sent_with_inputs([point(4), point(5)])
+    }
+
+    pub fn sent_with_inputs(&self, inputs: [OutPoint; 2]) -> Sent {
+        self.signed_payment(inputs, None)
+    }
+
+    pub fn compound(&self, destination: SpendLock) -> Sent {
+        self.signed_payment([point(4), point(5)], Some(destination))
+    }
+
+    fn signed_payment(
+        &self,
+        inputs: [OutPoint; 2],
+        compound_destination: Option<SpendLock>,
+    ) -> Sent {
         let signer = MlDsa65KeygenSeed::from_bytes([41; 32]);
         let lock = SpendLock::for_mldsa65(signer.public_key().as_bytes());
+        let (kind, amount, sent) = if compound_destination.is_some() {
+            ("compound", 180_000_000, 0)
+        } else {
+            ("payment", 90_000_000, 90_000_000)
+        };
+        let change = TxOutput {
+            amount,
+            lock: compound_destination.unwrap_or(lock),
+        };
+        let outputs = if compound_destination.is_some() {
+            vec![change]
+        } else {
+            vec![change, change]
+        };
         let profile = self.rules.at(2);
         let limits = tenrai_traidag::PaymentRules::from_execution_rules(profile.execution_rules())
             .ledger()
@@ -94,17 +124,8 @@ impl Basis {
             TransactionType::Payment,
             2,
             8,
-            vec![point(4), point(5)],
-            vec![
-                TxOutput {
-                    amount: 90_000_000,
-                    lock,
-                },
-                TxOutput {
-                    amount: 90_000_000,
-                    lock,
-                },
-            ],
+            inputs.to_vec(),
+            outputs,
             None,
             limits,
         )
@@ -123,14 +144,14 @@ impl Basis {
             transaction_id: wire.transaction_id(),
             chain_id: self.rules.chain_id(),
             account: 0,
-            kind: "payment".into(),
+            kind: kind.into(),
             spends: wire.body().inputs().to_vec(),
-            sent: 90_000_000,
+            sent,
             fee: 20_000_000,
             change: vec![tenrai_wallet::ChangeOutput {
-                address: tenrai_primitives::Address::new(lock)
+                address: tenrai_primitives::Address::new(change.lock)
                     .to_text(tenrai_primitives::AddressNetwork::Development),
-                amount: 90_000_000,
+                amount: change.amount,
                 change_index: None,
             }],
             valid_until: 8,
@@ -322,6 +343,15 @@ impl Proofs {
     pub fn new(height: u64, make: impl FnOnce(&Sent) -> Vec<UtxoRecord>) -> Self {
         let basis = Basis::new();
         let sent = basis.sent();
+        Self::with_sent(basis, sent, height, make)
+    }
+
+    pub(super) fn with_sent(
+        basis: Basis,
+        sent: Sent,
+        height: u64,
+        make: impl FnOnce(&Sent) -> Vec<UtxoRecord>,
+    ) -> Self {
         let (mut map, mut nodes) = (UtxoMap::empty(), UtxoMemoryNodeStore::default());
         for record in make(&sent) {
             let delta = map.insert(&nodes, record).unwrap();

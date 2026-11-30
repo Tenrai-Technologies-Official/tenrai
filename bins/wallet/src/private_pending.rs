@@ -22,6 +22,7 @@ mod pages;
 mod public_active;
 mod public_budget;
 mod public_receipts;
+pub(crate) use public_receipts::UnknownPublicArchiveFull;
 mod public_requests;
 
 mod recovery;
@@ -33,6 +34,8 @@ pub(crate) use model::{
     PublicRecovery, PublicRequestFence, Request,
 };
 use model::{MAX_ACTIVE, MAX_FRAME, MAX_GLOBAL, MAX_META, ROLE, digest, hash, request_key};
+
+const MAX_UNKNOWN_PUBLIC: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +71,7 @@ impl Metadata {
             "invalid global public intent index"
         );
         ensure!(
-            self.unknown_public.len() <= 1024
+            self.unknown_public.len() <= MAX_UNKNOWN_PUBLIC
                 && self.unknown_private.len() <= 64
                 && self.unknown_public.windows(2).all(|p| p[0] < p[1])
                 && self.unknown_private.windows(2).all(|p| p[0] < p[1]),

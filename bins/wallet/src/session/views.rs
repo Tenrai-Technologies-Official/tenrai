@@ -144,7 +144,7 @@ impl Session {
             .map(|text| transfer::recipient(text, self.network()))
             .transpose()?
             .map(|address| address.to_text(self.network()));
-        let reserved = self.reserved();
+        let reserved = self.spending_reservations();
         let (holdings, next) = if let Some(count) = largest {
             (
                 self.account

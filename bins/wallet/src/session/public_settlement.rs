@@ -1,6 +1,6 @@
 //! Only certified closure plus an acknowledged sealed receipt can release public reservations.
 use super::*;
-use crate::private_pending::{ClosedOutcome, PublicClosedReceipt};
+use crate::private_pending::{ClosedOutcome, PublicClosedReceipt, UnknownPublicArchiveFull};
 use tenrai_wallet::{
     FinalityPollBudget, PRIVATE_REGISTRATION_KIND, PublicSendVerifier,
     RegistrationExecutionVerifier,
@@ -295,9 +295,19 @@ impl Session {
                 }
                 continue;
             };
-            let receipt = self.with_public_account_journal(sent.account, |journal| {
+            let receipt = match self.with_public_account_journal(sent.account, |journal| {
                 journal.close_public(&sent, &closure)
-            })?;
+            }) {
+                Ok(receipt) => receipt,
+                Err(error) if error.is::<UnknownPublicArchiveFull>() => {
+                    tracing::debug!(
+                        "public send {} stays reserved while the unknown archive is full",
+                        sent.transaction_id.to_hex()
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(closed) = self.finish_public_receipt(&sent, receipt)? {
                 done.push(closed);
             }

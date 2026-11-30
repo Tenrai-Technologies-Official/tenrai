@@ -24,6 +24,13 @@ impl Session {
                 );
             }
         }
+        anyhow::ensure!(
+            !self
+                .outbox
+                .pending_compound_outputs(self.chain_id())
+                .any(|point| selected.contains_key(&point)),
+            "a selected input belongs to a compound still awaiting receipt closure"
+        );
         let selected = selected.into_values().collect::<Vec<_>>();
         let mut budget = FinalityPollBudget::default();
         let head = self.refund_head(&mut budget).await?.ok_or_else(|| {

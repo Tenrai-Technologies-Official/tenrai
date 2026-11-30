@@ -1,7 +1,7 @@
 use super::*;
 pub(crate) mod fixture;
 pub(crate) mod harness;
-use fixture::{Proofs, input};
+use fixture::{Basis, Proofs, input, output, point};
 use harness::Harness;
 fn intent() -> crate::transfer::PublicIntent {
     let signer = tenrai_auth::MlDsa65KeygenSeed::from_bytes([41; 32]);
@@ -78,6 +78,45 @@ async fn certified_unknown_retains_the_request_identity_and_never_posts_or_repla
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn full_unknown_archive_retains_the_original_and_settles_other_sends() {
+    let other = Basis::new().sent_with_inputs([point(6), point(7)]);
+    let source = Proofs::new(9, |first| {
+        let (unknown, finalized) = if first.transaction_id < other.transaction_id {
+            (first, &other)
+        } else {
+            (&other, first)
+        };
+        vec![input(unknown, 0), output(finalized, 0)]
+    });
+    let mut originals = [source.sent.clone(), other];
+    originals.sort_unstable_by_key(|sent| sent.transaction_id);
+    let [unknown, finalized] = originals;
+    let harness = Harness::new(source).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![unknown.clone(), finalized.clone()], &operation)
+        .unwrap();
+    session
+        .with_public_journal(|journal| journal.fill_unknown_public_index_for_test())
+        .unwrap();
+
+    let done = session.settle_public(Some(&operation)).await.unwrap();
+    assert_eq!(done, vec![(finalized, Settlement::Finalized)]);
+    assert!(session.ensure_private_journal_ready().is_ok());
+    assert_eq!(session.reserved(), unknown.spends.iter().copied().collect());
+    assert!(session.public_closed(&unknown).unwrap().is_none());
+    assert_eq!(
+        session
+            .with_public_journal(|journal| journal.public_pending())
+            .unwrap(),
+        vec![unknown]
+    );
+    assert_eq!(harness.posts(), 0);
+}
+
 #[tokio::test]
 async fn changed_payment_intent_or_recovery_only_absence_never_leaves_a_post() {
     let source = Proofs::new(9, |_| vec![]);

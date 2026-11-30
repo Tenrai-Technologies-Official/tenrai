@@ -380,6 +380,20 @@ impl Outbox {
             .collect()
     }
 
+    pub fn pending_compound_outputs(
+        &self,
+        chain_id: Hash384,
+    ) -> impl Iterator<Item = OutPoint> + '_ {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.chain_id == chain_id && entry.kind == "compound")
+            .map(|entry| OutPoint {
+                transaction_id: entry.transaction_id,
+                // A compound is a sweep to a single wallet output.
+                output_index: 0,
+            })
+    }
+
     pub fn pending_spenders(&self, chain_id: Hash384, outpoint: OutPoint) -> BTreeSet<Hash384> {
         self.entries
             .iter()

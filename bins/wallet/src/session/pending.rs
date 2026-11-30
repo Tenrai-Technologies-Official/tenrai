@@ -21,21 +21,27 @@ impl Session {
         Ok(false)
     }
 
+    pub(crate) fn spending_reservations(&self) -> BTreeSet<OutPoint> {
+        let mut reserved = self.reserved();
+        reserved.extend(self.outbox.pending_compound_outputs(self.chain_id()));
+        reserved
+    }
+
     /// The finalized balance less what pending sends hold back.
     pub(crate) fn available(&self) -> Result<u128> {
         self.ensure_public_coins_current()?;
-        let held_back =
-            self.reserved()
-                .into_iter()
-                .try_fold(0_u128, |total, point| -> Result<u128> {
-                    let amount = self
-                        .account
-                        .holding(point)?
-                        .map_or(0, |holding| holding.coin.amount);
-                    total
-                        .checked_add(amount)
-                        .ok_or_else(|| anyhow!("reserved balance overflow"))
-                })?;
+        let held_back = self.spending_reservations().into_iter().try_fold(
+            0_u128,
+            |total, point| -> Result<u128> {
+                let amount = self
+                    .account
+                    .holding(point)?
+                    .map_or(0, |holding| holding.coin.amount);
+                total
+                    .checked_add(amount)
+                    .ok_or_else(|| anyhow!("reserved balance overflow"))
+            },
+        )?;
         self.account
             .total()?
             .checked_sub(held_back)

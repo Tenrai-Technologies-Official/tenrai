@@ -1,6 +1,18 @@
 //! Thin authenticated terminal receipts; only unresolved UNKNOWN keeps its original wire.
 use super::*;
 use tenrai_wallet::{PublicClosureOutcome, Sent};
+
+#[derive(Debug)]
+pub(crate) struct UnknownPublicArchiveFull;
+
+impl std::fmt::Display for UnknownPublicArchiveFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the unknown public artifact archive is full")
+    }
+}
+
+impl std::error::Error for UnknownPublicArchiveFull {}
+
 fn closure(txid: &str) -> Result<String> {
     Ok(digest(
         b"TRAI/WALLET/PUBLIC-CLOSED-KEY",
@@ -191,20 +203,52 @@ impl Journal<'_> {
         let artifact = sent.request_artifact()?;
         let hash = digest(b"TRAI/WALLET/PUBLIC-ARTIFACT", &artifact);
         let key = closure(&sent.transaction_id.to_hex())?;
-        self.aux(&key,&[],std::slice::from_ref(&hash),|_,meta,previous|{
-            if let Some(previous)=previous {
-                let old:PublicClosedReceipt=self.unseal(&previous,MAX_META)?;self.validate_closed(meta,&old,&sent.transaction_id.to_hex(),&hash)?;old.matches(sent)?;
-                if old.outcome!=ClosedOutcome::Unknown||outcome==ClosedOutcome::Unknown{return Ok((old,None))}
-            }else {ensure!(meta.public_active.binary_search(&hash).is_ok(),"public artifact has no durable active reservation");}
-            meta.public_active.retain(|key|*key!=hash);
-            if outcome==ClosedOutcome::Unknown {
-                if meta.unknown_public.binary_search(&hash).is_err(){ensure!(meta.unknown_public.len()<1024,"1024 UNKNOWN original public artifacts require review before more can be archived");meta.unknown_public.push(hash.clone());meta.unknown_public.sort_unstable();}
-            }else {meta.unknown_public.retain(|key|*key!=hash);}
-            let floor=match outcome {ClosedOutcome::Finalized{height}=>height,ClosedOutcome::Unknown=>proof.head().height(),ClosedOutcome::ExpiredUnused=>0};
-            meta.public_spend_floor=meta.public_spend_floor.max(floor);
-            let row=PublicClosedReceipt::from_original(meta.id.clone(),sent,proof.head().encode().to_vec(),outcome)?;
-            self.validate_closed(meta,&row,&row.transaction_id,&hash)?;
-            Ok((row.clone(),Some(self.seal(&row,MAX_META)?)))
-        })
+        self.aux(
+            &key,
+            &[],
+            std::slice::from_ref(&hash),
+            |_, meta, previous| {
+                if let Some(previous) = previous {
+                    let old: PublicClosedReceipt = self.unseal(&previous, MAX_META)?;
+                    self.validate_closed(meta, &old, &sent.transaction_id.to_hex(), &hash)?;
+                    old.matches(sent)?;
+                    if old.outcome != ClosedOutcome::Unknown || outcome == ClosedOutcome::Unknown {
+                        return Ok((Ok(old), None));
+                    }
+                } else {
+                    ensure!(
+                        meta.public_active.binary_search(&hash).is_ok(),
+                        "public artifact has no durable active reservation"
+                    );
+                }
+                if outcome == ClosedOutcome::Unknown {
+                    if let Err(index) = meta.unknown_public.binary_search(&hash) {
+                        if meta.unknown_public.len() >= MAX_UNKNOWN_PUBLIC {
+                            return Ok((Err(UnknownPublicArchiveFull), None));
+                        }
+                        meta.unknown_public.insert(index, hash.clone());
+                    }
+                } else {
+                    meta.unknown_public.retain(|key| *key != hash);
+                }
+                meta.public_active.retain(|key| *key != hash);
+                let floor = match outcome {
+                    ClosedOutcome::Finalized { height } => height,
+                    ClosedOutcome::Unknown => proof.head().height(),
+                    ClosedOutcome::ExpiredUnused => 0,
+                };
+                meta.public_spend_floor = meta.public_spend_floor.max(floor);
+                let row = PublicClosedReceipt::from_original(
+                    meta.id.clone(),
+                    sent,
+                    proof.head().encode().to_vec(),
+                    outcome,
+                )?;
+                self.validate_closed(meta, &row, &row.transaction_id, &hash)?;
+                let sealed = self.seal(&row, MAX_META)?;
+                Ok((Ok(row), Some(sealed)))
+            },
+        )?
+        .map_err(Into::into)
     }
 }

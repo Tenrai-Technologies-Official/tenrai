@@ -51,6 +51,40 @@ async fn genuine_current_input_facts_are_required_before_exporting_a_new_authori
     assert_eq!(harness.posts(), 0);
 }
 #[tokio::test]
+async fn a_compound_output_becomes_spendable_after_durable_parent_closure() {
+    let harness = Harness::with_wallet(|wallet| {
+        let basis = Basis::new();
+        let sent = basis.compound(wallet.lock());
+        Proofs::with_sent(basis, sent, 9, |sent| vec![output(sent, 0)])
+    })
+    .await;
+    let mut session = harness.session().await;
+    let sent = &harness.source.sent;
+    let record = output(sent, 0);
+    let owner = Address::new(record.lock()).to_text(session.network());
+    harness.coin_snapshot(&session.account.addresses(), &owner, record);
+    session.account.refresh(&session.service).await.unwrap();
+    let [coin]: [Coin; 1] = session.spendable().unwrap().try_into().unwrap();
+    assert_eq!(coin.outpoint, record.outpoint());
+
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session.remember(vec![sent.clone()], &operation).unwrap();
+    assert_eq!(session.reserved(), sent.spends.iter().copied().collect());
+    assert!(session.spendable().unwrap().is_empty());
+    assert_eq!(session.available().unwrap(), 0);
+    assert!(session.verify_public_coins(&[coin]).await.is_err());
+
+    let closed = session.settle_public(Some(&operation)).await.unwrap();
+    assert_eq!(closed, vec![(sent.clone(), Settlement::Finalized)]);
+    assert!(session.public_closed(sent).unwrap().is_some());
+    let [spendable]: [Coin; 1] = session.spendable().unwrap().try_into().unwrap();
+    assert_eq!(spendable.outpoint, coin.outpoint);
+    assert_eq!(session.available().unwrap(), record.amount());
+    session.verify_public_coins(&[coin]).await.unwrap();
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
 async fn a_new_certified_spend_or_poisoned_current_proof_cannot_authorize_old_cached_inputs() {
     let (harness, mut session, coin) = fixture().await;
     harness.poison_presence(|value| value["proofs"][0]["record"] = serde_json::Value::Null);

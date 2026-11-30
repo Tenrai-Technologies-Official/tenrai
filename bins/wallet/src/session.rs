@@ -521,17 +521,21 @@ impl Session {
     pub(crate) fn spendable(&self) -> Result<Vec<Coin>> {
         self.ensure_public_coins_current()?;
         // Bounded consolidation/funding window. Normal payments visit the complete disk inventory.
-        Ok(self.account.largest_coins(512, &self.reserved())?)
+        Ok(self
+            .account
+            .largest_coins(512, &self.spending_reservations())?)
     }
 
     pub(crate) fn consolidation_coins(&self, above: usize) -> Result<Vec<Coin>> {
         self.ensure_public_coins_current()?;
-        Ok(self.account.consolidation_coins(above, &self.reserved())?)
+        Ok(self
+            .account
+            .consolidation_coins(above, &self.spending_reservations())?)
     }
 
     pub(crate) fn coin_source(&self) -> Result<tenrai_wallet::AccountCoins<'_>> {
         self.ensure_public_coins_current()?;
-        Ok(self.account.coin_source(self.reserved())?)
+        Ok(self.account.coin_source(self.spending_reservations())?)
     }
 }
 

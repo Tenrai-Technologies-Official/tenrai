@@ -57,7 +57,7 @@ impl Session {
         _operation: &OperationLock,
     ) -> Result<Entry> {
         self.reload_outbox()?;
-        let held = self.reserved();
+        let held = self.spending_reservations();
         for coin in coins {
             anyhow::ensure!(
                 !held.contains(&coin.outpoint),

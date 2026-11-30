@@ -389,6 +389,27 @@ fn durable_halt_cannot_disappear_on_wallet_reopen() {
     assert!(fixture.journal().prepare(intent(1)).is_err());
 }
 
+impl Journal<'_> {
+    pub(crate) fn fill_unknown_public_index_for_test(&self) -> Result<()> {
+        self.with_db(|db, mut meta| {
+            assert!(meta.unknown_public.is_empty());
+            meta.unknown_public = (0..MAX_UNKNOWN_PUBLIC)
+                .map(|index| format!("{index:096x}"))
+                .collect();
+            meta.generation += 1;
+            meta.validate()?;
+            self.prepare_journal()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE private_journal_meta SET sealed=?1 WHERE id=1",
+                [self.seal(&meta, MAX_GLOBAL)?],
+            )?;
+            tx.commit()?;
+            self.acknowledge(&meta)
+        })
+    }
+}
+
 #[test]
 fn transaction_rechecks_the_complete_authenticated_metadata_beforeimage() {
     let fixture = Fixture::new();
