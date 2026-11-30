@@ -393,7 +393,18 @@ pub(super) async fn burn(state: &State, params: BurnParams) -> Result<Doc, Fault
     first(documents)
 }
 
-pub(super) async fn send_many(state: &State, params: SendManyParams) -> Result<Doc, Fault> {
+struct ManyPayment {
+    recipients: Vec<String>,
+    payload: Vec<u8>,
+    maximum_fee: Option<u128>,
+    intent: transfer::PublicIntent,
+    scope: Option<RequestScope>,
+}
+
+fn many_payment(
+    network: tenrai_primitives::AddressNetwork,
+    params: &SendManyParams,
+) -> Result<ManyPayment, Fault> {
     let payload = transfer::payload(
         params.payload_hex.as_deref(),
         params.payload_text.as_deref(),
@@ -406,56 +417,85 @@ pub(super) async fn send_many(state: &State, params: SendManyParams) -> Result<D
             "max_fee cannot be combined with compound_first",
         ));
     }
-    let network = state.session.lock().await.network();
     let recipients = super::quote::recipient_specs(network, &params.recipients, &payload)?;
-    let SendManyParams {
-        fee,
-        dry_run,
-        request_id,
-        subtract_fee,
-        compound_first,
-        expected_request_archive_id,
-        expected_account,
-        expected_chain_id,
-        recovery_only,
-        ..
-    } = params;
     let scope = RequestScope::from_fields(
-        request_id.as_deref(),
-        expected_request_archive_id,
-        expected_account,
-        expected_chain_id,
-        recovery_only,
+        params.request_id.as_deref(),
+        params.expected_request_archive_id.clone(),
+        params.expected_account,
+        params.expected_chain_id.clone(),
+        params.recovery_only,
     )
     .map_err(Fault::invalid)?;
     let intent = transfer::PublicIntent::many(
         network,
         &recipients,
-        &fee,
+        &params.fee,
         &payload,
-        subtract_fee,
-        compound_first,
+        params.subtract_fee,
+        params.compound_first,
     )?
     .with_fee_cap(maximum_fee);
-    let journal_request = request_id.clone();
+    Ok(ManyPayment {
+        recipients,
+        payload,
+        maximum_fee,
+        intent,
+        scope,
+    })
+}
+
+pub(super) async fn send_many(state: &State, params: SendManyParams) -> Result<Doc, Fault> {
+    let network = state.session.lock().await.network();
+    let ManyPayment {
+        recipients,
+        payload,
+        maximum_fee,
+        intent,
+        scope,
+    } = many_payment(network, &params)?;
+    let journal_request = params.request_id.clone();
     spend_payment(
         state,
         journal_request.as_deref(),
-        dry_run,
+        params.dry_run,
         scope.as_ref(),
         intent,
-        &fee,
+        &params.fee,
         maximum_fee,
-        subtract_fee,
-        compound_first,
+        params.subtract_fee,
+        params.compound_first,
         move |session, rules| {
             let (payments, recipient_payloads, outgoing) =
-                transfer::many_payments(session, rules, &recipients, request_id)?;
+                transfer::many_payments(session, rules, &recipients, params.request_id)?;
             let payload = transfer::batch_payload(payload, &recipient_payloads)?;
             Ok((payments, payload, outgoing))
         },
     )
     .await
+}
+
+pub(super) async fn inspect_send_many(state: &State, params: SendManyParams) -> Result<Doc, Fault> {
+    if params.dry_run {
+        return Err(Fault::invalid("inspection cannot export a signed payment"));
+    }
+    let id = params
+        .request_id
+        .as_deref()
+        .ok_or_else(|| Fault::invalid("inspection requires a request ID"))?;
+    let session = state.session.lock().await;
+    let payment = many_payment(session.network(), &params)?;
+    let scope = payment.scope.ok_or_else(|| {
+        Fault::invalid("inspection requires an archive, account and chain binding")
+    })?;
+    let account = session.account.account();
+    let fingerprint = payment.intent.fingerprint(session.chain_id(), account)?;
+    let (status, count) = session.with_public_account_journal(account, |journal| {
+        journal.inspect_public_request(id, &fingerprint, &scope)
+    })?;
+    Ok(Doc::new()
+        .put("request_id", id)
+        .put("state", status)
+        .put("signed_artifacts", count))
 }
 
 pub(super) async fn sweep(state: &State, params: SweepParams) -> Result<Doc, Fault> {

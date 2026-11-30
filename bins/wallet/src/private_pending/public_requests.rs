@@ -2,21 +2,20 @@
 use super::*;
 use tenrai_wallet::Sent;
 impl Journal<'_> {
-    pub(super) fn validate_public_fence(
+    fn validate_stored_public_fence(
         &self,
         f: &PublicRequestFence,
         meta: &Metadata,
         id: &str,
-        fingerprint: &str,
     ) -> Result<()> {
         ensure!(
             f.role == "tenrai-native-public-request-v1"
                 && f.archive == meta.id
                 && f.account == self.account
-                && f.request_id == id
-                && f.fingerprint == fingerprint,
-            "public request role/fingerprint/archive changed"
+                && f.request_id == id,
+            "public request role/archive/account/ID changed"
         );
+        hash(&f.fingerprint)?;
         ensure!(
             f.transactions.len() <= 64
                 && f.transactions.len() == f.artifacts.len()
@@ -36,6 +35,20 @@ impl Journal<'_> {
         }
         Ok(())
     }
+    pub(super) fn validate_public_fence(
+        &self,
+        f: &PublicRequestFence,
+        meta: &Metadata,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        self.validate_stored_public_fence(f, meta, id)?;
+        ensure!(
+            f.fingerprint == fingerprint,
+            "public request fingerprint changed"
+        );
+        Ok(())
+    }
     pub(crate) fn public_request(
         &self,
         id: &str,
@@ -48,10 +61,49 @@ impl Journal<'_> {
                 .map(|b| self.unseal::<PublicRequestFence>(&b, MAX_META))
                 .transpose()?;
             if let Some(f) = &fence {
-                self.validate_public_fence(f, meta, id, fingerprint)?;
+                self.validate_stored_public_fence(f, meta, id)?;
+                if f.fingerprint != fingerprint {
+                    return Ok((Err(crate::journal::RequestIntentMismatch.into()), None));
+                }
             }
-            Ok((fence, None))
-        })
+            Ok((Ok(fence), None))
+        })?
+    }
+    pub(crate) fn inspect_public_request(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        scope: &crate::journal::RequestScope,
+    ) -> Result<(&'static str, usize)> {
+        hash(fingerprint)?;
+        let key = request_key(self.account, id)?;
+        self.inspect_db(|db, meta| {
+            if let Err(error) = scope.check_identity(
+                &meta.id,
+                self.account,
+                tenrai_primitives::Hash384(*self.key.chain_id()),
+            ) {
+                return Ok(Err(error));
+            }
+            let Some(row) = request_index::lookup(db, &meta.root, &key)? else {
+                return Ok(Ok(("missing", 0)));
+            };
+            let fence: PublicRequestFence =
+                self.unseal(&request_index::row(db, &key, &row)?, MAX_META)?;
+            self.validate_stored_public_fence(&fence, &meta, id)?;
+            if fence.fingerprint != fingerprint {
+                return Ok(Err(crate::journal::RequestIntentMismatch.into()));
+            }
+            let status = if fence.budget_rejection.is_some() {
+                ("budget_rejected", 0)
+            } else if fence.transactions.is_empty() {
+                ("empty", 0)
+            } else {
+                let rows = self.read_public_records(db, &meta, &fence)?;
+                ("archived", rows.len())
+            };
+            Ok(Ok(status))
+        })?
     }
     pub(crate) fn public_request_recovery(
         &self,
@@ -70,36 +122,42 @@ impl Journal<'_> {
                 fence.budget_rejection.is_none(),
                 "this request is permanently closed without signing"
             );
-            let mut rows = Vec::with_capacity(fence.transactions.len());
-            for (txid, artifact) in fence.transactions.iter().zip(&fence.artifacts) {
-                if let Some(receipt) = self.closed_public_record(db, meta, txid, artifact)? {
-                    ensure!(
-                        receipt.account == self.account,
-                        "closed request belongs to another account"
-                    );
-                    if receipt.outcome == ClosedOutcome::Unknown {
-                        let original =
-                            Sent::from_request_artifact(&self.load_public_blob(db, artifact)?)?;
-                        receipt.matches(&original)?;
-                    }
-                    rows.push(PublicRecovery::Closed(receipt));
-                } else {
-                    ensure!(
-                        meta.public_active.binary_search(artifact).is_ok(),
-                        "original request lost its authenticated active owner"
-                    );
+            Ok((Some(self.read_public_records(db, meta, &fence)?), None))
+        })
+    }
+    fn read_public_records(
+        &self,
+        db: &rusqlite::Connection,
+        meta: &Metadata,
+        fence: &PublicRequestFence,
+    ) -> Result<Vec<PublicRecovery>> {
+        let mut rows = Vec::with_capacity(fence.transactions.len());
+        for (txid, artifact) in fence.transactions.iter().zip(&fence.artifacts) {
+            if let Some(receipt) = self.closed_public_record(db, meta, txid, artifact)? {
+                ensure!(
+                    receipt.account == self.account,
+                    "closed request belongs to another account"
+                );
+                if receipt.outcome == ClosedOutcome::Unknown {
                     let original =
                         Sent::from_request_artifact(&self.load_public_blob(db, artifact)?)?;
-                    ensure!(
-                        original.account == self.account
-                            && original.transaction_id.to_hex() == *txid,
-                        "request original identity changed"
-                    );
-                    rows.push(PublicRecovery::Active(original));
+                    receipt.matches(&original)?;
                 }
+                rows.push(PublicRecovery::Closed(receipt));
+            } else {
+                ensure!(
+                    meta.public_active.binary_search(artifact).is_ok(),
+                    "original request lost its authenticated active owner"
+                );
+                let original = Sent::from_request_artifact(&self.load_public_blob(db, artifact)?)?;
+                ensure!(
+                    original.account == self.account && original.transaction_id.to_hex() == *txid,
+                    "request original identity changed"
+                );
+                rows.push(PublicRecovery::Active(original));
             }
-            Ok((Some(rows), None))
-        })
+        }
+        Ok(rows)
     }
     /// Bind the semantic intent before planning. Existing nonempty prefixes can never be erased.
     pub(crate) fn bind_public_request(

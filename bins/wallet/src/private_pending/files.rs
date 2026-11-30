@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, limits::Limit};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
@@ -35,6 +35,24 @@ fn private(path: &Path) -> Result<()> {
     let f = tenrai_platform::open_private_read_file(path)?;
     tenrai_platform::validate_private_file(&f)?;
     Ok(())
+}
+fn wait_for_lease<T>(acquire: impl Fn() -> io::Result<T>) -> Result<T> {
+    let started = std::time::Instant::now();
+    loop {
+        match acquire() {
+            Ok(lease) => return Ok(lease),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) =>
+            {
+                if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    return Err(crate::session::Busy.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -131,7 +149,7 @@ impl Journal<'_> {
         }
         Ok(())
     }
-    fn connection(&self) -> Result<Connection> {
+    fn connection(&self, read_only: bool) -> Result<Connection> {
         ensure!(
             rusqlite::version_number() >= 3_054_000,
             "private journal requires SQLite 3.54.0 or later"
@@ -146,11 +164,14 @@ impl Journal<'_> {
         if present(&beside(&self.path, "-journal"))? {
             private(&beside(&self.path, "-journal"))?;
         }
+        let access = if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
         let db = Connection::open_with_flags(
             &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.set_limit(
             Limit::SQLITE_LIMIT_LENGTH,
@@ -174,8 +195,11 @@ impl Journal<'_> {
         );
         let page: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         let pages = bytes / page;
-        let actual: u64 =
-            db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
+        let actual: u64 = if read_only {
+            db.query_row("PRAGMA page_count", [], |r| r.get(0))?
+        } else {
+            db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?
+        };
         ensure!(
             actual <= pages,
             "private request archive exceeds its configured disk budget; increase TENRAI_PRIVATE_JOURNAL_MAX_BYTES or move the complete archive"
@@ -193,30 +217,53 @@ impl Journal<'_> {
         allow_halt: bool,
         action: impl FnOnce(&mut Connection, Metadata) -> Result<T>,
     ) -> Result<T> {
+        self.with_database(allow_halt, false, action)
+    }
+    pub(super) fn inspect_db<T>(
+        &self,
+        action: impl FnOnce(&mut Connection, Metadata) -> Result<T>,
+    ) -> Result<T> {
+        self.with_database(false, true, action)
+    }
+    fn with_database<T>(
+        &self,
+        allow_halt: bool,
+        read_only: bool,
+        action: impl FnOnce(&mut Connection, Metadata) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             !self.poison.load(Ordering::Acquire),
             "private submission journal is uncertain; stop and reopen the wallet before any further spending"
         );
         // Hold the lease for one database operation. Release it before proving or HTTP waits.
-        let started = std::time::Instant::now();
-        let _lease = loop {
-            match tenrai_platform::lock_exclusive_file(&beside(&self.path, ".lock")) {
-                Ok(lease) => break lease,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) =>
-                {
-                    if started.elapsed() >= std::time::Duration::from_secs(2) {
-                        return Err(crate::session::Busy.into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+        let lock_path = beside(&self.path, ".lock");
+        let (_read_lease, _write_lease) = if read_only {
+            let lease = wait_for_lease(|| {
+                if !fs::symlink_metadata(&lock_path)?.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "journal lock is not a regular file",
+                    ));
                 }
-                Err(error) => return Err(error.into()),
-            }
+                let file = tenrai_platform::open_private_read_file(&lock_path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "journal lock is not a regular file",
+                    ));
+                }
+                file.try_lock().map_err(io::Error::from)?;
+                Ok(file)
+            })?;
+            (Some(lease), None)
+        } else {
+            let lease = wait_for_lease(|| tenrai_platform::lock_exclusive_file(&lock_path))?;
+            (None, Some(lease))
         };
         let result = (|| -> Result<T> {
             let marker = self.marker()?;
             if !present(&self.path)? {
+                ensure!(!read_only, "no existing operational journal to inspect");
                 ensure!(
                     marker.is_none(),
                     "private request archive is missing; restore it with this wallet"
@@ -224,7 +271,7 @@ impl Journal<'_> {
                 let file = tenrai_platform::create_private_file(&self.path)?;
                 file.sync_all()?;
                 drop(file);
-                let db = self.connection()?;
+                let db = self.connection(false)?;
                 self.prepare_journal()?;
                 db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE private_journal_meta(id INTEGER PRIMARY KEY CHECK(id=1),sealed BLOB NOT NULL); CREATE TABLE private_requests(key TEXT PRIMARY KEY,sealed BLOB NOT NULL,frame BLOB) WITHOUT ROWID; CREATE TABLE private_request_index(key TEXT PRIMARY KEY,node BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE private_artifacts(hash TEXT PRIMARY KEY,sealed BLOB NOT NULL) WITHOUT ROWID; COMMIT;")?;
                 let mut random = [0; 32];
@@ -249,7 +296,7 @@ impl Journal<'_> {
                     [self.seal(&meta, MAX_GLOBAL)?],
                 )?;
             }
-            let mut db = self.connection()?;
+            let mut db = self.connection(read_only)?;
             let sealed: Vec<u8> = db.query_row(
                 "SELECT sealed FROM private_journal_meta WHERE id=1",
                 [],
@@ -276,6 +323,10 @@ impl Journal<'_> {
             }
             // A prior DB-commit/marker-ACK crash is recovered before any new request is considered.
             if needs_ack {
+                ensure!(
+                    !read_only,
+                    "reopen the wallet to acknowledge the operational journal"
+                );
                 atomic(&self.mark, &self.seal(&actual, MAX_GLOBAL)?)?;
             }
             for key in &actual.active {
@@ -290,7 +341,7 @@ impl Journal<'_> {
             );
             action(&mut db, actual)
         })();
-        if result.is_err() {
+        if result.is_err() && !read_only {
             self.poison.store(true, Ordering::Release);
         }
         result.context(

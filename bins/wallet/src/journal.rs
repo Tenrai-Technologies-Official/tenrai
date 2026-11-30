@@ -10,6 +10,16 @@ impl std::fmt::Display for RequestNotArchived {
     }
 }
 impl std::error::Error for RequestNotArchived {}
+
+#[derive(Debug)]
+pub(crate) struct RequestIntentMismatch;
+impl std::fmt::Display for RequestIntentMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the request ID already belongs to a different payment intent")
+    }
+}
+impl std::error::Error for RequestIntentMismatch {}
+
 pub(crate) struct RequestScope {
     archive_id: String,
     account: u32,
@@ -18,6 +28,19 @@ pub(crate) struct RequestScope {
 }
 
 impl RequestScope {
+    pub(crate) fn check_identity(
+        &self,
+        identity: &str,
+        account: u32,
+        chain: tenrai_primitives::Hash384,
+    ) -> Result<()> {
+        ensure!(
+            self.archive_id == identity && self.account == account && self.chain_id == chain,
+            "the payment scope names another authenticated archive, account or chain"
+        );
+        Ok(())
+    }
+
     /// Only the account-authenticated sealed store identity/presence can authorize recovery.
     pub(crate) fn check_sealed(
         &self,
@@ -26,10 +49,7 @@ impl RequestScope {
         chain: tenrai_primitives::Hash384,
         present: bool,
     ) -> Result<()> {
-        ensure!(
-            self.archive_id == identity && self.account == account && self.chain_id == chain,
-            "the payment scope names another authenticated archive, account or chain"
-        );
+        self.check_identity(identity, account, chain)?;
         if self.recovery_only && !present {
             return Err(RequestNotArchived.into());
         }

@@ -87,17 +87,17 @@ async fn changed_payment_intent_or_recovery_only_absence_never_leaves_a_post() {
     session
         .begin_public_request(Some("same"), intent(), None)
         .unwrap();
-    assert!(
-        session
-            .begin_public_request(
-                Some("same"),
-                crate::transfer::PublicIntent::burn("2", "minimum").unwrap(),
-                None
-            )
-            .is_err()
-    );
-    drop(session);
-    let mut session = harness.session().await;
+    let conflict = session
+        .begin_public_request(
+            Some("same"),
+            crate::transfer::PublicIntent::burn("2", "minimum").unwrap(),
+            None,
+        )
+        .unwrap_err();
+    assert!(conflict.is::<crate::journal::RequestIntentMismatch>());
+    session
+        .begin_public_request(Some("same"), intent(), None)
+        .unwrap();
     let identity = session.public_archive_identity().unwrap();
     let scope = crate::journal::RequestScope::from_fields(
         Some("missing"),

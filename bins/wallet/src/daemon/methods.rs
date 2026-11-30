@@ -79,7 +79,10 @@ impl From<anyhow::Error> for Fault {
         let missing = error
             .downcast_ref::<crate::journal::RequestNotArchived>()
             .is_some();
-        let (code, retryable) = if missing || error.downcast_ref::<OutcomeUnknown>().is_some() {
+        let conflict = error.is::<crate::journal::RequestIntentMismatch>();
+        let (code, retryable) = if conflict {
+            (-32602, false)
+        } else if missing || error.downcast_ref::<OutcomeUnknown>().is_some() {
             (-32002, false)
         } else if error
             .downcast_ref::<crate::signing::WalletLocked>()
@@ -112,7 +115,9 @@ impl From<anyhow::Error> for Fault {
         };
         let mut fault = Self::new(code, &crate::output::error_text(&error));
         fault.retryable = retryable;
-        if missing {
+        if conflict {
+            fault.reason = Some("request_intent_mismatch");
+        } else if missing {
             fault.reason = Some("request_not_archived");
         } else if error
             .downcast_ref::<transfer::RequestExpiredUnused>()
@@ -524,6 +529,7 @@ pub(crate) async fn call(state: &State, method: &str, value: Value) -> Result<Va
         "transaction" => transaction(state, params(value)?).await?,
         "send" => send(state, params(value)?).await?,
         "send_many" => send_many(state, params(value)?).await?,
+        "inspect_send_many" => inspect_send_many(state, params(value)?).await?,
         "quote_send_many" => quote_send_many(state, params(value)?).await?,
         "sweep" => sweep(state, params(value)?).await?,
         "burn" => burn(state, params(value)?).await?,

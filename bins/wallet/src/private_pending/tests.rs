@@ -275,6 +275,61 @@ fn public_request_fingerprint_and_absence_are_authenticated_by_same_index() {
 }
 
 #[test]
+fn public_request_inspection_distinguishes_missing_from_empty_without_writing() {
+    let fixture = Fixture::new();
+    let journal = fixture.journal();
+    let id = "pool-payout";
+    let fingerprint = digest(b"test-public-request", b"ordered payout");
+    let chain = tenrai_primitives::Hash384(*fixture.key.chain_id()).to_hex();
+    let scope = |archive_id| {
+        crate::journal::RequestScope::from_fields(
+            Some(id),
+            Some(archive_id),
+            Some(0),
+            Some(chain.clone()),
+            Some(true),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert!(
+        journal
+            .inspect_public_request(id, &fingerprint, &scope("ab".repeat(32)))
+            .is_err()
+    );
+    assert!(fs::read_dir(&fixture.root).unwrap().next().is_none());
+
+    let scope = scope(journal.public_identity().unwrap());
+    assert_eq!(
+        journal
+            .inspect_public_request(id, &fingerprint, &scope)
+            .unwrap(),
+        ("missing", 0)
+    );
+    journal.bind_public_request(id, &fingerprint, &[]).unwrap();
+    let database = fs::read(&journal.path).unwrap();
+    let marker = fs::read(&journal.mark).unwrap();
+    assert!(
+        journal
+            .inspect_public_request(
+                id,
+                &digest(b"test-public-request", b"changed payout"),
+                &scope
+            )
+            .unwrap_err()
+            .is::<crate::journal::RequestIntentMismatch>()
+    );
+    assert_eq!(
+        journal
+            .inspect_public_request(id, &fingerprint, &scope)
+            .unwrap(),
+        ("empty", 0)
+    );
+    assert_eq!(fs::read(&journal.path).unwrap(), database);
+    assert_eq!(fs::read(&journal.mark).unwrap(), marker);
+}
+
+#[test]
 fn closed_receipt_paging_crosses_public_rows_and_preserves_every_private_request() {
     let fixture = Fixture::new();
     let journal = fixture.journal();
