@@ -81,10 +81,12 @@ where
                 self.bridge
                     .stats
                     .share(&login, self.protocol, Share::Valid(accepted.difficulty));
+                if replace_work {
+                    self.request_work();
+                }
                 self.send(ServerMessage::reply(id, Value::Bool(true)))
                     .await?;
                 if replace_work {
-                    self.request_work();
                     self.fill().await?;
                 }
             }

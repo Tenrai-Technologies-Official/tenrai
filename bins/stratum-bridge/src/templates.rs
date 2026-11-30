@@ -189,7 +189,7 @@ async fn run(
                 };
                 let response =
                     issue_template(&source, &template_payout, Arc::clone(&hasher), false).await;
-                match &response {
+                match response {
                     Ok(job) => {
                         retry_at = None;
                         if let Some(failed) = outage.recovered() {
@@ -197,17 +197,17 @@ async fn run(
                         }
                         registration_height.fetch_max(job.registration_height(), Ordering::AcqRel);
                         *latest.write().await = Some(job.clone());
-                        refill(&source, &template_payout, &hasher, &filler, job).await;
+                        let _ = request.reply.send(Ok(job.clone()));
+                        refill(&source, &template_payout, &hasher, &filler, &job).await;
                     }
                     Err(error) => {
                         retry_at = Some(TokioInstant::now() + NODE_RETRY);
-                        if failed(&source.node, &mut outage, error).await {
+                        if failed(&source.node, &mut outage, &error).await {
                             *latest.write().await = None;
                         }
+                        let _ = request.reply.send(Err(format!("{error:#}")));
                     }
                 }
-                let response = response.map_err(|error| format!("{error:#}"));
-                let _ = request.reply.send(response);
             }
         }
     }
