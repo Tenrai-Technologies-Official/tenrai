@@ -179,7 +179,7 @@ impl TenQContext {
         let now = Instant::now();
         if self.retry_at.is_none_or(|at| now >= at) {
             self.retry_at = Some(now + TENQ_DATASET_RETRY);
-            self.retry.start(epoch, Purpose::Again, self.setup());
+            self.retry.start(epoch, Purpose::Again, self.setup(), now);
         }
     }
 
@@ -193,10 +193,10 @@ impl TenQContext {
         let starts = u64::from(next)
             .saturating_mul(engine::EPOCH_HEIGHTS)
             .saturating_add(1);
-        if starts.saturating_sub(registration_height) > TENQ_PREFETCH_HEIGHTS || ahead.has(next) {
+        if starts.saturating_sub(registration_height) > TENQ_PREFETCH_HEIGHTS {
             return;
         }
-        ahead.start(next, Purpose::Next, self.setup());
+        ahead.start(next, Purpose::Next, self.setup(), Instant::now());
     }
 
     pub fn meets_target(

@@ -5,8 +5,12 @@ use std::{
     time::Instant,
 };
 use tenq::tenq as engine;
-use tenrai_primitives::{Hash384, params::node::TENQ_SPARE_MEMORY_BYTES};
+use tenrai_primitives::{
+    Hash384,
+    params::node::{TENQ_DATASET_RETRY, TENQ_SPARE_MEMORY_BYTES},
+};
 
+#[derive(Clone)]
 pub(crate) struct Prepared {
     pub(crate) epoch: u32,
     pub(crate) seed: [u8; 64],
@@ -70,7 +74,7 @@ pub(crate) fn dataset_for<F>(
 where
     F: FnOnce(u32, &[u32], &[u8; 64], usize) -> Option<Vec<u32>>,
 {
-    let bytes = engine::dataset_words(setup.profile).map_or(0, |words| words as u64 * 4);
+    let bytes = dataset_bytes(setup.profile);
     room(setup, bytes.saturating_add(spare))?;
     build(
         setup.profile,
@@ -80,6 +84,10 @@ where
     )
     .map(Arc::new)
     .ok_or(Missing::Allocation { bytes })
+}
+
+fn dataset_bytes(profile: u32) -> u64 {
+    engine::dataset_words(profile).map_or(0, |words| words as u64 * 4)
 }
 
 fn room(setup: Setup, needed: u64) -> Result<(), Missing> {
@@ -108,6 +116,7 @@ pub(crate) struct Background {
 struct State {
     building: Option<u32>,
     ready: Option<Prepared>,
+    prefetch_after: Option<(u32, Instant)>,
 }
 
 impl Background {
@@ -115,6 +124,7 @@ impl Background {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub(crate) fn has(&self, epoch: u32) -> bool {
         let state = self.state();
         state.building == Some(epoch)
@@ -124,25 +134,49 @@ impl Background {
                 .is_some_and(|ready| ready.epoch == epoch)
     }
 
-    pub(crate) fn start(self: &Arc<Self>, epoch: u32, purpose: Purpose, setup: Setup) {
-        {
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        epoch: u32,
+        purpose: Purpose,
+        setup: Setup,
+        now: Instant,
+    ) {
+        let cached = {
             let mut state = self.state();
+            let ready = state.ready.as_ref().filter(|ready| ready.epoch == epoch);
             if state.building.is_some()
-                || state
-                    .ready
-                    .as_ref()
-                    .is_some_and(|ready| ready.epoch == epoch)
+                || ready.is_some_and(|ready| {
+                    purpose != Purpose::Next
+                        || setup.mode == TenQMode::Light
+                        || ready.dataset.is_some()
+                })
             {
                 return;
             }
+            let cached = ready.cloned();
+            if purpose == Purpose::Next {
+                if state
+                    .prefetch_after
+                    .is_some_and(|(pending, at)| pending == epoch && now < at)
+                {
+                    return;
+                }
+                state.prefetch_after = Some((epoch, now + TENQ_DATASET_RETRY));
+                let needed = dataset_bytes(setup.profile).saturating_add(TENQ_SPARE_MEMORY_BYTES);
+                if cached.is_some() && room(setup, needed).is_err() {
+                    return;
+                }
+            }
             state.building = Some(epoch);
-        }
+            cached
+        };
         let background = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("tenq-tables".to_owned())
-            .spawn(move || background.finish(build(epoch, purpose, setup)));
+            .spawn(move || background.finish(build(epoch, purpose, setup, cached)));
         if spawned.is_err() {
-            self.finish(None);
+            self.state().building = None;
+            self.finished.notify_all();
         }
     }
 
@@ -174,12 +208,12 @@ impl Background {
     }
 }
 
-fn build(epoch: u32, purpose: Purpose, setup: Setup) -> Option<Prepared> {
+fn build(epoch: u32, purpose: Purpose, setup: Setup, cached: Option<Prepared>) -> Option<Prepared> {
     if purpose == Purpose::Again {
-        let bytes = engine::dataset_words(setup.profile).map_or(0, |words| words as u64 * 4);
+        let bytes = dataset_bytes(setup.profile);
         room(setup, bytes.saturating_add(TENQ_SPARE_MEMORY_BYTES)).ok()?;
     }
-    let mut prepared = prepare_cache(setup.profile, setup.chain, epoch)?;
+    let mut prepared = cached.or_else(|| prepare_cache(setup.profile, setup.chain, epoch))?;
     if setup.mode == TenQMode::Light {
         return Some(prepared);
     }
@@ -215,10 +249,62 @@ fn build(epoch: u32, purpose: Purpose, setup: Setup) -> Option<Prepared> {
         }
         Err(missing) if purpose == Purpose::Next => {
             tracing::warn!(
-                "the TenQ dataset for epoch {epoch} is not built ahead of time: {missing}; it is built when the epoch starts"
+                "the TenQ dataset for epoch {epoch} is not built ahead of time: {missing}"
             );
             Some(prepared)
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_cache_only_prefetch_retries_at_most_once_per_interval_and_reuses_the_cache() {
+        let background = Arc::new(Background::default());
+        let constrained = Setup {
+            profile: engine::PROFILE_TEST,
+            chain: Hash384([9; 48]),
+            mode: TenQMode::Full,
+            threads: 1,
+            free: || Some(0),
+        };
+        let available = Setup {
+            free: || Some(4 << 30),
+            ..constrained
+        };
+        let first = Instant::now();
+        background.start(1, Purpose::Next, constrained, first);
+        let (state, _) = background
+            .finished
+            .wait_timeout_while(background.state(), Duration::from_secs(10), |state| {
+                state.building.is_some()
+            })
+            .unwrap();
+        let prepared = state.ready.as_ref().unwrap();
+        assert!(prepared.dataset.is_none());
+        let cache = Arc::clone(&prepared.cache);
+        drop(state);
+        let assert_cache_only = || {
+            let state = background.state();
+            assert!(state.building.is_none());
+            assert!(state.ready.as_ref().unwrap().dataset.is_none());
+        };
+
+        background.start(1, Purpose::Next, available, first);
+        assert_cache_only();
+        let retry = first + TENQ_DATASET_RETRY;
+        background.start(1, Purpose::Next, constrained, retry);
+        assert_cache_only();
+        background.start(1, Purpose::Next, available, retry);
+        assert_cache_only();
+
+        background.start(1, Purpose::Next, available, retry + TENQ_DATASET_RETRY);
+        let prepared = background.take(1).unwrap();
+        assert!(prepared.dataset.is_some());
+        assert!(Arc::ptr_eq(&cache, &prepared.cache));
     }
 }
