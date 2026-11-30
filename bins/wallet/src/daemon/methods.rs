@@ -9,7 +9,7 @@ use crate::{
     output::{Doc, Format, trai},
     proof,
     ready::NotSynced,
-    session::{Busy, Session},
+    session::{Busy, PublicCoinIndexBehind, Session},
     staking::{self, Leave, parse_id},
     transfer::{self, OutcomeUnknown, Step},
 };
@@ -80,6 +80,7 @@ impl From<anyhow::Error> for Fault {
             .downcast_ref::<crate::journal::RequestNotArchived>()
             .is_some();
         let conflict = error.is::<crate::journal::RequestIntentMismatch>();
+        let coin_index_behind = error.is::<PublicCoinIndexBehind>();
         let (code, retryable) = if conflict {
             (-32602, false)
         } else if missing || error.downcast_ref::<OutcomeUnknown>().is_some() {
@@ -91,7 +92,8 @@ impl From<anyhow::Error> for Fault {
             (-32005, false)
         } else if error.downcast_ref::<Busy>().is_some() {
             (-32003, true)
-        } else if error.downcast_ref::<NotSynced>().is_some()
+        } else if coin_index_behind
+            || error.downcast_ref::<NotSynced>().is_some()
             || error
                 .downcast_ref::<crate::session::RewardEvidencePending>()
                 .is_some()
@@ -119,6 +121,8 @@ impl From<anyhow::Error> for Fault {
             fault.reason = Some("request_intent_mismatch");
         } else if missing {
             fault.reason = Some("request_not_archived");
+        } else if code == -32001 && coin_index_behind {
+            fault.reason = Some("public_coin_index_behind");
         } else if error
             .downcast_ref::<transfer::RequestExpiredUnused>()
             .is_some()

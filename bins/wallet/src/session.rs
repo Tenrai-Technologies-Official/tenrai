@@ -101,6 +101,19 @@ impl fmt::Display for Busy {
 
 impl std::error::Error for Busy {}
 
+#[derive(Debug)]
+pub(crate) struct PublicCoinIndexBehind;
+
+impl fmt::Display for PublicCoinIndexBehind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "public coins are behind a certified spend; refresh from an up-to-date node before planning",
+        )
+    }
+}
+
+impl std::error::Error for PublicCoinIndexBehind {}
+
 pub(crate) struct OperationLock {
     _file: File,
 }
@@ -513,7 +526,7 @@ impl Session {
         self.ensure_private_journal_ready()?;
         anyhow::ensure!(
             self.account.indexed_height() >= self.public_spend_floor,
-            "public coins are behind a certified spend; refresh from an up-to-date node before planning"
+            PublicCoinIndexBehind
         );
         Ok(())
     }

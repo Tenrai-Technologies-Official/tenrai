@@ -84,6 +84,24 @@ fn missing_archived_receipts_have_a_typed_reason_distinct_from_transient_unknown
 }
 
 #[test]
+fn only_the_typed_public_index_error_is_retryable_for_the_certified_floor() {
+    let message = "public coins are behind a certified spend; refresh from an up-to-date node before planning";
+    let fault = Fault::from(anyhow::Error::new(PublicCoinIndexBehind)).to_json();
+    assert_eq!(
+        fault,
+        json!({"code":-32001,"message":message,
+            "data":{"retryable":true,"reason":"public_coin_index_behind"}})
+    );
+    let untyped = Fault::from(anyhow::anyhow!(message)).to_json();
+    assert_eq!(untyped["code"], -32000);
+    assert_eq!(untyped["data"], json!({"retryable":false}));
+    let unknown =
+        Fault::from(anyhow::Error::new(PublicCoinIndexBehind).context(OutcomeUnknown)).to_json();
+    assert_eq!(unknown["code"], -32002);
+    assert_eq!(unknown["data"], json!({"retryable":false}));
+}
+
+#[test]
 fn send_many_fee_cap_is_typed_and_cannot_be_ignored_as_a_number() {
     let base = json!({"recipients":[],"max_fee":"0.00000010"});
     let parsed: SendManyParams = params(base).unwrap_or_else(|e| panic!("{}", e.message));

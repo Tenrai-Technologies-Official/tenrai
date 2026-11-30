@@ -335,14 +335,39 @@ async fn unknown_keeps_forensic_original_and_authenticated_floor_blocks_a_stale_
             .unwrap(),
         9
     );
+    let lock = session.wallet.get().unwrap().lock();
+    let owner = Address::new(lock).to_text(session.network());
+    let record = tenrai_traidag::UtxoRecord::new(
+        point(43),
+        100_000_000,
+        lock,
+        1,
+        tenrai_traidag::UtxoSource::Regular,
+    )
+    .unwrap();
     drop(session);
-    harness.switch_source(Proofs::new(5, |_| vec![]));
-    let stale = harness.session().await;
+    harness.switch_source(Proofs::new(5, |_| vec![record]));
+    let mut stale = harness.session().await;
+    harness.coin_snapshot(&stale.account.addresses(), &owner, record);
+    stale.account.refresh(&stale.service).await.unwrap();
+    assert_eq!(stale.account.total().unwrap(), record.amount());
     assert_eq!(stale.account.indexed_height(), 5);
     assert_eq!(stale.public_spend_floor, 9);
-    assert!(stale.ensure_public_coins_current().is_err());
+    let behind = stale.ensure_public_coins_current().unwrap_err();
+    assert!(behind.is::<crate::session::PublicCoinIndexBehind>());
+    let balance = stale.balance_doc(false).unwrap_err();
+    let fault = crate::daemon::methods::Fault::from(balance).to_json();
+    assert_eq!(fault["code"], -32001);
+    assert_eq!(fault["data"]["retryable"], true);
+    assert_eq!(fault["data"]["reason"], "public_coin_index_behind");
     assert!(stale.spendable().is_err());
     assert!(stale.coin_source().is_err());
+    stale.poison_public();
+    let poisoned = stale.balance_doc(false).unwrap_err();
+    let fault = crate::daemon::methods::Fault::from(poisoned).to_json();
+    assert_eq!(fault["code"], -32000);
+    assert_eq!(fault["data"]["retryable"], false);
+    assert!(fault["data"].get("reason").is_none());
     assert_eq!(harness.posts(), 0);
 }
 #[tokio::test]
