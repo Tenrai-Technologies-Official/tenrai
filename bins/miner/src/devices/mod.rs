@@ -6,7 +6,7 @@ mod tune;
 
 use crate::{
     cli::{GpuBackend, Settings, Threads, Tuning},
-    job::{Solution, Work},
+    job::{Solution, SolutionSender, Work},
     stats::Stats,
 };
 use anyhow::{Result, bail};
@@ -54,6 +54,7 @@ pub(crate) struct Plan {
     pub threads: Vec<Tuning>,
     pub gpus: Vec<(Gpu, Vec<Api>, Tuning)>,
     pub light: bool,
+    pub gpu_duty_cycle: u8,
 }
 
 struct Found {
@@ -274,6 +275,7 @@ pub(crate) fn plan(settings: &Settings) -> Result<Plan> {
             .collect(),
         gpus,
         light: settings.tenq_mode == TenQMode::Light,
+        gpu_duty_cycle: settings.gpu_duty_cycle,
     })
 }
 
@@ -291,16 +293,17 @@ impl Plan {
 pub(crate) fn start(
     plan: Plan,
     work: &Arc<Work>,
-    solutions: &mpsc::Sender<Solution>,
+    solutions: &SolutionSender,
     stats: &Arc<Stats>,
 ) -> Result<()> {
     let cpu_unit = plan.gpus.len();
     let light = plan.light;
+    let duty_cycle = plan.gpu_duty_cycle;
     for (position, (gpu, order, tuning)) in plan.gpus.into_iter().enumerate() {
         let context = (Arc::clone(work), solutions.clone(), Arc::clone(stats));
         std::thread::Builder::new()
             .name(format!("gpu-{}", gpu.index))
-            .spawn(move || gpu::run(gpu, order, tuning, position, light, context))?;
+            .spawn(move || gpu::run(gpu, order, tuning, position, light, duty_cycle, context))?;
     }
     for (thread, tuning) in plan.threads.into_iter().enumerate() {
         let context = (Arc::clone(work), solutions.clone(), Arc::clone(stats));
@@ -311,28 +314,36 @@ pub(crate) fn start(
     Ok(())
 }
 
-type Context = (Arc<Work>, mpsc::Sender<Solution>, Arc<Stats>);
+type Context = (Arc<Work>, SolutionSender, Arc<Stats>);
 
-fn deliver(solutions: &mpsc::Sender<Solution>, solution: Solution, device: &str) {
-    if let Err(mpsc::error::TrySendError::Full(_)) = solutions.try_send(solution) {
-        dropped(device);
+fn deliver(solutions: &SolutionSender, solution: Solution) {
+    if let Err(mpsc::error::TrySendError::Full(solution)) = solutions.try_send(solution) {
+        dropped(u64::from(solution.block), u64::from(!solution.block));
     }
 }
 
-/// Counts a dropped find; one log line per report interval says how many.
-pub(crate) fn dropped(device: &str) {
-    static DROPS: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
-    let Ok(mut drops) = DROPS.lock() else {
-        return;
-    };
-    drops.0 += 1;
-    if drops.1.is_none_or(|last| last.elapsed() >= DROP_REPORT) {
-        tracing::warn!(
-            "{device} found {} blocks the connection could not take yet; dropped them",
-            drops.0
-        );
-        *drops = (0, Some(Instant::now()));
+pub(crate) fn dropped(blocks: u64, shares: u64) {
+    static BLOCKS: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
+    static SHARES: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
+    if let Some(count) = drop_count(&BLOCKS, blocks) {
+        tracing::warn!("{count} block candidates skipped by local processing or submission limits");
     }
+    if let Some(count) = drop_count(&SHARES, shares) {
+        tracing::debug!("{count} shares skipped by local processing or submission limits");
+    }
+}
+
+fn drop_count(counter: &Mutex<(u64, Option<Instant>)>, count: u64) -> Option<u64> {
+    if count == 0 {
+        return None;
+    }
+    let mut drops = counter.lock().ok()?;
+    drops.0 = drops.0.saturating_add(count);
+    if drops.1.is_some_and(|last| last.elapsed() < DROP_REPORT) {
+        return None;
+    }
+    drops.1 = Some(Instant::now());
+    Some(std::mem::take(&mut drops.0))
 }
 
 #[cfg(test)]

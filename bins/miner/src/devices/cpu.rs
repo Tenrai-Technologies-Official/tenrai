@@ -37,12 +37,7 @@ pub(super) fn run(thread: u32, unit: usize, tuning: Tuning, (work, solutions, st
             hashed += 1;
             match job.value(thread, counter) {
                 Ok(value) if value <= job.target => {
-                    let device = stats.unit(unit).name();
-                    deliver(
-                        &solutions,
-                        job.solution(unit, thread, counter, value),
-                        device,
-                    );
+                    deliver(&solutions, job.solution(unit, thread, counter, value));
                 }
                 Ok(_) => {}
                 Err(error) => {

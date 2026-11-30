@@ -3,7 +3,7 @@ use super::{
     gpu::{
         ATTEMPT_JOB_WORDS, ATTEMPT_SEED_WORDS, ATTEMPT_WORDS, Backend, FINAL_GROUP_SIZE,
         HASHES_PER_SEARCH_GROUP, Launch, PREFIX_WORDS, VALUE_WORDS, attempt_job, finds_words,
-        prefix_states,
+        memory_pressure, prefix_states,
     },
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -237,6 +237,20 @@ fn read<T>(queue: &CommandQueue, buffer: &Buffer<T>, data: &mut [T]) -> Result<(
     Ok(())
 }
 
+impl OpenCl {
+    fn upload_dataset(&self, words: &[u32], parts: usize) -> Result<Vec<Buffer<u32>>> {
+        words
+            .chunks(words.len() / parts)
+            .map(|part| {
+                let mut table = buffer(&self.context, CL_MEM_READ_ONLY, part.len())
+                    .context("the GPU cannot hold the TenQ dataset")?;
+                write(&self.queue, &mut table, part).context("cannot upload the TenQ dataset")?;
+                Ok(table)
+            })
+            .collect()
+    }
+}
+
 impl Backend for OpenCl {
     fn load_epoch(&mut self, tenq: &TenQContext) -> Result<()> {
         let profile = tenq::tenq::profile(tenq.profile_id()).context("unsupported TenQ profile")?;
@@ -244,6 +258,7 @@ impl Backend for OpenCl {
         let source = tenq::kernels::opencl_source(epoch_seed);
         let dataset = tenq.dataset().filter(|_| !self.light);
         self.from_cache = dataset.is_none();
+        self.release_attempts();
         self.kernels = None;
         self.dataset.clear();
         self.kernels = Some(compile(
@@ -253,7 +268,7 @@ impl Backend for OpenCl {
             self.from_cache,
         )?);
         if let Some(words) = dataset {
-            let parts = dataset_parts(words.len() as u64 * 4, self.max_alloc)?;
+            let mut parts = dataset_parts(words.len() as u64 * 4, self.max_alloc)?;
             ensure!(
                 words.len() % parts == 0,
                 "the TenQ dataset cannot be split into equal parts"
@@ -263,11 +278,17 @@ impl Backend for OpenCl {
                 items.is_power_of_two() && parts.is_power_of_two() && items >= parts,
                 "the TenQ dataset has an invalid item geometry"
             );
-            for part in words.chunks(words.len() / parts) {
-                let mut dataset = buffer(&self.context, CL_MEM_READ_ONLY, part.len())
-                    .context("the GPU cannot hold the TenQ dataset")?;
-                write(&self.queue, &mut dataset, part)?;
-                self.dataset.push(dataset);
+            loop {
+                match self.upload_dataset(words, parts) {
+                    Ok(dataset) => {
+                        self.dataset = dataset;
+                        break;
+                    }
+                    Err(error) if parts < DATASET_PARTS && memory_pressure(&error) => {
+                        parts *= 2;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             self.part_shift = items.trailing_zeros() - parts.trailing_zeros();
         } else {
@@ -288,6 +309,10 @@ impl Backend for OpenCl {
         self.seed_a = u64::from_le_bytes(epoch_seed[..8].try_into().expect("fixed epoch seed"));
         self.seed_b = u64::from_le_bytes(epoch_seed[8..16].try_into().expect("fixed epoch seed"));
         Ok(())
+    }
+
+    fn release_attempts(&mut self) {
+        self.attempts = None;
     }
 
     fn search(

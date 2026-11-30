@@ -1,7 +1,7 @@
 use super::{build_threads, prepare, retire_epoch, short};
 use crate::{
     cli::NodeSettings,
-    job::{Job, Solution, Work},
+    job::{Job, SolutionReceiver, Work},
     stats::{Outcome, Stats},
 };
 use anyhow::{Context, Result};
@@ -42,7 +42,7 @@ pub(crate) async fn run(
     settings: &NodeSettings,
     (tenq_mode, tenq_prefetch): (TenQMode, bool),
     work: &Work,
-    found: &mut mpsc::Receiver<Solution>,
+    found: &mut SolutionReceiver,
     stats: &Stats,
     once: bool,
 ) -> Result<()> {

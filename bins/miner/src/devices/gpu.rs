@@ -4,30 +4,34 @@ use super::{
 };
 use crate::{
     cli::Tuning,
-    job::{Cursor, Job, gpu_unit},
+    job::{Cursor, Job, Work, gpu_unit},
 };
 use anyhow::{Context as _, Result, ensure};
+use cudarc::driver::{DriverError, sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY};
+use opencl3::error_codes::{
+    CL_MEM_OBJECT_ALLOCATION_FAILURE, CL_OUT_OF_HOST_MEMORY, CL_OUT_OF_RESOURCES, ClError,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tenrai_mining::{POW_PREIMAGE_BYTES, TenQContext};
 
-/// 3,232 bytes per attempt on the card, 808 MiB at `max`.
-const LAUNCH: Limits = Limits {
-    target: Duration::from_millis(200),
-    min: 64,
-    max: 1 << 18,
-};
+const TARGET_BATCH_TIME: Duration = Duration::from_millis(200);
+const AUTO_MIN_BATCH: u32 = 64;
+const AUTO_BUFFER_BUDGET: u64 = 64 << 20;
+const EXPECTED_FINDS_PER_BATCH: u128 = 16;
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 const STEADY: Duration = Duration::from_secs(600);
+const DUTY_POLL: Duration = Duration::from_millis(50);
 const WRONG_HASHES: u32 = 3;
 /// Finds of one launch checked on the CPU; each check costs a full hash there.
 const MAX_FINDS: usize = 64;
 
 pub(super) trait Backend {
     fn load_epoch(&mut self, tenq: &TenQContext) -> Result<()>;
+    fn release_attempts(&mut self);
     /// Every counter in `start..start + count` that meets `target`, with its hash, in counter order.
     fn search(
         &mut self,
@@ -46,6 +50,7 @@ pub(super) const ATTEMPT_SEED_WORDS: usize = 16;
 pub(super) const ATTEMPT_JOB_WORDS: usize = 25 + 17;
 pub(super) const PREFIX_WORDS: usize = 25 * 2;
 pub(super) const VALUE_WORDS: usize = 8;
+const ATTEMPT_BYTES: u64 = ((ATTEMPT_SEED_WORDS + ATTEMPT_WORDS + VALUE_WORDS) * 4) as u64;
 /// Attempts per search work-group, 32 lanes each.
 pub(super) const HASHES_PER_SEARCH_GROUP: usize = 4;
 pub(super) const FINAL_GROUP_SIZE: usize = 128;
@@ -100,13 +105,14 @@ pub(super) fn run(
     tuning: Tuning,
     unit: usize,
     light: bool,
+    duty_cycle: u8,
     context: Context,
 ) {
     let (work, stats) = (Arc::clone(&context.0), Arc::clone(&context.2));
     let mut delay = RETRY_FIRST;
     while !work.stopped() {
         let started = Instant::now();
-        if open_and_mine(&gpu, &order, tuning, unit, light, &context) {
+        if open_and_mine(&gpu, &order, tuning, unit, light, duty_cycle, &context) {
             return;
         }
         if started.elapsed() >= STEADY {
@@ -133,6 +139,7 @@ fn open_and_mine(
     tuning: Tuning,
     unit: usize,
     light: bool,
+    duty_cycle: u8,
     context: &Context,
 ) -> bool {
     let device = context.2.unit(unit);
@@ -149,7 +156,7 @@ fn open_and_mine(
             Some(Ok(backend)) => {
                 device.set_backend(&api.to_string());
                 device.set_failed(false);
-                mine(backend, gpu, tuning, unit, context)
+                mine(backend, gpu, tuning, unit, duty_cycle, context)
             }
             Some(Err(error)) => Err(error),
             None => continue,
@@ -177,15 +184,27 @@ fn mine(
     gpu: &Gpu,
     tuning: Tuning,
     unit: usize,
+    duty_cycle: u8,
     (work, solutions, stats): &Context,
 ) -> Result<()> {
     let nonce_unit = gpu_unit(gpu.index);
     let device = stats.unit(unit);
     let initial = backend.compute_units() * 16;
+    let fixed = matches!(tuning, Tuning::Fixed(_));
+    let mut memory_max = match tuning {
+        Tuning::Fixed(batch) => batch,
+        _ => auto_batch_max(gpu.memory),
+    };
+    let min_batch = if fixed { 1 } else { AUTO_MIN_BATCH };
+    let limits = Limits {
+        target: TARGET_BATCH_TIME,
+        min: min_batch,
+        max: memory_max,
+    };
     let mut tuner = match tuning {
         Tuning::Fixed(batch) => Tuner::fixed(batch),
-        Tuning::Standard => Tuner::timed(initial, LAUNCH),
-        Tuning::Auto => Tuner::auto(initial, LAUNCH),
+        Tuning::Standard => Tuner::timed(initial, limits),
+        Tuning::Auto => Tuner::auto(initial, limits),
     };
     let mut cursor = Cursor::default();
     let mut loaded_epoch = None;
@@ -220,20 +239,46 @@ fn mine(
             loaded_epoch = Some(identity);
             tuner.restart();
         }
+        let max = if fixed {
+            memory_max
+        } else {
+            target_batch_max(&job.target, memory_max)
+        };
+        tuner.set_max(max);
         let batch = tuner.batch();
         let started = Instant::now();
         let start = cursor.take(u64::from(batch));
-        let found = backend.search(&job.preimage_for(nonce_unit, 0), &job.target, start, batch)?;
+        let found =
+            match backend.search(&job.preimage_for(nonce_unit, 0), &job.target, start, batch) {
+                Ok(found) => found,
+                Err(error) if batch > min_batch && memory_pressure(&error) => {
+                    memory_max = (batch / 2).max(min_batch);
+                    backend.release_attempts();
+                    tracing::info!(
+                        "GPU{} reduced its batch from {batch} to {memory_max}: {error:#}",
+                        gpu.index
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        let active = (duty_cycle < 100).then(|| started.elapsed());
         device.add_hashes(u64::from(batch));
-        for _ in MAX_FINDS..found.len() {
-            dropped(device.name());
+        if found.len() > MAX_FINDS {
+            let blocks = found
+                .iter()
+                .filter(|(_, value)| job.is_block(value))
+                .count();
+            let skipped = found.len() - MAX_FINDS;
+            let skipped_blocks = blocks.saturating_sub(MAX_FINDS);
+            dropped(skipped_blocks as u64, (skipped - skipped_blocks) as u64);
         }
-        for (counter, value) in found.into_iter().take(MAX_FINDS) {
+        for (counter, value) in block_first(&found, &job.block_target).take(MAX_FINDS) {
             match verify(&job, nonce_unit, (counter, value)) {
                 Ok(()) => {
                     wrong = 0;
                     let solution = job.solution(unit, nonce_unit, counter, value);
-                    deliver(solutions, solution, device.name());
+                    deliver(solutions, solution);
                 }
                 Err(error) => {
                     device.hardware_error();
@@ -243,7 +288,7 @@ fn mine(
                 }
             }
         }
-        if tuner.record(started.elapsed()) {
+        if tuner.record(active.unwrap_or_else(|| started.elapsed())) {
             tracing::info!(
                 "GPU{} tuned to {} hashes per launch",
                 gpu.index,
@@ -251,8 +296,57 @@ fn mine(
             );
         }
         device.set_intensity(tuner.batch());
+        if let Some(active) = active {
+            wait_for_next_batch(work, started, batch_period(active, duty_cycle));
+        }
     }
     Ok(())
+}
+
+fn auto_batch_max(memory: u64) -> u32 {
+    ((memory / 64).min(AUTO_BUFFER_BUDGET) / ATTEMPT_BYTES).max(u64::from(AUTO_MIN_BATCH)) as u32
+}
+
+fn target_batch_max(target: &[u8; 32], memory_max: u32) -> u32 {
+    let prefix = u64::from_be_bytes(*target.first_chunk::<8>().unwrap());
+    let expected = (EXPECTED_FINDS_PER_BATCH << 64) / (u128::from(prefix) + 1);
+    expected.clamp(u128::from(AUTO_MIN_BATCH), u128::from(memory_max)) as u32
+}
+
+fn block_first<'a>(
+    found: &'a [(u64, [u8; 32])],
+    block_target: &'a [u8; 32],
+) -> impl Iterator<Item = (u64, [u8; 32])> + 'a {
+    found
+        .iter()
+        .filter(move |(_, value)| value <= block_target)
+        .chain(found.iter().filter(move |(_, value)| value > block_target))
+        .copied()
+}
+
+pub(super) fn memory_pressure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ClError>().is_some_and(|error| {
+        matches!(
+            error.0,
+            CL_MEM_OBJECT_ALLOCATION_FAILURE | CL_OUT_OF_RESOURCES | CL_OUT_OF_HOST_MEMORY
+        )
+    }) || error
+        .downcast_ref::<DriverError>()
+        .is_some_and(|error| error.0 == CUDA_ERROR_OUT_OF_MEMORY)
+}
+
+fn batch_period(active: Duration, duty_cycle: u8) -> Duration {
+    active.saturating_mul(100) / u32::from(duty_cycle)
+}
+
+fn wait_for_next_batch(work: &Work, started: Instant, period: Duration) {
+    while !work.stopped() {
+        let remaining = period.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(DUTY_POLL));
+    }
 }
 
 fn verify(job: &Job, unit: u32, (counter, value): (u64, [u8; 32])) -> Result<()> {

@@ -3,6 +3,53 @@ use crate::job::tests::job_in;
 use tenrai_mining::TenQMode;
 use tenrai_traidag::Network;
 
+#[test]
+fn gpu_duty_cycle_sets_the_period_between_batches() {
+    let batch = Duration::from_millis(200);
+    assert_eq!(batch_period(batch, 100), batch);
+    assert_eq!(batch_period(batch, 10), Duration::from_secs(2));
+    assert_eq!(batch_period(batch, 1), Duration::from_secs(20));
+}
+
+#[test]
+fn automatic_batches_are_limited_by_share_target_and_buffer_budget() {
+    use tenrai_mining::stratum::{ShareDifficulty, target_for};
+
+    let card = auto_batch_max(11 << 30);
+    let target = target_for(&ShareDifficulty::from_u64(62));
+    assert!((991..=992).contains(&target_batch_max(&target, card)));
+    assert_eq!(target_batch_max(&[0; 32], card), card);
+    assert_eq!(target_batch_max(&[u8::MAX; 32], card), AUTO_MIN_BATCH);
+    assert!(u64::from(card) * ATTEMPT_BYTES <= AUTO_BUFFER_BUDGET);
+    assert!(auto_batch_max(2 << 30) < card);
+}
+
+#[test]
+fn block_candidates_reach_verification_when_a_batch_has_many_shares() {
+    let mut found: Vec<_> = (0..MAX_FINDS as u64)
+        .map(|counter| (counter, [0xff; 32]))
+        .collect();
+    let block = (MAX_FINDS as u64, [0; 32]);
+    found.push(block);
+
+    let mut selected = block_first(&found, &[0; 32]).take(MAX_FINDS);
+    assert_eq!(selected.next(), Some(block));
+    assert_eq!(selected.count(), MAX_FINDS - 1);
+}
+
+#[test]
+fn allocation_backoff_distinguishes_driver_failures_from_other_errors() {
+    let opencl = anyhow::Error::new(ClError(CL_MEM_OBJECT_ALLOCATION_FAILURE))
+        .context("cannot allocate a batch");
+    let cuda = anyhow::Error::new(DriverError(CUDA_ERROR_OUT_OF_MEMORY))
+        .context("cannot allocate a batch");
+    assert!(memory_pressure(&opencl));
+    assert!(memory_pressure(&cuda));
+    assert!(!memory_pressure(&anyhow::anyhow!(
+        "kernel verification failed"
+    )));
+}
+
 fn matches_the_cpu(backend: Box<dyn Backend>, network: Network) {
     matches_the_cpu_in(backend, network, TenQMode::Full);
 }

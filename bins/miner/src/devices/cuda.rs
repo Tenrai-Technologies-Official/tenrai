@@ -220,6 +220,7 @@ impl Backend for Cuda {
                 tenq.cache()
             }
         };
+        self.release_attempts();
         self.kernels = None;
         self.dataset = None;
         let dataset = self
@@ -243,6 +244,10 @@ impl Backend for Cuda {
         self.seed_a = u64::from_le_bytes(epoch_seed[..8].try_into().expect("fixed epoch seed"));
         self.seed_b = u64::from_le_bytes(epoch_seed[8..16].try_into().expect("fixed epoch seed"));
         Ok(())
+    }
+
+    fn release_attempts(&mut self) {
+        self.attempts = None;
     }
 
     fn search(

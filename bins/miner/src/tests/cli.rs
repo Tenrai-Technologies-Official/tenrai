@@ -229,25 +229,46 @@ fn device_switches_and_intensity_lists() {
 }
 
 #[test]
+fn gpu_duty_cycle_is_a_percentage() {
+    assert_eq!(settings(&["-a", ADDRESS]).gpu_duty_cycle, 100);
+    for (input, expected) in [("1", 1), ("10", 10), ("100", 100)] {
+        assert_eq!(
+            settings(&["-a", ADDRESS, "--gpu-duty-cycle", input]).gpu_duty_cycle,
+            expected
+        );
+    }
+    for refused in ["0", "101", "-1"] {
+        assert!(parse_args(&["--gpu-duty-cycle", refused]).is_err());
+    }
+}
+
+#[test]
 fn a_config_file_is_merged_and_the_command_line_wins() {
     let path =
         std::env::temp_dir().join(format!("tenrai-miner-config-{}.json", std::process::id()));
     std::fs::write(
         &path,
         format!(
-            r#"{{"mining-address": "{ADDRESS}", "threads": 3, "backend": "cuda", "cpu-only": false, "devices": [0, 2]}}"#
+            r#"{{"mining-address": "{ADDRESS}", "threads": 3, "backend": "cuda", "cpu-only": false, "devices": [0, 2], "gpu-duty-cycle": 40}}"#
         ),
     )
     .unwrap();
     let config = path.to_str().unwrap();
     let settings = settings(&["--config", config, "--threads", "5"]);
     assert_eq!(settings.threads, Some(Threads::Count(5)));
+    assert_eq!(settings.gpu_duty_cycle, 40);
     assert!(settings.backend == GpuBackend::Cuda && settings.gpu);
     assert_eq!(settings.devices, vec![0, 2]);
     let Mode::Node(node) = settings.mode else {
         panic!("node mode");
     };
     assert_eq!(node.mining_address, ADDRESS);
+    assert_eq!(
+        parse_args(&["--config", config, "--gpu-duty-cycle", "10"])
+            .unwrap()
+            .gpu_duty_cycle,
+        10
+    );
     std::fs::write(&path, r#"["not", "an", "object"]"#).unwrap();
     assert!(parse_args(&["--config", config]).is_err());
     let _ = std::fs::remove_file(path);

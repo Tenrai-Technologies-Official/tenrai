@@ -6,8 +6,10 @@ use std::{
     time::Duration,
 };
 use tenrai_mining::{NONCE_OFFSET, POW_PREIMAGE_BYTES, TenQContext, TenQContextError, nonce};
+use tokio::sync::mpsc;
 
 const GPU_UNIT_BASE: u32 = 0x8000_0000;
+const SOLUTION_QUEUE: usize = 256;
 
 pub(crate) struct Job {
     pub id: String,
@@ -25,6 +27,59 @@ pub(crate) struct Solution {
     pub job_id: String,
     pub block: bool,
     pub nonce: [u8; 32],
+}
+
+#[derive(Clone)]
+pub(crate) struct SolutionSender {
+    blocks: mpsc::Sender<Solution>,
+    shares: mpsc::Sender<Solution>,
+}
+
+pub(crate) struct SolutionReceiver {
+    blocks: mpsc::Receiver<Solution>,
+    shares: mpsc::Receiver<Solution>,
+}
+
+pub(crate) fn solution_queue() -> (SolutionSender, SolutionReceiver) {
+    let (blocks, block_rx) = mpsc::channel(SOLUTION_QUEUE);
+    let (shares, share_rx) = mpsc::channel(SOLUTION_QUEUE);
+    (
+        SolutionSender { blocks, shares },
+        SolutionReceiver {
+            blocks: block_rx,
+            shares: share_rx,
+        },
+    )
+}
+
+impl SolutionSender {
+    pub(crate) fn try_send(
+        &self,
+        solution: Solution,
+    ) -> Result<(), mpsc::error::TrySendError<Solution>> {
+        let queue = if solution.block {
+            &self.blocks
+        } else {
+            &self.shares
+        };
+        queue.try_send(solution)
+    }
+}
+
+impl SolutionReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<Solution> {
+        tokio::select! {
+            biased;
+            Some(block) = self.blocks.recv() => Some(block),
+            Some(share) = self.shares.recv() => Some(share),
+            else => None,
+        }
+    }
+
+    pub(crate) fn drain(&mut self) {
+        while self.blocks.try_recv().is_ok() {}
+        while self.shares.try_recv().is_ok() {}
+    }
 }
 
 #[derive(Default)]

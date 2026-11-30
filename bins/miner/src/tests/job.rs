@@ -52,6 +52,25 @@ fn the_search_target_is_the_easier_of_share_and_block() {
     assert!(harder.is_block(&[0x10; 32]) && !harder.is_block(&[0x11; 32]));
 }
 
+#[tokio::test]
+async fn a_full_share_queue_does_not_delay_block_candidates() {
+    let (sender, mut receiver) = solution_queue();
+    let solution = |block| Solution {
+        device: 0,
+        serial: 1,
+        job_id: "job".into(),
+        block,
+        nonce: [0; 32],
+    };
+    for _ in 0..SOLUTION_QUEUE {
+        assert!(sender.try_send(solution(false)).is_ok());
+    }
+    assert!(sender.try_send(solution(false)).is_err());
+    assert!(sender.try_send(solution(true)).is_ok());
+    assert!(receiver.recv().await.unwrap().block);
+    assert!(!receiver.recv().await.unwrap().block);
+}
+
 #[test]
 fn preimages_carry_the_prefix_unit_and_counter() {
     let job = job(0, [0xff; 32]);

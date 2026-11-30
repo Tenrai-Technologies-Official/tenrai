@@ -1,5 +1,5 @@
 use crate::{
-    job::{Job, Solution, Work},
+    job::{Job, SolutionReceiver, Work},
     source::{build_threads, prepare},
     stats::Stats,
 };
@@ -7,7 +7,6 @@ use anyhow::Result;
 use tenrai_mining::{POW_PREIMAGE_BYTES, TenQContext, TenQMode};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{Network, RewardLock, WorkHeader};
-use tokio::sync::mpsc;
 
 const BENCHMARK_CHAIN: Hash384 = Hash384([0x42; 48]);
 
@@ -15,7 +14,7 @@ pub(crate) async fn run(
     network: Network,
     tenq_mode: TenQMode,
     work: &Work,
-    found: &mut mpsc::Receiver<Solution>,
+    found: &mut SolutionReceiver,
     stats: &Stats,
 ) -> Result<()> {
     stats.link(|link| {

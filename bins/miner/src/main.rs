@@ -12,16 +12,13 @@ mod stats;
 
 use anyhow::Result;
 use cli::{Cli, Mode, Settings};
-use job::Work;
+use job::{Work, solution_queue};
 use stats::Stats;
 use std::{process::ExitCode, sync::Arc};
 use tenrai_mining::{
     TenQMode,
     console::{self, Finds, LogOptions},
 };
-use tokio::sync::mpsc;
-
-const SOLUTION_QUEUE: usize = 256;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -79,7 +76,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let stats = Arc::new(Stats::new(plan.units(), finds, settings.tenq_mode));
     let work = Arc::new(Work::default());
-    let (solutions, mut found) = mpsc::channel(SOLUTION_QUEUE);
+    let (solutions, mut found) = solution_queue();
     devices::start(plan, &work, &solutions, &stats)?;
     monitor::start(Arc::clone(&stats), settings.temp_limit)?;
     if let Some(bind) = settings.api_bind {

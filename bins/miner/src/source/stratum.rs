@@ -2,7 +2,7 @@ use super::{build_threads, prepare, release, retire_epoch, short, wire::Wire};
 use crate::{
     cli::{Pool, StratumSettings},
     devices::dropped,
-    job::{Job, Solution, Work},
+    job::{Job, Solution, SolutionReceiver, Work},
     stats::{Link, Outcome, Stats},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -34,7 +34,6 @@ use tenrai_traidag::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::mpsc,
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
@@ -133,7 +132,7 @@ struct Connectors {
 /// The TenQ context outlives a connection, so a reconnect does not build the dataset again.
 pub(crate) async fn run(
     shared: &Shared<'_>,
-    found: &mut mpsc::Receiver<Solution>,
+    found: &mut SolutionReceiver,
     once: bool,
 ) -> Result<()> {
     let settings = shared.settings;
@@ -160,7 +159,7 @@ pub(crate) async fn run(
                 shared.stats.link(|link| served = link.connected);
                 shared.work.publish(None);
                 shared.stats.link(Link::disconnect);
-                while found.try_recv().is_ok() {}
+                found.drain();
                 if served {
                     outage.recovered();
                 }
@@ -226,7 +225,7 @@ async fn connect(
     pool: &Pool,
     connectors: &Connectors,
     tenq: &mut Option<TenQContext>,
-    found: &mut mpsc::Receiver<Solution>,
+    found: &mut SolutionReceiver,
     once: bool,
     quiet: bool,
 ) -> Result<()> {
@@ -306,12 +305,7 @@ impl Connectors {
 }
 
 impl Session<'_> {
-    async fn run<S>(
-        mut self,
-        stream: S,
-        found: &mut mpsc::Receiver<Solution>,
-        once: bool,
-    ) -> Result<()>
+    async fn run<S>(mut self, stream: S, found: &mut SolutionReceiver, once: bool) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -635,7 +629,7 @@ impl Session<'_> {
             SHARES_PER_SECOND
         };
         if self.sent.len() >= limit {
-            dropped(self.shared.stats.unit(solution.device).name());
+            dropped(u64::from(solution.block), u64::from(!solution.block));
             return None;
         }
         self.sent.push_back(now);

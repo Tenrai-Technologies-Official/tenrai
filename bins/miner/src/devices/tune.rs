@@ -118,6 +118,14 @@ impl Tuner {
         self.batch
     }
 
+    pub(super) fn set_max(&mut self, max: u32) {
+        if self.limits.max != max {
+            self.limits.max = max;
+            self.batch = self.batch.min(max);
+            self.restart();
+        }
+    }
+
     /// `elapsed` is the time of the last batch; true when a tuning run settled.
     pub(super) fn record(&mut self, elapsed: Duration) -> bool {
         match self.phase {

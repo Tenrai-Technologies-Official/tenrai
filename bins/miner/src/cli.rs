@@ -132,6 +132,14 @@ pub(crate) struct Cli {
     pub intensity: Vec<u32>,
     #[arg(
         long,
+        value_name = "1-100",
+        value_parser = clap::value_parser!(u8).range(1..=100),
+        default_value_t = 100,
+        help = "Target percentage of time spent running GPU mining batches"
+    )]
+    pub gpu_duty_cycle: u8,
+    #[arg(
+        long,
         value_name = "N,...",
         value_delimiter = ',',
         help = "Hashes per CPU batch, one value or one per thread [default: tuned]"
@@ -254,6 +262,7 @@ pub(crate) struct Settings {
     pub fallback: bool,
     pub devices: Vec<usize>,
     pub intensity: Vec<u32>,
+    pub gpu_duty_cycle: u8,
     pub cpu_batch: Vec<u32>,
     pub autotune: bool,
     pub temp_limit: Option<u32>,
@@ -410,6 +419,7 @@ impl Settings {
             fallback: !cli.no_fallback,
             devices: cli.devices,
             intensity: cli.intensity,
+            gpu_duty_cycle: cli.gpu_duty_cycle,
             cpu_batch: cli.cpu_batch,
             autotune: !cli.no_autotune,
             temp_limit: cli.temp_limit,
