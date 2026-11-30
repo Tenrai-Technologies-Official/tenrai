@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use std::time::Duration;
 use tenrai_mining::stratum::{
-    ClientMessage, MAX_LINE_BYTES, Protocol, ServerMessage,
+    ClientMessage, JobNotice, MAX_LINE_BYTES, Protocol, ServerMessage,
     v2::{ClientCodec, ClientEvent},
 };
 use tokio::{
@@ -12,6 +13,33 @@ use tokio::{
 use tokio_util::codec::{Framed, LinesCodec};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) enum Event {
+    Standard(ClientEvent),
+    Standby(StandbyNotice),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StandbyNotice {
+    pub replaces: String,
+    pub job: JobNotice,
+}
+
+#[derive(Deserialize)]
+struct StandbyFrame {
+    params: StandbyNotice,
+}
+
+fn parse_v1(line: &str) -> Result<Event> {
+    let message = ServerMessage::parse(line)?;
+    if matches!(&message, ServerMessage::Other(method) if method == "mining.standby")
+        && let Ok(frame) = serde_json::from_str::<StandbyFrame>(line)
+    {
+        return Ok(Event::Standby(frame.params));
+    }
+    Ok(Event::Standard(ClientEvent::Message(message)))
+}
 
 /// The connection to a stratum server in the URL's wire format.
 pub(super) enum Wire<S> {
@@ -46,7 +74,7 @@ where
     }
 
     /// `None` once the server closed the connection.
-    pub(super) async fn next(&mut self) -> Option<Result<ClientEvent>> {
+    pub(super) async fn next(&mut self) -> Option<Result<Event>> {
         match self {
             Self::V1(framed) => loop {
                 let line = match framed.next().await? {
@@ -54,14 +82,16 @@ where
                     Err(error) => return Some(Err(error.into())),
                 };
                 if !line.trim().is_empty() {
-                    return Some(
-                        ServerMessage::parse(&line)
-                            .map(ClientEvent::Message)
-                            .map_err(Into::into),
-                    );
+                    return Some(parse_v1(&line));
                 }
             },
-            Self::V2(framed) => Some(framed.next().await?.map_err(Into::into)),
+            Self::V2(framed) => Some(
+                framed
+                    .next()
+                    .await?
+                    .map(Event::Standard)
+                    .map_err(Into::into),
+            ),
         }
     }
 }

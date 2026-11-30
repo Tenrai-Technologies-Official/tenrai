@@ -1,4 +1,7 @@
-use super::{build_threads, prepare, release, retire_epoch, short, wire::Wire};
+use super::{
+    build_threads, prepare, release, retire_epoch, short,
+    wire::{Event, StandbyNotice, Wire},
+};
 use crate::{
     cli::{Pool, StratumSettings},
     devices::dropped,
@@ -43,6 +46,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
+const ENABLE_STANDBY_ID: u64 = 3;
 const MAX_PENDING: usize = 1_024;
 /// Bridges and pools close a connection above 100 requests a second; blocks go before shares.
 const SHARES_PER_SECOND: usize = 50;
@@ -61,9 +65,37 @@ struct Recent {
     id: String,
     serial: u64,
     height: u64,
-    /// Its body carries transactions, so after its first block another find only comes back stale.
+    /// The server retires this job after its first block.
     single_block: bool,
     spent: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum StandbySupport {
+    Disabled,
+    Offered,
+    Requested,
+    Enabled,
+}
+
+struct CheckedJob {
+    header: WorkHeader,
+    network: Network,
+    epoch: u32,
+    share_target: [u8; 32],
+    block_target: [u8; 32],
+}
+
+struct StandbyJob {
+    replaces: u64,
+    notice: JobNotice,
+    work: Job,
+    received: Instant,
+}
+
+struct PromotedJob {
+    submission: u64,
+    serial: u64,
 }
 
 struct Session<'a> {
@@ -74,6 +106,10 @@ struct Session<'a> {
     chain_id: Option<Hash384>,
     pool_address: Option<String>,
     notice: Option<JobNotice>,
+    authorized: bool,
+    standby_support: StandbySupport,
+    standby: Option<StandbyJob>,
+    promoted: Option<PromotedJob>,
     /// The last jobs, for late finds.
     recent: VecDeque<Recent>,
     pending: BTreeMap<u64, (usize, bool, u64)>,
@@ -249,10 +285,14 @@ async fn connect(
         chain_id: None,
         pool_address: None,
         notice: None,
+        authorized: false,
+        standby_support: StandbySupport::Disabled,
+        standby: None,
+        promoted: None,
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
-        next_id: AUTHORIZE_ID + 1,
+        next_id: ENABLE_STANDBY_ID + 1,
         job_at: None,
         idle_since: None,
     };
@@ -336,20 +376,26 @@ impl Session<'_> {
                         .map_err(|_| anyhow!("no message for {} seconds", IDLE_TIMEOUT.as_secs()))?
                         .context("the bridge closed the connection")??;
                     match event {
-                        ClientEvent::Message(message) => {
+                        Event::Standard(ClientEvent::Message(message)) => {
                             if self.handle(message).await? && once {
                                 return Ok(());
                             }
+                            if self.authorized && self.standby_support == StandbySupport::Offered {
+                                wire.send(ClientMessage::Unknown {
+                                    id: json!(ENABLE_STANDBY_ID),
+                                    method: "mining.enable_standby".into(),
+                                }).await?;
+                                self.standby_support = StandbySupport::Requested;
+                            }
                         }
-                        ClientEvent::Reconnect { host, port } => {
+                        Event::Standard(ClientEvent::Reconnect { host, port }) => {
                             return Err(Reconnect { host, port }.into());
                         }
+                        Event::Standby(notice) => self.cache_standby(notice),
                     }
                 }
                 Some(solution) = found.recv() => {
-                    if let Some(message) = self.submit(solution) {
-                        wire.send(message).await?;
-                    }
+                    self.send_solution(&mut wire, solution).await?;
                 }
             }
         }
@@ -362,6 +408,7 @@ impl Session<'_> {
             return;
         };
         self.shared.work.publish(None);
+        self.revoke_standby();
         self.idle_since = Some(since);
         tracing::warn!(
             "{} sent no new work for {} s; mining waits for it",
@@ -380,6 +427,9 @@ impl Session<'_> {
                     bail!("{} banned this rig: {message}", self.pool.url)
                 }
                 (Some(SUBSCRIBE_ID), Ok(result)) => {
+                    let standby_offered = self.prefix.is_none()
+                        && self.pool.protocol == Protocol::V1
+                        && result.get("standby_v1") == Some(&Value::Bool(true));
                     let result: SubscribeResult = serde_json::from_value(result)?;
                     let expected = self.pool.protocol.id();
                     ensure!(
@@ -427,6 +477,9 @@ impl Session<'_> {
                     self.pool_address = result.pool_address;
                     self.chain_id = Some(chain_id);
                     self.prefix = Some(prefix);
+                    if standby_offered {
+                        self.standby_support = StandbySupport::Offered;
+                    }
                     let protocol = self.pool.protocol.name();
                     self.shared.stats.link(|link| {
                         link.connect(&self.pool.url);
@@ -436,6 +489,7 @@ impl Session<'_> {
                 }
                 (Some(AUTHORIZE_ID), Ok(Value::Bool(false))) => bail!("authorization refused"),
                 (Some(AUTHORIZE_ID), Ok(_)) => {
+                    self.authorized = true;
                     let tls = if self.pool.tls {
                         format!(", {}", tenrai_transport::TLS_POLICY)
                     } else {
@@ -451,6 +505,15 @@ impl Session<'_> {
                 (Some(SUBSCRIBE_ID | AUTHORIZE_ID), Err((_, message))) => {
                     bail!("refused: {message}")
                 }
+                (Some(ENABLE_STANDBY_ID), outcome) => {
+                    if self.standby_support == StandbySupport::Requested {
+                        self.standby_support = if outcome == Ok(Value::Bool(true)) {
+                            StandbySupport::Enabled
+                        } else {
+                            StandbySupport::Disabled
+                        };
+                    }
+                }
                 (Some(id), outcome) => return Ok(self.settle(id, outcome)),
                 (None, _) => {}
             },
@@ -462,6 +525,16 @@ impl Session<'_> {
                 );
             }
             ServerMessage::Notify(notice) => {
+                if self.standby_support == StandbySupport::Enabled
+                    && self.notice.as_ref() == Some(&notice)
+                    && self.recent.back().is_some_and(|job| {
+                        job.id == notice.job_id
+                            && (job.spent || self.shared.work.is_current_serial(job.serial))
+                    })
+                {
+                    return Ok(false);
+                }
+                self.revoke_standby();
                 self.notice = Some(notice);
                 self.publish().await?;
             }
@@ -489,14 +562,22 @@ impl Session<'_> {
         };
         tracing::debug!("share answered: {outcome:?}");
         let accepted = matches!(outcome, Outcome::Accepted { .. });
+        if self
+            .promoted
+            .as_ref()
+            .is_some_and(|job| job.submission == id)
+        {
+            if accepted {
+                self.promoted = None;
+            } else {
+                self.revoke_standby();
+            }
+        }
         self.shared.stats.record(device, block, outcome);
         accepted
     }
 
-    async fn publish(&mut self) -> Result<()> {
-        let (Some(prefix), Some(notice)) = (self.prefix.clone(), self.notice.clone()) else {
-            return Ok(());
-        };
+    fn check_job(&self, notice: &JobNotice) -> Result<CheckedJob> {
         let header = WorkHeader::from_bytes(&hex::decode(&notice.header)?)
             .map_err(|_| anyhow!("the bridge sent a malformed header"))?;
         ensure!(
@@ -534,9 +615,29 @@ impl Session<'_> {
                 "the pool sent work that pays another address than it announced; refusing it"
             );
         }
-        let share_target = decode32(&notice.share_target)?;
-        let block_target = decode32(&notice.target)?;
-        let epoch = epoch_for_height(notice.registration_height)?;
+        Ok(CheckedJob {
+            header,
+            network,
+            epoch: epoch_for_height(notice.registration_height)?,
+            share_target: decode32(&notice.share_target)?,
+            block_target: decode32(&notice.target)?,
+        })
+    }
+
+    async fn publish(&mut self) -> Result<()> {
+        let Some(prefix) = self.prefix.clone() else {
+            return Ok(());
+        };
+        let Some(notice) = self.notice.take() else {
+            return Ok(());
+        };
+        let CheckedJob {
+            header,
+            network,
+            epoch,
+            share_target,
+            block_target,
+        } = self.check_job(&notice)?;
         let reusable = self.tenq.as_ref().is_some_and(|tenq| {
             tenq.profile_id() == profile_for(network) && tenq.chain_id() == header.chain_id()
         });
@@ -559,7 +660,6 @@ impl Session<'_> {
         };
         let tenq = prepare(tenq, notice.registration_height).await?;
         *self.tenq = Some(tenq.clone());
-        let light = tenq.dataset().is_none();
         let job = Job::new(
             notice.job_id.clone(),
             header.pow_preimage(),
@@ -568,14 +668,23 @@ impl Session<'_> {
             prefix,
             tenq,
         );
+        self.install_job(notice, job, Instant::now());
+        Ok(())
+    }
+
+    fn install_job(&mut self, notice: JobNotice, job: Job, received: Instant) -> u64 {
         tracing::debug!(
             "job {} at height {}, share difficulty {}",
             short(&job.id),
             notice.registration_height - 1,
             format_difficulty(&difficulty_of(&job.target))
         );
+        let epoch = job.tenq.epoch();
+        let light = job.tenq.dataset().is_none();
+        let share_difficulty = difficulty_of(&job.target).as_f64();
+        let network_difficulty = difficulty_of(&job.block_target).as_f64();
         let serial = self.shared.work.publish(Some(job));
-        self.job_at = Some(Instant::now());
+        self.job_at = Some(received);
         if let Some(since) = self.idle_since.take() {
             tracing::info!(
                 "{} sends work again after {}; mining resumes",
@@ -597,12 +706,119 @@ impl Session<'_> {
         self.shared.stats.link(|link| {
             link.network = Some(notice.network.clone());
             link.height = Some(notice.registration_height - 1);
-            link.epoch = Some(epoch);
+            link.epoch = epoch;
             link.light = light;
-            link.share_difficulty = Some(difficulty_of(&share_target.max(block_target)).as_f64());
-            link.network_difficulty = Some(difficulty_of(&block_target).as_f64());
+            link.share_difficulty = Some(share_difficulty);
+            link.network_difficulty = Some(network_difficulty);
         });
+        self.notice = Some(notice);
+        serial
+    }
+
+    fn revoke_standby(&mut self) {
+        self.standby = None;
+        let Some(promoted) = self.promoted.take() else {
+            return;
+        };
+        if let Some(job) = self
+            .recent
+            .iter_mut()
+            .find(|job| job.serial == promoted.serial)
+        {
+            job.spent = true;
+        }
+        if self.shared.work.is_current_serial(promoted.serial) {
+            self.shared.work.publish(None);
+            self.job_at = None;
+            self.notice = None;
+        }
+    }
+
+    fn cache_standby(&mut self, StandbyNotice { replaces, job }: StandbyNotice) {
+        if self.standby_support != StandbySupport::Enabled
+            || self.standby.is_some()
+            || self.promoted.is_some()
+            || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
+        {
+            return;
+        }
+        let (Some(current), Some(active)) = (&self.notice, self.shared.work.current()) else {
+            return;
+        };
+        if replaces != active.id
+            || replaces != current.job_id
+            || !current.single_block
+            || !job.single_block
+            || self.recent.iter().any(|seen| seen.id == job.job_id)
+            || job.registration_height != current.registration_height
+            || job.network != current.network
+        {
+            return;
+        }
+        let (Ok(checked), Ok(previous)) = (self.check_job(&job), self.check_job(current)) else {
+            return;
+        };
+        if checked.header.work_ref() != previous.header.work_ref()
+            || checked.header.version() != previous.header.version()
+            || checked.header.extranonce() == previous.header.extranonce()
+            || checked.header.reward_lock() != previous.header.reward_lock()
+            || checked.block_target != previous.block_target
+            || checked.share_target != previous.share_target
+            || active.tenq.epoch() != Some(checked.epoch)
+            || active.tenq.chain_id() != checked.header.chain_id()
+            || active.tenq.profile_id() != profile_for(checked.network)
+        {
+            return;
+        }
+        let work = Job::new(
+            job.job_id.clone(),
+            checked.header.pow_preimage(),
+            Some(checked.share_target),
+            checked.block_target,
+            active.prefix.clone(),
+            active.tenq.clone(),
+        );
+        self.standby = Some(StandbyJob {
+            replaces: active.serial,
+            notice: job,
+            work,
+            received: Instant::now(),
+        });
+    }
+
+    async fn send_solution<S>(&mut self, wire: &mut Wire<S>, solution: Solution) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let block = solution.block.then_some(solution.serial);
+        if let Some(message) = self.submit(solution) {
+            wire.send(message).await?;
+            if let Some(serial) = block {
+                self.activate_standby(serial, self.next_id - 1);
+            }
+        }
         Ok(())
+    }
+
+    fn activate_standby(&mut self, serial: u64, submission: u64) {
+        if self.promoted.is_some()
+            || self
+                .standby
+                .as_ref()
+                .is_none_or(|standby| standby.replaces != serial)
+        {
+            return;
+        }
+        let Some(standby) = self.standby.take() else {
+            return;
+        };
+        if standby.received.elapsed() >= JOB_MAX_AGE
+            || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
+        {
+            return;
+        }
+        let serial = self.install_job(standby.notice, standby.work, standby.received);
+        self.promoted = Some(PromotedJob { submission, serial });
     }
 
     fn submit(&mut self, solution: Solution) -> Option<ClientMessage> {

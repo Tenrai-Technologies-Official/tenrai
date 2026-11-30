@@ -53,10 +53,14 @@ fn session<'a>(
         chain_id: None,
         pool_address: None,
         notice: None,
+        authorized: false,
+        standby_support: StandbySupport::Disabled,
+        standby: None,
+        promoted: None,
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
-        next_id: AUTHORIZE_ID + 1,
+        next_id: ENABLE_STANDBY_ID + 1,
         job_at: None,
         idle_since: None,
     }
@@ -115,6 +119,270 @@ fn subscribed() -> ServerMessage {
         json!(SUBSCRIBE_ID),
         json!({"protocol": PROTOCOL, "nonce_prefix": "0007", "pow_algorithm_id": TENQ_ALGORITHM_ID, "spec_revision": TENQ_SPEC_REVISION, "chain_id": "09".repeat(48)}),
     )
+}
+
+fn single_notice() -> JobNotice {
+    JobNotice {
+        single_block: true,
+        ..notice()
+    }
+}
+
+fn standby_notice() -> StandbyNotice {
+    let mut job = single_notice();
+    let replaces = std::mem::replace(&mut job.job_id, "cd".repeat(48));
+    let mut header = hex::decode(&job.header).unwrap();
+    *header.last_mut().unwrap() = 1;
+    job.header = hex::encode(header);
+    StandbyNotice { replaces, job }
+}
+
+#[tokio::test]
+async fn standby_requires_v1_advertisement_and_authorization() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let session = session(&shared, &pool, &mut tenq);
+    let (_sending, mut finds) = crate::job::solution_queue();
+    let (client, server) = tokio::io::duplex(4096);
+    let server = async {
+        let mut peer = Framed::new(server, LinesCodec::new());
+        let subscribe: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+        let authorize: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(subscribe["id"], SUBSCRIBE_ID);
+        assert_eq!(authorize["id"], AUTHORIZE_ID);
+        let ServerMessage::Response {
+            outcome: Ok(mut result),
+            ..
+        } = subscribed()
+        else {
+            unreachable!();
+        };
+        result["standby_v1"] = json!(true);
+        peer.send(ServerMessage::reply(json!(SUBSCRIBE_ID), result).to_line())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), peer.next())
+                .await
+                .is_err()
+        );
+        peer.send(ServerMessage::reply(json!(AUTHORIZE_ID), json!(true)).to_line())
+            .await
+            .unwrap();
+        let enable: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            enable,
+            json!({"id": ENABLE_STANDBY_ID, "method": "mining.enable_standby", "params": []})
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(session.run(client, &mut finds, false), server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("closed the connection")
+    );
+}
+
+#[tokio::test]
+async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejection() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+    let first = work.current().unwrap();
+    session.cache_standby(standby_notice());
+    assert!(session.standby.is_none());
+    session.standby_support = StandbySupport::Enabled;
+
+    let mut wrong = standby_notice();
+    wrong.job.target = "11".repeat(32);
+    session.cache_standby(wrong);
+    assert!(session.standby.is_none());
+    let mut same_work = standby_notice();
+    same_work.job.header = single_notice().header;
+    session.cache_standby(same_work);
+    assert!(session.standby.is_none());
+
+    let (client, server) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(server, LinesCodec::new());
+    let advertised = standby_notice();
+    peer.send(
+        json!({"id":null,"method":"mining.standby",
+        "params":{"replaces":advertised.replaces,"job":advertised.job}})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let Some(Ok(Event::Standby(notice))) = wire.next().await else {
+        panic!("the standby arrived on the extension path");
+    };
+    session.cache_standby(notice);
+    assert!(session.standby.is_some());
+    assert_eq!(work.current().unwrap().serial, first.serial);
+    session
+        .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    let replacement = work.current().unwrap();
+    assert_eq!(submitted["id"], ENABLE_STANDBY_ID + 1);
+    assert_eq!(submitted["params"][1], first.id);
+    assert_eq!(replacement.id, "cd".repeat(48));
+    assert_ne!(replacement.preimage, first.preimage);
+    assert!(session.standby.is_none());
+
+    assert!(
+        !session
+            .handle(ServerMessage::reject(
+                submitted["id"].clone(),
+                RejectReason::RateLimited
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(work.current().is_none());
+    assert!(session.promoted.is_none());
+    assert!(
+        session
+            .submit(replacement.solution(0, 0, 0, [0; 32]))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn confirming_a_promoted_job_keeps_its_generation_and_does_not_rearm_it() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+    let first = work.current().unwrap();
+    let standby = standby_notice();
+    let confirmation = ServerMessage::Notify(standby.job.clone());
+    session.cache_standby(standby);
+    let (client, _peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    session
+        .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    let promoted = work.current().unwrap();
+    let received = session.job_at;
+
+    assert!(
+        session
+            .handle(ServerMessage::reply(
+                json!(ENABLE_STANDBY_ID + 1),
+                json!(true)
+            ))
+            .await
+            .unwrap()
+    );
+    session.handle(confirmation.clone()).await.unwrap();
+    assert!(work.is_current(&promoted));
+    assert_eq!(session.job_at, received);
+
+    assert!(
+        session
+            .submit(promoted.solution(0, 0, 0, [0; 32]))
+            .is_some()
+    );
+    session.handle(confirmation).await.unwrap();
+    assert!(work.current().is_none());
+    assert!(session.recent.back().is_some_and(|job| job.spent));
+    assert!(
+        session
+            .submit(promoted.solution(0, 0, 1, [0; 32]))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn confirming_a_standby_that_arrived_after_the_block_starts_mining_it() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+    let first = work.current().unwrap();
+    let (client, _peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    session
+        .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    assert!(work.current().is_none());
+    let standby = standby_notice();
+    let confirmation = ServerMessage::Notify(standby.job.clone());
+    session.cache_standby(standby);
+    assert!(session.standby.is_none());
+
+    assert!(
+        session
+            .handle(ServerMessage::reply(
+                json!(ENABLE_STANDBY_ID + 1),
+                json!(true)
+            ))
+            .await
+            .unwrap()
+    );
+    session.handle(confirmation).await.unwrap();
+    let next = work.current().unwrap();
+    assert_eq!(next.id, "cd".repeat(48));
+    assert_ne!(next.serial, first.serial);
+    assert!(session.submit(next.solution(0, 0, 0, [0; 32])).is_some());
+}
+
+#[tokio::test]
+async fn a_failed_block_write_does_not_start_standby_work() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+    session.cache_standby(standby_notice());
+    assert!(session.standby.is_some());
+
+    let first = work.current().unwrap();
+    let (client, server) = tokio::io::duplex(4096);
+    drop(server);
+    let mut wire = Wire::new(client, Protocol::V1);
+    assert!(
+        session
+            .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
+            .await
+            .is_err()
+    );
+    assert!(work.current().is_none());
+    assert!(session.promoted.is_none());
 }
 
 #[tokio::test]
