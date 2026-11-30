@@ -67,7 +67,14 @@ struct Recent {
     height: u64,
     /// The server retires this job after its first block.
     single_block: bool,
-    spent: bool,
+    status: JobStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobStatus {
+    Active,
+    Submitted(u64),
+    Revoked,
 }
 
 #[derive(PartialEq, Eq)]
@@ -529,7 +536,8 @@ impl Session<'_> {
                     && self.notice.as_ref() == Some(&notice)
                     && self.recent.back().is_some_and(|job| {
                         job.id == notice.job_id
-                            && (job.spent || self.shared.work.is_current_serial(job.serial))
+                            && (job.status != JobStatus::Active
+                                || self.shared.work.is_current_serial(job.serial))
                     })
                 {
                     return Ok(false);
@@ -698,7 +706,7 @@ impl Session<'_> {
             serial,
             height: notice.registration_height - 1,
             single_block: notice.single_block,
-            spent: false,
+            status: JobStatus::Active,
         });
         if self.recent.len() > SESSION_JOBS {
             self.recent.pop_front();
@@ -725,7 +733,7 @@ impl Session<'_> {
             .iter_mut()
             .find(|job| job.serial == promoted.serial)
         {
-            job.spent = true;
+            job.status = JobStatus::Revoked;
         }
         if self.shared.work.is_current_serial(promoted.serial) {
             self.shared.work.publish(None);
@@ -742,7 +750,12 @@ impl Session<'_> {
         {
             return;
         }
-        let (Some(current), Some(active)) = (&self.notice, self.shared.work.current()) else {
+        let (Some(current), Some(active), Some(tenq), Some(prefix)) = (
+            &self.notice,
+            self.recent.back(),
+            self.tenq.as_ref(),
+            &self.prefix,
+        ) else {
             return;
         };
         if replaces != active.id
@@ -755,6 +768,11 @@ impl Session<'_> {
         {
             return;
         }
+        let submission = match active.status {
+            JobStatus::Active if self.shared.work.is_current_serial(active.serial) => None,
+            JobStatus::Submitted(id) if self.pending.contains_key(&id) => Some(id),
+            _ => return,
+        };
         let (Ok(checked), Ok(previous)) = (self.check_job(&job), self.check_job(current)) else {
             return;
         };
@@ -764,9 +782,9 @@ impl Session<'_> {
             || checked.header.reward_lock() != previous.header.reward_lock()
             || checked.block_target != previous.block_target
             || checked.share_target != previous.share_target
-            || active.tenq.epoch() != Some(checked.epoch)
-            || active.tenq.chain_id() != checked.header.chain_id()
-            || active.tenq.profile_id() != profile_for(checked.network)
+            || tenq.epoch() != Some(checked.epoch)
+            || tenq.chain_id() != checked.header.chain_id()
+            || tenq.profile_id() != profile_for(checked.network)
         {
             return;
         }
@@ -775,15 +793,19 @@ impl Session<'_> {
             checked.header.pow_preimage(),
             Some(checked.share_target),
             checked.block_target,
-            active.prefix.clone(),
-            active.tenq.clone(),
+            prefix.clone(),
+            tenq.clone(),
         );
+        let serial = active.serial;
         self.standby = Some(StandbyJob {
-            replaces: active.serial,
+            replaces: serial,
             notice: job,
             work,
             received: Instant::now(),
         });
+        if let Some(submission) = submission {
+            self.activate_standby(serial, submission);
+        }
     }
 
     async fn send_solution<S>(&mut self, wire: &mut Wire<S>, solution: Solution) -> Result<()>
@@ -826,7 +848,7 @@ impl Session<'_> {
             .recent
             .iter()
             .find(|job| job.id == solution.job_id && job.serial == solution.serial)?;
-        if job.spent {
+        if job.status != JobStatus::Active {
             tracing::debug!("a find of spent job {} stays here", short(&job.id));
             return None;
         }
@@ -849,17 +871,17 @@ impl Session<'_> {
             return None;
         }
         self.sent.push_back(now);
+        let id = self.next_id;
+        self.next_id += 1;
         if solution.block && single_block {
             if let Some(job) = self.recent.iter_mut().find(|job| job.serial == serial) {
-                job.spent = true;
+                job.status = JobStatus::Submitted(id);
             }
             // Pause this job until the server sends fresh work.
             if self.shared.work.is_current_serial(serial) {
                 self.shared.work.publish(None);
             }
         }
-        let id = self.next_id;
-        self.next_id += 1;
         if self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
         }

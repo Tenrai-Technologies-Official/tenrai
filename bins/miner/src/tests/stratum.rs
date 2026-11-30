@@ -82,7 +82,7 @@ fn recent(single_block: bool) -> Recent {
         serial: 0,
         height: 0,
         single_block,
-        spent: false,
+        status: JobStatus::Active,
     }
 }
 
@@ -309,7 +309,12 @@ async fn confirming_a_promoted_job_keeps_its_generation_and_does_not_rearm_it() 
     );
     session.handle(confirmation).await.unwrap();
     assert!(work.current().is_none());
-    assert!(session.recent.back().is_some_and(|job| job.spent));
+    assert!(
+        session
+            .recent
+            .back()
+            .is_some_and(|job| matches!(job.status, JobStatus::Submitted(_)))
+    );
     assert!(
         session
             .submit(promoted.solution(0, 0, 1, [0; 32]))
@@ -318,7 +323,7 @@ async fn confirming_a_promoted_job_keeps_its_generation_and_does_not_rearm_it() 
 }
 
 #[tokio::test]
-async fn confirming_a_standby_that_arrived_after_the_block_starts_mining_it() {
+async fn a_standby_arriving_after_the_submission_starts_before_the_receipt() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
@@ -339,7 +344,9 @@ async fn confirming_a_standby_that_arrived_after_the_block_starts_mining_it() {
     let standby = standby_notice();
     let confirmation = ServerMessage::Notify(standby.job.clone());
     session.cache_standby(standby);
-    assert!(session.standby.is_none());
+    let next = work.current().unwrap();
+    assert_eq!(next.id, "cd".repeat(48));
+    assert_ne!(next.serial, first.serial);
 
     assert!(
         session
@@ -351,9 +358,7 @@ async fn confirming_a_standby_that_arrived_after_the_block_starts_mining_it() {
             .unwrap()
     );
     session.handle(confirmation).await.unwrap();
-    let next = work.current().unwrap();
-    assert_eq!(next.id, "cd".repeat(48));
-    assert_ne!(next.serial, first.serial);
+    assert!(work.is_current(&next));
     assert!(session.submit(next.solution(0, 0, 0, [0; 32])).is_some());
 }
 
