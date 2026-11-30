@@ -310,6 +310,8 @@ struct SendManyParams {
     expected_chain_id: Option<String>,
     #[serde(default)]
     recovery_only: Option<bool>,
+    #[serde(default)]
+    allow_preflight_deferral: bool,
 }
 
 #[derive(Deserialize)]
@@ -586,6 +588,7 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
         )
         .put("pending_sends", session.waiting().count())
         .put("durable_request_ids", true)
+        .put("send_many_preflight_deferral", true)
         .put("request_archive_id", archive_id)
         .put(
             "pending_compounds",

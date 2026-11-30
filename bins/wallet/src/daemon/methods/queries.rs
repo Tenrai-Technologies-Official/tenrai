@@ -182,6 +182,7 @@ async fn spend_payment(
     maximum_fee: Option<u128>,
     subtract_fee: bool,
     compound_first: bool,
+    allow_preflight_deferral: bool,
     build: impl FnOnce(&Session, &Rules) -> anyhow::Result<(Vec<TxOutput>, Vec<u8>, transfer::Outgoing)>,
 ) -> Result<Doc, Fault> {
     if let Some(request) = request {
@@ -262,7 +263,24 @@ async fn spend_payment(
     if let Some(receipt) = super::fee_cap::finish_budget(&session, request, &step.0, maximum_fee)? {
         return Ok(receipt);
     }
-    first(execute(state, &mut session, &operation, &rules, vec![step], dry_run).await?)
+    let result = execute(state, &mut session, &operation, &rules, vec![step], dry_run).await;
+    // The sync check in reserve runs before the first submission.
+    if allow_preflight_deferral
+        && !dry_run
+        && !compound_first
+        && request_scope.is_some_and(|scope| !scope.recovery_only())
+        && let Some(id) = request
+        && result.as_ref().is_err_and(|error| error.is::<NotSynced>())
+    {
+        return Ok(Doc::new()
+            .put("outcome", "deferred")
+            .put("reason", "node_sync")
+            .put("request_id", id)
+            .put("request_archive_id", session.public_archive_identity()?)
+            .put("account", session.account.account())
+            .put("chain_id", session.chain_id().to_hex()));
+    }
+    first(result?)
 }
 
 pub(super) async fn spend(
@@ -353,6 +371,7 @@ pub(super) async fn send(state: &State, params: SendParams) -> Result<Doc, Fault
         None,
         subtract_fee,
         compound_first,
+        false,
         move |session, _| {
             let (payments, outgoing) = transfer::single_payment(session, &to, &amount, request_id)?;
             Ok((payments, payload, outgoing))
@@ -464,6 +483,7 @@ pub(super) async fn send_many(state: &State, params: SendManyParams) -> Result<D
         maximum_fee,
         params.subtract_fee,
         params.compound_first,
+        params.allow_preflight_deferral,
         move |session, rules| {
             let (payments, recipient_payloads, outgoing) =
                 transfer::many_payments(session, rules, &recipients, params.request_id)?;

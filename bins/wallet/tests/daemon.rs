@@ -308,6 +308,74 @@ async fn a_review_hands_out_signed_bytes_and_holds_their_inputs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_batch_defers_only_with_opt_in_and_sends_after_sync() {
+    let scratch = Scratch::new("daemon-deferral");
+    let (first, recipient) = wallet(&scratch);
+    let fake = support::start_real(14, &scratch, (first, 5_000_000_000)).await;
+    let (port, token, _daemon) = daemon(&scratch, &fake).await;
+    let status = result(port, &token, "status", json!({})).await;
+    assert_eq!(status["send_many_preflight_deferral"], true);
+
+    let mut payment = json!({
+        "recipients": [{"address": recipient, "amount": "1"}],
+        "fee": "minimum",
+        "max_fee": "0.25",
+        "request_id": "payout-deferred",
+        "expected_request_archive_id": status["request_archive_id"],
+        "expected_account": status["account"],
+        "expected_chain_id": status["chain_id"],
+        "recovery_only": false,
+    });
+    fake.shared.behind_reads.store(u64::MAX, Ordering::SeqCst);
+    let legacy = call(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(legacy["error"]["code"], -32001, "{legacy}");
+    assert!(legacy["result"].is_null(), "{legacy}");
+
+    payment["request_id"] = json!("payout-opt-in");
+    payment["allow_preflight_deferral"] = json!(true);
+    let deferred = result(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(
+        deferred,
+        json!({
+            "outcome": "deferred",
+            "reason": "node_sync",
+            "request_id": payment["request_id"],
+            "request_archive_id": status["request_archive_id"],
+            "account": status["account"],
+            "chain_id": status["chain_id"],
+        })
+    );
+    let mut recovery = payment.clone();
+    recovery["recovery_only"] = json!(true);
+    for (request_id, archive_state) in [("payout-opt-in", "empty"), ("payout-absent", "missing")] {
+        recovery["request_id"] = json!(request_id);
+        let refused = call(port, &token, "send_many", recovery.clone()).await;
+        assert_eq!(refused["error"]["code"], -32002, "{refused}");
+        assert_eq!(
+            refused["error"]["data"]["reason"], "request_not_archived",
+            "{refused}"
+        );
+        assert!(refused["result"].is_null(), "{refused}");
+        let inspected = result(port, &token, "inspect_send_many", recovery.clone()).await;
+        assert_eq!(inspected["state"], archive_state);
+        assert_eq!(inspected["signed_artifacts"], 0);
+    }
+    let behind = result(port, &token, "status", json!({})).await;
+    assert_eq!(behind["node_synced"], false);
+    assert_eq!(behind["pending_sends"], 0);
+    assert!(fake.shared.submitted.lock().unwrap().is_empty());
+
+    fake.shared.behind_reads.store(0, Ordering::SeqCst);
+    let sent = result(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(sent["submitted"], true);
+    assert_eq!(sent["request_id"], payment["request_id"]);
+    assert_eq!(fake.shared.submitted.lock().unwrap().len(), 1);
+    let inspected = result(port, &token, "inspect_send_many", payment).await;
+    assert_eq!(inspected["state"], "archived");
+    assert_eq!(inspected["signed_artifacts"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_answers_json_rpc_over_http_and_websocket() {
     let scratch = Scratch::new("daemon");
     let (first, recipient) = wallet(&scratch);
