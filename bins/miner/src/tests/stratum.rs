@@ -55,8 +55,9 @@ fn session<'a>(
         notice: None,
         authorized: false,
         standby_support: StandbySupport::Disabled,
-        standby: None,
-        promoted: None,
+        standby_window: 1,
+        standby: VecDeque::new(),
+        promoted: VecDeque::new(),
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
@@ -83,6 +84,7 @@ fn recent(single_block: bool) -> Recent {
         height: 0,
         single_block,
         status: JobStatus::Active,
+        notice: None,
     }
 }
 
@@ -206,17 +208,17 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
         .unwrap();
     let first = work.current().unwrap();
     session.cache_standby(standby_notice());
-    assert!(session.standby.is_none());
+    assert!(session.standby.is_empty());
     session.standby_support = StandbySupport::Enabled;
 
     let mut wrong = standby_notice();
     wrong.job.target = "11".repeat(32);
     session.cache_standby(wrong);
-    assert!(session.standby.is_none());
+    assert!(session.standby.is_empty());
     let mut same_work = standby_notice();
     same_work.job.header = single_notice().header;
     session.cache_standby(same_work);
-    assert!(session.standby.is_none());
+    assert!(session.standby.is_empty());
 
     let (client, server) = tokio::io::duplex(4096);
     let mut wire = Wire::new(client, Protocol::V1);
@@ -233,7 +235,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
         panic!("the standby arrived on the extension path");
     };
     session.cache_standby(notice);
-    assert!(session.standby.is_some());
+    assert!(!session.standby.is_empty());
     assert_eq!(work.current().unwrap().serial, first.serial);
     session
         .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
@@ -245,7 +247,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
     assert_eq!(submitted["params"][1], first.id);
     assert_eq!(replacement.id, "cd".repeat(48));
     assert_ne!(replacement.preimage, first.preimage);
-    assert!(session.standby.is_none());
+    assert!(session.standby.is_empty());
 
     assert!(
         !session
@@ -257,7 +259,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
             .unwrap()
     );
     assert!(work.current().is_none());
-    assert!(session.promoted.is_none());
+    assert!(session.promoted.is_empty());
     assert!(
         session
             .submit(replacement.solution(0, 0, 0, [0; 32]))
@@ -363,6 +365,89 @@ async fn a_standby_arriving_after_the_submission_starts_before_the_receipt() {
 }
 
 #[tokio::test]
+async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    session.standby_window = 2;
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+
+    let second = standby_notice();
+    let mut third = standby_notice();
+    third.replaces = second.job.job_id.clone();
+    third.job.job_id = "ef".repeat(48);
+    let mut bytes = hex::decode(&third.job.header).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    third.job.header = hex::encode(bytes);
+    let second_job = second.job.clone();
+    let third_id = third.job.job_id.clone();
+    session.cache_standby(second);
+    session.cache_standby(third);
+    assert_eq!(session.standby.len(), 2);
+
+    let (client, _peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    for _ in 0..2 {
+        let active = work.current().unwrap();
+        session
+            .send_solution(&mut wire, active.solution(0, 0, 0, [0; 32]))
+            .await
+            .unwrap();
+    }
+    let latest = work.current().unwrap();
+    assert_eq!(latest.id, third_id);
+    assert_eq!(session.promoted.len(), 2);
+
+    let first_submission = ENABLE_STANDBY_ID + 1;
+    session
+        .handle(ServerMessage::reply(json!(first_submission), json!(true)))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::Notify(second_job))
+        .await
+        .unwrap();
+    assert!(work.is_current(&latest));
+
+    session
+        .handle(ServerMessage::reject(
+            json!(first_submission + 1),
+            RejectReason::RateLimited,
+        ))
+        .await
+        .unwrap();
+    assert!(work.current().is_none());
+    assert!(session.promoted.is_empty());
+    assert!(session.submit(latest.solution(0, 0, 0, [0; 32])).is_none());
+}
+
+#[tokio::test]
+async fn standby_window_is_clamped_to_the_local_limit() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    let ServerMessage::Response {
+        outcome: Ok(mut result),
+        ..
+    } = subscribed()
+    else {
+        unreachable!();
+    };
+    result["standby_v1"] = json!(true);
+    result["standby_window"] = json!(100);
+    session
+        .handle(ServerMessage::reply(json!(SUBSCRIBE_ID), result))
+        .await
+        .unwrap();
+    assert_eq!(session.standby_window, MAX_STANDBY_WINDOW);
+}
+
+#[tokio::test]
 async fn a_failed_block_write_does_not_start_standby_work() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
@@ -374,7 +459,7 @@ async fn a_failed_block_write_does_not_start_standby_work() {
         .await
         .unwrap();
     session.cache_standby(standby_notice());
-    assert!(session.standby.is_some());
+    assert!(!session.standby.is_empty());
 
     let first = work.current().unwrap();
     let (client, server) = tokio::io::duplex(4096);
@@ -387,7 +472,7 @@ async fn a_failed_block_write_does_not_start_standby_work() {
             .is_err()
     );
     assert!(work.current().is_none());
-    assert!(session.promoted.is_none());
+    assert!(session.promoted.is_empty());
 }
 
 #[tokio::test]

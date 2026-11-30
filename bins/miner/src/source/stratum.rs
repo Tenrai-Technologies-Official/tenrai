@@ -47,6 +47,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const ENABLE_STANDBY_ID: u64 = 3;
+const MAX_STANDBY_WINDOW: usize = 6;
 const MAX_PENDING: usize = 1_024;
 /// Bridges and pools close a connection above 100 requests a second; blocks go before shares.
 const SHARES_PER_SECOND: usize = 50;
@@ -68,6 +69,7 @@ struct Recent {
     /// The server retires this job after its first block.
     single_block: bool,
     status: JobStatus,
+    notice: Option<JobNotice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,7 +96,7 @@ struct CheckedJob {
 }
 
 struct StandbyJob {
-    replaces: u64,
+    replaces: String,
     notice: JobNotice,
     work: Job,
     received: Instant,
@@ -115,8 +117,9 @@ struct Session<'a> {
     notice: Option<JobNotice>,
     authorized: bool,
     standby_support: StandbySupport,
-    standby: Option<StandbyJob>,
-    promoted: Option<PromotedJob>,
+    standby_window: usize,
+    standby: VecDeque<StandbyJob>,
+    promoted: VecDeque<PromotedJob>,
     /// The last jobs, for late finds.
     recent: VecDeque<Recent>,
     pending: BTreeMap<u64, (usize, bool, u64)>,
@@ -294,8 +297,9 @@ async fn connect(
         notice: None,
         authorized: false,
         standby_support: StandbySupport::Disabled,
-        standby: None,
-        promoted: None,
+        standby_window: 1,
+        standby: VecDeque::new(),
+        promoted: VecDeque::new(),
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
@@ -388,10 +392,7 @@ impl Session<'_> {
                                 return Ok(());
                             }
                             if self.authorized && self.standby_support == StandbySupport::Offered {
-                                wire.send(ClientMessage::Unknown {
-                                    id: json!(ENABLE_STANDBY_ID),
-                                    method: "mining.enable_standby".into(),
-                                }).await?;
+                                wire.enable_standby(ENABLE_STANDBY_ID, self.standby_window).await?;
                                 self.standby_support = StandbySupport::Requested;
                             }
                         }
@@ -437,6 +438,12 @@ impl Session<'_> {
                     let standby_offered = self.prefix.is_none()
                         && self.pool.protocol == Protocol::V1
                         && result.get("standby_v1") == Some(&Value::Bool(true));
+                    let standby_window = result
+                        .get("standby_window")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .clamp(1, MAX_STANDBY_WINDOW as u64)
+                        as usize;
                     let result: SubscribeResult = serde_json::from_value(result)?;
                     let expected = self.pool.protocol.id();
                     ensure!(
@@ -485,6 +492,7 @@ impl Session<'_> {
                     self.chain_id = Some(chain_id);
                     self.prefix = Some(prefix);
                     if standby_offered {
+                        self.standby_window = standby_window;
                         self.standby_support = StandbySupport::Offered;
                     }
                     let protocol = self.pool.protocol.name();
@@ -533,10 +541,9 @@ impl Session<'_> {
             }
             ServerMessage::Notify(notice) => {
                 if self.standby_support == StandbySupport::Enabled
-                    && self.notice.as_ref() == Some(&notice)
-                    && self.recent.back().is_some_and(|job| {
-                        job.id == notice.job_id
-                            && (job.status != JobStatus::Active
+                    && self.recent.iter().rev().any(|job| {
+                        job.notice.as_ref() == Some(&notice)
+                            && (matches!(job.status, JobStatus::Submitted(_))
                                 || self.shared.work.is_current_serial(job.serial))
                     })
                 {
@@ -570,13 +577,10 @@ impl Session<'_> {
         };
         tracing::debug!("share answered: {outcome:?}");
         let accepted = matches!(outcome, Outcome::Accepted { .. });
-        if self
-            .promoted
-            .as_ref()
-            .is_some_and(|job| job.submission == id)
-        {
+        if let Some(position) = self.promoted.iter().position(|job| job.submission == id) {
             if accepted {
-                self.promoted = None;
+                self.promoted.remove(position);
+                self.activate_after_submission();
             } else {
                 self.revoke_standby();
             }
@@ -707,6 +711,7 @@ impl Session<'_> {
             height: notice.registration_height - 1,
             single_block: notice.single_block,
             status: JobStatus::Active,
+            notice: Some(notice.clone()),
         });
         if self.recent.len() > SESSION_JOBS {
             self.recent.pop_front();
@@ -724,28 +729,27 @@ impl Session<'_> {
     }
 
     fn revoke_standby(&mut self) {
-        self.standby = None;
-        let Some(promoted) = self.promoted.take() else {
-            return;
-        };
-        if let Some(job) = self
-            .recent
-            .iter_mut()
-            .find(|job| job.serial == promoted.serial)
-        {
-            job.status = JobStatus::Revoked;
-        }
-        if self.shared.work.is_current_serial(promoted.serial) {
-            self.shared.work.publish(None);
-            self.job_at = None;
-            self.notice = None;
+        self.standby.clear();
+        let latest = self.recent.back().map(|job| job.serial);
+        for promoted in self.promoted.drain(..) {
+            if let Some(job) = self
+                .recent
+                .iter_mut()
+                .find(|job| job.serial == promoted.serial)
+            {
+                job.status = JobStatus::Revoked;
+            }
+            if latest == Some(promoted.serial) {
+                self.shared.work.publish(None);
+                self.job_at = None;
+                self.notice = None;
+            }
         }
     }
 
     fn cache_standby(&mut self, StandbyNotice { replaces, job }: StandbyNotice) {
         if self.standby_support != StandbySupport::Enabled
-            || self.standby.is_some()
-            || self.promoted.is_some()
+            || self.standby.len() >= self.standby_window
             || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
         {
             return;
@@ -758,22 +762,22 @@ impl Session<'_> {
         ) else {
             return;
         };
-        if replaces != active.id
-            || replaces != current.job_id
-            || !current.single_block
+        let parent = self.standby.back().map_or(current, |tail| &tail.notice);
+        if active.id != current.job_id
+            || replaces != parent.job_id
+            || !parent.single_block
             || !job.single_block
             || self.recent.iter().any(|seen| seen.id == job.job_id)
-            || job.registration_height != current.registration_height
-            || job.network != current.network
+            || self
+                .standby
+                .iter()
+                .any(|seen| seen.notice.job_id == job.job_id)
+            || job.registration_height != parent.registration_height
+            || job.network != parent.network
         {
             return;
         }
-        let submission = match active.status {
-            JobStatus::Active if self.shared.work.is_current_serial(active.serial) => None,
-            JobStatus::Submitted(id) if self.pending.contains_key(&id) => Some(id),
-            _ => return,
-        };
-        let (Ok(checked), Ok(previous)) = (self.check_job(&job), self.check_job(current)) else {
+        let (Ok(checked), Ok(previous)) = (self.check_job(&job), self.check_job(parent)) else {
             return;
         };
         if checked.header.work_ref() != previous.header.work_ref()
@@ -796,15 +800,21 @@ impl Session<'_> {
             prefix.clone(),
             tenq.clone(),
         );
-        let serial = active.serial;
-        self.standby = Some(StandbyJob {
-            replaces: serial,
+        self.standby.push_back(StandbyJob {
+            replaces,
             notice: job,
             work,
             received: Instant::now(),
         });
-        if let Some(submission) = submission {
-            self.activate_standby(serial, submission);
+        self.activate_after_submission();
+    }
+
+    fn activate_after_submission(&mut self) {
+        if let Some(job) = self.recent.back()
+            && let JobStatus::Submitted(id) = job.status
+            && self.pending.contains_key(&id)
+        {
+            self.activate_standby(job.serial, id);
         }
     }
 
@@ -822,25 +832,30 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn activate_standby(&mut self, serial: u64, submission: u64) {
-        if self.promoted.is_some()
-            || self
-                .standby
-                .as_ref()
-                .is_none_or(|standby| standby.replaces != serial)
+    fn activate_standby(&mut self, predecessor: u64, submission: u64) {
+        if self.promoted.len() >= self.standby_window
+            || !self.recent.back().is_some_and(|job| {
+                job.serial == predecessor
+                    && job.status == JobStatus::Submitted(submission)
+                    && self
+                        .standby
+                        .front()
+                        .is_some_and(|next| next.replaces == job.id)
+            })
         {
             return;
         }
-        let Some(standby) = self.standby.take() else {
+        let Some(standby) = self.standby.pop_front() else {
             return;
         };
         if standby.received.elapsed() >= JOB_MAX_AGE
             || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
         {
+            self.standby.clear();
             return;
         }
         let serial = self.install_job(standby.notice, standby.work, standby.received);
-        self.promoted = Some(PromotedJob { submission, serial });
+        self.promoted.push_back(PromotedJob { submission, serial });
     }
 
     fn submit(&mut self, solution: Solution) -> Option<ClientMessage> {

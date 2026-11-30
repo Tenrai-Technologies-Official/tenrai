@@ -73,6 +73,19 @@ where
         .context("Stratum write timed out")?
     }
 
+    pub(super) async fn enable_standby(&mut self, id: u64, window: usize) -> Result<()> {
+        let Self::V1(framed) = self else {
+            anyhow::bail!("prepared jobs require Stratum V1");
+        };
+        let params: Vec<_> = (window > 1).then_some(window).into_iter().collect();
+        let line =
+            serde_json::json!({"id": id, "method": "mining.enable_standby", "params": params});
+        timeout(WRITE_TIMEOUT, framed.send(line.to_string()))
+            .await
+            .context("Stratum write timed out")??;
+        Ok(())
+    }
+
     /// `None` once the server closed the connection.
     pub(super) async fn next(&mut self) -> Option<Result<Event>> {
         match self {
