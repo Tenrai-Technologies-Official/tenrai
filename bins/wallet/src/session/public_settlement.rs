@@ -59,31 +59,24 @@ impl Session {
         self.private_journal_poison
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    /// The journal commits closure before the advisory active outbox is rewritten.
     fn finish_public_receipt(
         &mut self,
         sent: &Sent,
         receipt: PublicClosedReceipt,
-    ) -> Result<Option<(Sent, Settlement)>> {
+    ) -> Result<(Sent, Settlement)> {
         let head = tenrai_traidag::FinalizedHead::decode_record(&receipt.head)?;
         receipt.matches(sent)?;
         anyhow::ensure!(
             head.chain_id() == self.chain_id(),
             "closed receipt belongs to another chain"
         );
-        self.reload_private_pending()?;
-        let outcome = match receipt.outcome {
-            ClosedOutcome::Finalized { .. } => Settlement::Finalized,
-            ClosedOutcome::ExpiredUnused => Settlement::Expired,
-            ClosedOutcome::Unknown => Settlement::Unknown,
+        let (outcome, floor) = match receipt.outcome {
+            ClosedOutcome::Finalized { height } => (Settlement::Finalized, height),
+            ClosedOutcome::ExpiredUnused => (Settlement::Expired, 0),
+            ClosedOutcome::Unknown => (Settlement::Unknown, head.height()),
         };
-        let mut next = self.outbox.clone();
-        next.forget(sent.transaction_id);
-        if let Err(error) = next.save(&self.outbox_path) {
-            self.poison_public();
-            return Err(error.into());
-        }
-        self.outbox = next;
+        self.public_spend_floor = self.public_spend_floor.max(floor);
+        self.outbox.forget(sent.transaction_id);
         self.resent.remove(&sent.transaction_id);
         if self
             .public_state
@@ -93,7 +86,7 @@ impl Session {
         {
             self.public_state.registration = None;
         }
-        Ok(Some((sent.clone(), outcome)))
+        Ok((sent.clone(), outcome))
     }
     pub(super) async fn settle_public(
         &mut self,
@@ -135,13 +128,34 @@ impl Session {
             return Ok(Vec::new());
         }
         let mut done = Vec::new();
+        let result = self
+            .settle_public_batch(waiting, operation.is_none(), &conflict_key, &mut done)
+            .await;
+        if !done.is_empty()
+            && let Err(error) = self.outbox.save(&self.outbox_path)
+        {
+            self.poison_public();
+            result?;
+            return Err(error.into());
+        }
+        result?;
+        Ok(done)
+    }
+
+    async fn settle_public_batch(
+        &mut self,
+        waiting: Vec<Sent>,
+        retry: bool,
+        conflict_key: &tenrai_auth::WalletOperationsKey,
+        done: &mut Vec<(Sent, Settlement)>,
+    ) -> Result<()> {
         let mut budget = FinalityPollBudget::default();
         let mut head = None;
         // Coin enumeration can outlast point-proof retention.
         // Use the head as a locator and authenticate its quorum before settlement.
         let info = match tokio::time::timeout(budget.remaining(), self.service.info()).await {
             Ok(Ok(info)) => info,
-            _ => return Ok(done),
+            _ => return Ok(()),
         };
         anyhow::ensure!(
             info.chain_id.hash() == self.chain_id() && info.network == self.info.network,
@@ -160,9 +174,7 @@ impl Session {
             }
             self.public_state.after = Some(sent.transaction_id);
             if let Some(receipt) = self.public_closed(&sent)? {
-                if let Some(closed) = self.finish_public_receipt(&sent, receipt)? {
-                    done.push(closed);
-                }
+                done.push(self.finish_public_receipt(&sent, receipt)?);
                 continue;
             }
             if !self.public_verifier()? {
@@ -190,7 +202,7 @@ impl Session {
                             crate::private_pending::Journal::new(
                                 &self.vault_file,
                                 self.account.account(),
-                                &conflict_key,
+                                conflict_key,
                                 self.private_journal_poison(),
                             )?
                             .record_public_conflict(&conflict)?;
@@ -244,7 +256,7 @@ impl Session {
                                 crate::private_pending::Journal::new(
                                     &self.vault_file,
                                     self.account.account(),
-                                    &conflict_key,
+                                    conflict_key,
                                     self.private_journal_poison(),
                                 )?
                                 .record_public_conflict(&conflict)?;
@@ -290,7 +302,7 @@ impl Session {
             let Some(closure) = closure else {
                 // Preparation may refresh a stale cache before checking the caller's fingerprint.
                 // Background polls can retry here. Explicit recovery submits its own POST.
-                if operation.is_none() {
+                if retry {
                     self.retry_public(&sent, target, &budget).await;
                 }
                 continue;
@@ -308,11 +320,9 @@ impl Session {
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(closed) = self.finish_public_receipt(&sent, receipt)? {
-                done.push(closed);
-            }
+            done.push(self.finish_public_receipt(&sent, receipt)?);
         }
-        Ok(done)
+        Ok(())
     }
     async fn retry_public(&mut self, sent: &Sent, target: u64, budget: &FinalityPollBudget) {
         if sent.kind == crate::refund_watch::KIND

@@ -45,6 +45,79 @@ async fn malformed_or_vanished_plaintext_outbox_cannot_erase_sealed_public_holds
     );
     assert_eq!(harness.posts(), 0);
 }
+
+async fn settlement_batch() -> (Harness, [Sent; 2], Sent) {
+    let basis = Basis::new();
+    let second = basis.sent_with_inputs([point(6), point(7)]);
+    let held = basis.sent_with_inputs([point(8), point(9)]);
+    let proofs = Proofs::new(7, |first| {
+        vec![
+            output(first, 0),
+            output(&second, 0),
+            input(&held, 0),
+            input(&held, 1),
+        ]
+    });
+    let finalized = [proofs.sent.clone(), second];
+    (Harness::new(proofs).await, finalized, held)
+}
+
+#[tokio::test]
+async fn settlement_batch_updates_the_advisory_outbox_and_keeps_unsettled_inputs() {
+    let (harness, finalized, held) = settlement_batch().await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    let mut originals = finalized.to_vec();
+    originals.push(held.clone());
+    session.remember(originals, &operation).unwrap();
+
+    let mut done = session.settle_public(Some(&operation)).await.unwrap();
+    let mut expected = finalized.map(|sent| (sent, Settlement::Finalized));
+    done.sort_by_key(|(sent, _)| sent.transaction_id);
+    expected.sort_by_key(|(sent, _)| sent.transaction_id);
+    assert_eq!(done, expected);
+    assert_eq!(session.public_spend_floor, 4);
+    assert_eq!(
+        Outbox::load(&session.outbox_path).unwrap().ids(),
+        [held.transaction_id].into()
+    );
+
+    let restored = harness.session().await;
+    assert_eq!(restored.public_spend_floor, 4);
+    assert_eq!(restored.waiting().collect::<Vec<_>>(), vec![&held]);
+    assert_eq!(restored.reserved(), held.spends.iter().copied().collect());
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn failed_advisory_batch_save_poisons_the_session_but_preserves_all_certified_closures() {
+    let (harness, finalized, held) = settlement_batch().await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    let mut originals = finalized.to_vec();
+    originals.push(held.clone());
+    session.remember(originals, &operation).unwrap();
+    let mut staging = session.outbox_path.as_os_str().to_owned();
+    staging.push(".tmp");
+    let staging = PathBuf::from(staging);
+    std::fs::create_dir(&staging).unwrap();
+
+    assert!(session.settle_public(Some(&operation)).await.is_err());
+    assert!(session.ensure_private_journal_ready().is_err());
+    assert_eq!(Outbox::load(&session.outbox_path).unwrap().ids().len(), 3);
+    std::fs::remove_dir(&staging).unwrap();
+    drop(session);
+
+    let restored = harness.session().await;
+    for sent in &finalized {
+        let receipt = restored.public_closed(sent).unwrap().unwrap();
+        assert_eq!(receipt.outcome, ClosedOutcome::Finalized { height: 4 });
+    }
+    assert_eq!(restored.public_spend_floor, 4);
+    assert_eq!(restored.waiting().collect::<Vec<_>>(), vec![&held]);
+    assert_eq!(harness.posts(), 0);
+}
+
 #[tokio::test]
 async fn certified_unknown_retains_the_request_identity_and_never_posts_or_replans_its_original() {
     let source = Proofs::new(9, |sent| vec![input(sent, 0)]);
