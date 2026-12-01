@@ -1,7 +1,7 @@
 use super::{
     BodyPruningStoreError, StoreError, TraiDagStore,
     archive_checkpoint::ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
-    availability_history::AvailabilityHistoryRecord,
+    availability_history::{AVAILABILITY_HISTORY_RECORD_PREFIX_BYTES, AvailabilityHistoryRecord},
     retention::AVAILABILITY_HISTORY_FLOOR_KEY,
     schema::{CF_CUT_AVAILABILITY, CF_META, CF_RETENTION, CF_WORK_AVAILABILITY_HISTORY},
 };
@@ -9,7 +9,7 @@ use crate::{
     BodyPruningLimits, CutAvailabilityRecord, CutAvailabilityRecordError,
     CutAvailabilityRecordLimits, RetentionDataKind, RetentionStoreError,
 };
-use rocksdb::WriteBatch;
+use rocksdb::{ReadOptions, WriteBatch};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
@@ -66,10 +66,27 @@ struct HistoryRelease {
 struct RetiredCut {
     height: u64,
     cut_id: Hash384,
-    had_availability_record: bool,
+    availability: Option<Vec<u8>>,
+}
+
+pub(super) struct PreparedAvailabilityRetirement {
+    retired_floor: u64,
+    next_floor: u64,
+    retired: Vec<RetiredCut>,
+    releases: BTreeMap<Hash384, HistoryRelease>,
+    release_bytes: usize,
+    elapsed: Duration,
 }
 
 impl AvailabilityHistoryRetirementApply {
+    fn no_progress(pending: bool) -> Self {
+        Self {
+            retired_cut_records: 0,
+            released_work_records: 0,
+            pending,
+        }
+    }
+
     pub const fn retired_cut_records(self) -> usize {
         self.retired_cut_records
     }
@@ -91,60 +108,53 @@ impl TraiDagStore {
         rules: RuleSchedule,
         limits: BodyPruningLimits,
     ) -> Result<AvailabilityHistoryRetirementApply, AvailabilityHistoryRetirementError> {
+        let Some(prepared) = self.prepare_availability_retirement(genesis, rules, limits)? else {
+            return Ok(AvailabilityHistoryRetirementApply::no_progress(false));
+        };
+        self.apply_prepared_availability_retirement(genesis, prepared)
+    }
+
+    pub(super) fn prepare_availability_retirement(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        limits: BodyPruningLimits,
+    ) -> Result<Option<PreparedAvailabilityRetirement>, AvailabilityHistoryRetirementError> {
         self.step_aside_for_cuts();
-        let guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?;
+        let (finalized, body_floor, retired_floor, view) = {
+            let _guard = self
+                .install_lock
+                .lock()
+                .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?;
+            let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
+            let (body_floor, retired_floor) = self.availability_retirement_floors(&metadata)?;
+            if retired_floor.max(1) >= body_floor {
+                return Ok(None);
+            }
+            (finalized, body_floor, retired_floor, self.read_view())
+        };
+
         let started = Instant::now();
-        let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
-        self.require_snapshot_recovery_proof(&metadata)?;
-
-        let body_floor = self.read_body_history_floor()?;
-        if body_floor
-            > metadata
-                .checkpoint()
-                .floors()
-                .floor(RetentionDataKind::Bodies)
-        {
-            return Err(AvailabilityHistoryRetirementError::Retention(
-                RetentionStoreError::BodyHistoryFloorBeyondCheckpoint,
-            ));
-        }
-        let retired_floor = self.read_availability_history_floor()?;
-        if retired_floor > body_floor {
-            return Err(AvailabilityHistoryRetirementError::FloorBeyondBodyHistory);
-        }
-
-        let first_height = retired_floor.max(1);
-        if first_height >= body_floor {
-            return Ok(AvailabilityHistoryRetirementApply {
-                retired_cut_records: 0,
-                released_work_records: 0,
-                pending: false,
-            });
-        }
-
-        let availability = self.cf(CF_CUT_AVAILABILITY)?;
+        let mut reads = ReadOptions::default();
+        reads.fill_cache(false);
+        view.apply(&mut reads);
         let availability_limits = CutAvailabilityRecordLimits::from_profile(rules.widest())?;
         let mut retired = Vec::with_capacity(limits.maximum_cut_records());
         let mut releases = BTreeMap::<Hash384, HistoryRelease>::new();
         let mut release_count = 0_usize;
         let mut release_bytes = 0_usize;
-        let mut height = first_height;
+        let mut height = retired_floor.max(1);
 
         while height < body_floor && retired.len() < limits.maximum_cut_records() {
-            let source = self.load_finalized_pruning_source(height, finalized)?;
+            let source = self.load_finalized_pruning_source_with(height, finalized, &reads)?;
             let cut_id = source.cut_id();
-            let Some(raw) = self
-                .db
-                .get_cf(&availability, cut_id.as_bytes())
-                .map_err(StoreError::from)?
+            let Some(raw) =
+                self.get_value_uncached(CF_CUT_AVAILABILITY, cut_id.as_bytes(), Some(&view))?
             else {
                 retired.push(RetiredCut {
                     height,
                     cut_id,
-                    had_availability_record: false,
+                    availability: None,
                 });
                 height = height
                     .checked_add(1)
@@ -173,7 +183,11 @@ impl TraiDagStore {
                     continue;
                 }
                 let bytes = self
-                    .get_value(CF_WORK_AVAILABILITY_HISTORY, block_id.as_bytes())?
+                    .get_value_uncached(
+                        CF_WORK_AVAILABILITY_HISTORY,
+                        block_id.as_bytes(),
+                        Some(&view),
+                    )?
                     .ok_or(AvailabilityHistoryRetirementError::WorkHistoryMissing)?;
                 AvailabilityHistoryRecord::validate_encoded(
                     *block_id,
@@ -219,35 +233,85 @@ impl TraiDagStore {
             retired.push(RetiredCut {
                 height,
                 cut_id,
-                had_availability_record: true,
+                availability: Some(raw),
             });
             height = height
                 .checked_add(1)
                 .ok_or(AvailabilityHistoryRetirementError::ProgressOverflow)?;
         }
 
-        let Some(last) = retired.last() else {
-            return Ok(AvailabilityHistoryRetirementApply {
-                retired_cut_records: 0,
-                released_work_records: 0,
-                pending: true,
-            });
-        };
-        let next_floor = last
-            .height
-            .checked_add(1)
-            .ok_or(AvailabilityHistoryRetirementError::ProgressOverflow)?;
+        Ok(Some(PreparedAvailabilityRetirement {
+            retired_floor,
+            next_floor: height,
+            retired,
+            releases,
+            release_bytes,
+            elapsed: started.elapsed(),
+        }))
+    }
 
+    pub(super) fn apply_prepared_availability_retirement(
+        &self,
+        genesis: GenesisDescriptor,
+        prepared: PreparedAvailabilityRetirement,
+    ) -> Result<AvailabilityHistoryRetirementApply, AvailabilityHistoryRetirementError> {
+        self.step_aside_for_cuts();
+        let guard = self
+            .install_lock
+            .lock()
+            .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?;
+        let started = Instant::now();
+        let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
+        let (body_floor, retired_floor) = self.availability_retirement_floors(&metadata)?;
+        let deferred =
+            AvailabilityHistoryRetirementApply::no_progress(retired_floor.max(1) < body_floor);
+        if retired_floor != prepared.retired_floor || prepared.next_floor > body_floor {
+            return Ok(deferred);
+        }
+        let heights = prepared
+            .retired
+            .iter()
+            .map(|cut| cut.height.to_be_bytes())
+            .collect::<Vec<_>>();
+        let height_keys = heights
+            .iter()
+            .map(|height| height.as_slice())
+            .collect::<Vec<_>>();
+        let cut_keys = prepared
+            .retired
+            .iter()
+            .map(|cut| cut.cut_id.as_bytes().as_slice())
+            .collect::<Vec<_>>();
+        let indexed = self.get_values(super::schema::CF_CUT_HEIGHT, &height_keys)?;
+        let availability = self.get_values(CF_CUT_AVAILABILITY, &cut_keys)?;
+        for ((cut, indexed), current) in prepared.retired.iter().zip(indexed).zip(availability) {
+            if indexed.as_deref() != Some(cut.cut_id.as_bytes()) || current != cut.availability {
+                return Ok(deferred);
+            }
+        }
+        let work_keys = prepared
+            .releases
+            .keys()
+            .map(|id| id.as_bytes().as_slice())
+            .collect::<Vec<_>>();
+        let current = self.get_values(CF_WORK_AVAILABILITY_HISTORY, &work_keys)?;
+        let availability = self.cf(CF_CUT_AVAILABILITY)?;
         let retention = self.cf(CF_RETENTION)?;
         let mut batch = WriteBatch::default();
-        for cut in &retired {
-            if cut.had_availability_record {
+        for cut in &prepared.retired {
+            if cut.availability.is_some() {
                 batch.delete_cf(&availability, cut.cut_id.as_bytes());
             }
         }
-        for (block_id, release) in &releases {
+        // A newer cut may have added a reference while the batch was prepared.
+        for ((block_id, release), current) in prepared.releases.iter().zip(current) {
+            let current = current.ok_or(AvailabilityHistoryRetirementError::WorkHistoryMissing)?;
+            let prefix = AVAILABILITY_HISTORY_RECORD_PREFIX_BYTES;
+            if current.get(prefix..) != release.bytes.get(prefix..) {
+                return Ok(deferred);
+            }
             match AvailabilityHistoryRecord::release_encoded(
-                &release.bytes,
+                &current,
                 release.references_to_release,
             )
             .map_err(|_| AvailabilityHistoryRetirementError::WorkHistoryInvalid)?
@@ -266,7 +330,7 @@ impl TraiDagStore {
         batch.put_cf(
             &retention,
             AVAILABILITY_HISTORY_FLOOR_KEY,
-            next_floor.to_be_bytes(),
+            prepared.next_floor.to_be_bytes(),
         );
         batch.delete_cf(&self.cf(CF_META)?, ARCHIVE_VERIFICATION_CHECKPOINT_KEY);
         let prepare = started.elapsed();
@@ -276,9 +340,10 @@ impl TraiDagStore {
         if elapsed >= Duration::from_millis(250) {
             tracing::warn!(
                 height = finalized.height(),
-                cut_records = retired.len(),
-                work_records = releases.len(),
-                bytes = release_bytes,
+                cut_records = prepared.retired.len(),
+                work_records = prepared.releases.len(),
+                bytes = prepared.release_bytes,
+                projection_ms = prepared.elapsed.as_millis(),
                 prepare_ms = prepare.as_millis(),
                 write_ms = elapsed.saturating_sub(prepare).as_millis(),
                 "availability history retirement batch was slow"
@@ -286,10 +351,33 @@ impl TraiDagStore {
         }
 
         Ok(AvailabilityHistoryRetirementApply {
-            retired_cut_records: retired.len(),
-            released_work_records: releases.len(),
-            pending: next_floor < body_floor,
+            retired_cut_records: prepared.retired.len(),
+            released_work_records: prepared.releases.len(),
+            pending: prepared.next_floor < body_floor,
         })
+    }
+
+    fn availability_retirement_floors(
+        &self,
+        metadata: &super::retention::RetentionMetadata,
+    ) -> Result<(u64, u64), AvailabilityHistoryRetirementError> {
+        self.require_snapshot_recovery_proof(metadata)?;
+        let body_floor = self.read_body_history_floor()?;
+        if body_floor
+            > metadata
+                .checkpoint()
+                .floors()
+                .floor(RetentionDataKind::Bodies)
+        {
+            return Err(AvailabilityHistoryRetirementError::Retention(
+                RetentionStoreError::BodyHistoryFloorBeyondCheckpoint,
+            ));
+        }
+        let retired_floor = self.read_availability_history_floor()?;
+        if retired_floor > body_floor {
+            return Err(AvailabilityHistoryRetirementError::FloorBeyondBodyHistory);
+        }
+        Ok((body_floor, retired_floor))
     }
 
     pub(super) fn read_availability_history_floor(

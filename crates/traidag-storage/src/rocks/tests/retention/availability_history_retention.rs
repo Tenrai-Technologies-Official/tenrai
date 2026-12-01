@@ -350,6 +350,81 @@ fn retirement_releases_shared_history_once_per_cut_and_survives_restart() {
 }
 
 #[test]
+fn retirement_keeps_references_added_after_preparation() {
+    let (path, store, genesis, profile) = prepared_store("availability-history-new-reference");
+    let work = available_work(profile);
+    let id = work.block_id();
+    let source = source(genesis, 99);
+    persist_source(&store, &source);
+    put_availability_record(&store, &source, &[id]);
+    put_history(&store, &work, 1);
+    set_retirement_floor(&store, 99);
+
+    let prepared = store
+        .prepare_availability_retirement(
+            genesis,
+            profile.into(),
+            BodyPruningLimits::new(1, 4).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    put_history(&store, &work, 2);
+
+    let applied = store
+        .apply_prepared_availability_retirement(genesis, prepared)
+        .unwrap();
+    assert_eq!(applied.retired_cut_records(), 1);
+    assert_eq!(applied.released_work_records(), 1);
+    assert!(!applied.pending());
+    assert_eq!(history_references(&store, id), Some(1));
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn overlapping_retirement_batches_do_not_release_the_same_reference_twice() {
+    let (path, store, genesis, profile) = prepared_store("availability-history-overlapping");
+    let work = available_work(profile);
+    let id = work.block_id();
+    for height in [98, 99] {
+        let source = source(genesis, height);
+        persist_source(&store, &source);
+        put_availability_record(&store, &source, &[id]);
+    }
+    put_history(&store, &work, 2);
+    set_retirement_floor(&store, 98);
+
+    let limits = BodyPruningLimits::new(1, 4).unwrap();
+    let first = store
+        .prepare_availability_retirement(genesis, profile.into(), limits)
+        .unwrap()
+        .unwrap();
+    let stale = store
+        .prepare_availability_retirement(genesis, profile.into(), limits)
+        .unwrap()
+        .unwrap();
+    let applied = store
+        .apply_prepared_availability_retirement(genesis, first)
+        .unwrap();
+    assert_eq!(applied.retired_cut_records(), 1);
+    let skipped = store
+        .apply_prepared_availability_retirement(genesis, stale)
+        .unwrap();
+    assert_eq!(skipped.retired_cut_records(), 0);
+    assert_eq!(skipped.released_work_records(), 0);
+    assert!(skipped.pending());
+    assert_eq!(history_references(&store, id), Some(1));
+
+    let applied = store
+        .retire_availability_history(genesis, profile.into(), limits)
+        .unwrap();
+    assert_eq!(applied.retired_cut_records(), 1);
+    assert_eq!(history_references(&store, id), None);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn missing_replay_work_does_not_advance_retirement_progress() {
     let (path, store, genesis, profile) = prepared_store("availability-history-missing-work");
     let source = source(genesis, 99);

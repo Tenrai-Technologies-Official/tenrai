@@ -519,13 +519,22 @@ impl TraiDagStore {
         height: u64,
         finalized: DecodedFinalizedHeadRecord,
     ) -> Result<FinalizedCutExecution, BodyPruningStoreError> {
+        self.load_finalized_pruning_source_with(height, finalized, &ReadOptions::default())
+    }
+
+    pub(super) fn load_finalized_pruning_source_with(
+        &self,
+        height: u64,
+        finalized: DecodedFinalizedHeadRecord,
+        reads: &ReadOptions,
+    ) -> Result<FinalizedCutExecution, BodyPruningStoreError> {
         let height_index = self.cf(CF_CUT_HEIGHT)?;
         let cuts = self.cf(CF_CUT)?;
         let finality = self.cf(CF_VERIFIED_FINALITY)?;
         let executions = self.cf(CF_CUT_EXECUTION)?;
         let indexed = self
             .db
-            .get_cf(&height_index, height.to_be_bytes())
+            .get_cf_opt(&height_index, height.to_be_bytes(), reads)
             .map_err(StoreError::from)?
             .ok_or(BodyPruningStoreError::SourceHeightMissing)?;
         let cut_id = indexed
@@ -535,7 +544,7 @@ impl TraiDagStore {
             .map_err(|_| BodyPruningStoreError::SourceHeightMismatch)?;
         let raw_cut = self
             .db
-            .get_cf(&cuts, cut_id.as_bytes())
+            .get_cf_opt(&cuts, cut_id.as_bytes(), reads)
             .map_err(StoreError::from)?
             .ok_or(BodyPruningStoreError::SourceCutMissing)?;
         let commitment = raw_cut
@@ -556,7 +565,7 @@ impl TraiDagStore {
 
         let source_head = self
             .db
-            .get_cf(&finality, cut_id.as_bytes())
+            .get_cf_opt(&finality, cut_id.as_bytes(), reads)
             .map_err(StoreError::from)?
             .ok_or(BodyPruningStoreError::SourceFinalityMissing)?;
         let source_head = FinalizedHead::decode_record(&source_head)
@@ -573,7 +582,7 @@ impl TraiDagStore {
 
         let execution = self
             .db
-            .get_cf(&executions, cut_id.as_bytes())
+            .get_cf_opt(&executions, cut_id.as_bytes(), reads)
             .map_err(StoreError::from)?
             .ok_or(BodyPruningStoreError::SourceExecutionMissing)?;
         let execution = CutExecutionRecord::decode(&execution, MAX_CUT_EXECUTION_WORK_IDS)?;
