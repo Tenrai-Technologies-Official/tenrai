@@ -58,6 +58,7 @@ fn session<'a>(
         standby_window: 1,
         standby: VecDeque::new(),
         promoted: VecDeque::new(),
+        held: VecDeque::new(),
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
@@ -366,6 +367,9 @@ async fn a_standby_arriving_after_the_submission_starts_before_the_receipt() {
 
 #[tokio::test]
 async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations() {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{Framed, LinesCodec};
+
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
@@ -390,8 +394,9 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     session.cache_standby(third);
     assert_eq!(session.standby.len(), 2);
 
-    let (client, _peer) = tokio::io::duplex(4096);
+    let (client, peer) = tokio::io::duplex(4096);
     let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
     for _ in 0..2 {
         let active = work.current().unwrap();
         session
@@ -402,16 +407,32 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     let latest = work.current().unwrap();
     assert_eq!(latest.id, third_id);
     assert_eq!(session.promoted.len(), 2);
+    let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(submitted["params"][1], single_notice().job_id);
+    assert!(
+        timeout(Duration::from_millis(20), peer.next())
+            .await
+            .is_err()
+    );
 
     let first_submission = ENABLE_STANDBY_ID + 1;
     session
         .handle(ServerMessage::reply(json!(first_submission), json!(true)))
         .await
         .unwrap();
+    assert!(
+        timeout(Duration::from_millis(20), peer.next())
+            .await
+            .is_err()
+    );
     session
         .handle(ServerMessage::Notify(second_job))
         .await
         .unwrap();
+    session.flush_confirmed(&mut wire).await.unwrap();
+    let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(submitted["id"], first_submission + 1);
+    assert_eq!(submitted["params"][1], "cd".repeat(48));
     assert!(work.is_current(&latest));
 
     session
@@ -424,6 +445,59 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     assert!(work.current().is_none());
     assert!(session.promoted.is_empty());
     assert!(session.submit(latest.solution(0, 0, 0, [0; 32])).is_none());
+}
+
+#[tokio::test]
+async fn a_new_job_discards_held_finds_even_after_the_predecessor_was_accepted() {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    session
+        .handle(ServerMessage::Notify(single_notice()))
+        .await
+        .unwrap();
+    session.cache_standby(standby_notice());
+
+    let (client, peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+    let active = work.current().unwrap();
+    session
+        .send_solution(&mut wire, active.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    let sent: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    let pending = work.current().unwrap();
+    session
+        .send_solution(&mut wire, pending.solution(0, 0, 0, [0xff; 32]))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::reply(sent["id"].clone(), json!(true)))
+        .await
+        .unwrap();
+    session.flush_confirmed(&mut wire).await.unwrap();
+    assert_eq!(session.held.len(), 1);
+
+    let mut replacement = standby_notice().job;
+    replacement.job_id = "ef".repeat(48);
+    session
+        .handle(ServerMessage::Notify(replacement.clone()))
+        .await
+        .unwrap();
+    session.flush_confirmed(&mut wire).await.unwrap();
+    assert!(session.held.is_empty());
+    assert_eq!(work.current().unwrap().id, replacement.job_id);
+    assert!(
+        timeout(Duration::from_millis(20), peer.next())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

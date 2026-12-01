@@ -48,6 +48,7 @@ const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const ENABLE_STANDBY_ID: u64 = 3;
 const MAX_STANDBY_WINDOW: usize = 6;
+const MAX_STANDBY_FINDS: usize = 64;
 const MAX_PENDING: usize = 1_024;
 /// Bridges and pools close a connection above 100 requests a second; blocks go before shares.
 const SHARES_PER_SECOND: usize = 50;
@@ -75,6 +76,7 @@ struct Recent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobStatus {
     Active,
+    QueuedBlock,
     Submitted(u64),
     Revoked,
 }
@@ -103,7 +105,7 @@ struct StandbyJob {
 }
 
 struct PromotedJob {
-    submission: u64,
+    predecessor: u64,
     serial: u64,
 }
 
@@ -120,6 +122,7 @@ struct Session<'a> {
     standby_window: usize,
     standby: VecDeque<StandbyJob>,
     promoted: VecDeque<PromotedJob>,
+    held: VecDeque<Solution>,
     /// The last jobs, for late finds.
     recent: VecDeque<Recent>,
     pending: BTreeMap<u64, (usize, bool, u64)>,
@@ -300,6 +303,7 @@ async fn connect(
         standby_window: 1,
         standby: VecDeque::new(),
         promoted: VecDeque::new(),
+        held: VecDeque::new(),
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
@@ -391,6 +395,7 @@ impl Session<'_> {
                             if self.handle(message).await? && once {
                                 return Ok(());
                             }
+                            self.flush_confirmed(&mut wire).await?;
                             if self.authorized && self.standby_support == StandbySupport::Offered {
                                 wire.enable_standby(ENABLE_STANDBY_ID, self.standby_window).await?;
                                 self.standby_support = StandbySupport::Requested;
@@ -541,12 +546,15 @@ impl Session<'_> {
             }
             ServerMessage::Notify(notice) => {
                 if self.standby_support == StandbySupport::Enabled
-                    && self.recent.iter().rev().any(|job| {
+                    && let Some(job) = self.recent.iter().rev().find(|job| {
                         job.notice.as_ref() == Some(&notice)
-                            && (matches!(job.status, JobStatus::Submitted(_))
-                                || self.shared.work.is_current_serial(job.serial))
+                            && (matches!(
+                                job.status,
+                                JobStatus::QueuedBlock | JobStatus::Submitted(_)
+                            ) || self.shared.work.is_current_serial(job.serial))
                     })
                 {
+                    self.promoted.retain(|pending| pending.serial != job.serial);
                     return Ok(false);
                 }
                 self.revoke_standby();
@@ -577,13 +585,14 @@ impl Session<'_> {
         };
         tracing::debug!("share answered: {outcome:?}");
         let accepted = matches!(outcome, Outcome::Accepted { .. });
-        if let Some(position) = self.promoted.iter().position(|job| job.submission == id) {
-            if accepted {
-                self.promoted.remove(position);
-                self.activate_after_submission();
-            } else {
-                self.revoke_standby();
-            }
+        if !accepted
+            && self.promoted.iter().any(|pending| {
+                self.recent.iter().any(|job| {
+                    job.serial == pending.predecessor && job.status == JobStatus::Submitted(id)
+                })
+            })
+        {
+            self.revoke_standby();
         }
         self.shared.stats.record(device, block, outcome);
         accepted
@@ -730,6 +739,7 @@ impl Session<'_> {
 
     fn revoke_standby(&mut self) {
         self.standby.clear();
+        self.held.clear();
         let latest = self.recent.back().map(|job| job.serial);
         for promoted in self.promoted.drain(..) {
             if let Some(job) = self
@@ -806,37 +816,95 @@ impl Session<'_> {
             work,
             received: Instant::now(),
         });
-        self.activate_after_submission();
+        if let Some(job) = self.recent.back()
+            && (job.status == JobStatus::QueuedBlock
+                || matches!(job.status, JobStatus::Submitted(id) if self.pending.contains_key(&id)))
+        {
+            self.activate_standby(job.serial);
+        }
     }
 
-    fn activate_after_submission(&mut self) {
-        if let Some(job) = self.recent.back()
-            && let JobStatus::Submitted(id) = job.status
-            && self.pending.contains_key(&id)
-        {
-            self.activate_standby(job.serial, id);
+    fn hold_find(&mut self, solution: Solution) {
+        let Some(job) = self.recent.iter_mut().find(|job| {
+            job.serial == solution.serial
+                && job.id == solution.job_id
+                && job.status == JobStatus::Active
+        }) else {
+            return;
+        };
+        if !solution.block || !job.single_block {
+            if self.held.len() < MAX_STANDBY_FINDS {
+                self.held.push_back(solution);
+            }
+            return;
         }
+        let serial = solution.serial;
+        self.held.retain(|find| find.serial != serial);
+        if self.held.len() == MAX_STANDBY_FINDS {
+            let Some(index) = self.held.iter().rposition(|find| !find.block) else {
+                return;
+            };
+            self.held.remove(index);
+        }
+        self.held.push_front(solution);
+        job.status = JobStatus::QueuedBlock;
+        if self.shared.work.is_current_serial(serial) {
+            self.shared.work.publish(None);
+        }
+        self.activate_standby(serial);
+    }
+
+    async fn flush_confirmed<S>(&mut self, wire: &mut Wire<S>) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        while let Some(index) = self
+            .held
+            .iter()
+            .position(|find| !self.promoted.iter().any(|job| job.serial == find.serial))
+        {
+            let solution = self.held.remove(index).expect("located a confirmed find");
+            if solution.block
+                && let Some(job) = self
+                    .recent
+                    .iter_mut()
+                    .find(|job| job.serial == solution.serial)
+                && job.status == JobStatus::QueuedBlock
+            {
+                job.status = JobStatus::Active;
+            }
+            self.send_solution(wire, solution).await?;
+        }
+        Ok(())
     }
 
     async fn send_solution<S>(&mut self, wire: &mut Wire<S>, solution: Solution) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if self
+            .promoted
+            .iter()
+            .any(|job| job.serial == solution.serial)
+        {
+            self.hold_find(solution);
+            return Ok(());
+        }
         let block = solution.block.then_some(solution.serial);
         if let Some(message) = self.submit(solution) {
             wire.send(message).await?;
             if let Some(serial) = block {
-                self.activate_standby(serial, self.next_id - 1);
+                self.activate_standby(serial);
             }
         }
         Ok(())
     }
 
-    fn activate_standby(&mut self, predecessor: u64, submission: u64) {
+    fn activate_standby(&mut self, predecessor: u64) {
         if self.promoted.len() >= self.standby_window
             || !self.recent.back().is_some_and(|job| {
                 job.serial == predecessor
-                    && job.status == JobStatus::Submitted(submission)
+                    && matches!(job.status, JobStatus::QueuedBlock | JobStatus::Submitted(_))
                     && self
                         .standby
                         .front()
@@ -855,7 +923,10 @@ impl Session<'_> {
             return;
         }
         let serial = self.install_job(standby.notice, standby.work, standby.received);
-        self.promoted.push_back(PromotedJob { submission, serial });
+        self.promoted.push_back(PromotedJob {
+            predecessor,
+            serial,
+        });
     }
 
     fn submit(&mut self, solution: Solution) -> Option<ClientMessage> {
