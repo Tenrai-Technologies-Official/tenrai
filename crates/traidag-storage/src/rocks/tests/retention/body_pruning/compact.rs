@@ -1,6 +1,6 @@
 use super::*;
 use crate::RetainedWork;
-use crate::rocks::compact_history::COMPACT_HISTORY_FLOOR_KEY;
+use crate::rocks::compact_history::{COMPACT_HISTORY_FLOOR_KEY, CompactHistoryError};
 use std::collections::BTreeSet;
 use tenrai_primitives::SpendLock;
 use tenrai_traidag::{CutCandidate, ParentSet, RuleSchedule, WorkBody, WorkHeader};
@@ -60,12 +60,21 @@ fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
     let metadata = store.load_retention_metadata(genesis).unwrap().unwrap();
     store.record_retention_recovery_proof(&metadata).unwrap();
     assert!(source.source.height() < store.compact_retention_target(genesis).unwrap());
+    let retry = store.prepare_body_pruning_history(&plan, rules());
+    assert!(retry.is_ok());
     store
         .apply_body_pruning_with_history(genesis, &plan, rules())
         .unwrap();
     assert!(!has_body(&store, id));
     assert!(store.retained_work(rules(), id).unwrap().is_none());
     assert!(store.compact_work(rules(), id).unwrap().is_some());
+    assert_eq!(
+        store
+            .apply_prepared_body_pruning(genesis, &plan, retry)
+            .unwrap()
+            .applied_work_bodies(),
+        0
+    );
     assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
     assert!(
         store
@@ -89,6 +98,90 @@ fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
         0
     );
     drop(reopened);
+    remove_test_directory(path);
+}
+
+#[test]
+fn prepared_pruning_rejects_a_changed_work_body() {
+    let path = test_directory("compact-pruning-stale-work");
+    let (store, genesis, finalized, checkpoint) = prepared_pruning_store(&path);
+    let id = canonical_work(&store, 1);
+    let source = source(genesis, 99, vec![id]);
+    persist_source(&store, &source);
+    let plan = plan(&store, finalized, checkpoint, &source);
+    let metadata = store.load_retention_metadata(genesis).unwrap().unwrap();
+    store.record_retention_recovery_proof(&metadata).unwrap();
+
+    let prepared = store.prepare_body_pruning_history(&plan, rules());
+    assert!(prepared.is_ok());
+    put_body(&store, id);
+    assert!(matches!(
+        store.apply_prepared_body_pruning(genesis, &plan, prepared),
+        Err(BodyPruningStoreError::Compact(
+            CompactHistoryError::SourceChanged
+        ))
+    ));
+    assert_eq!(
+        store
+            .get_value(schema::CF_WORK_BODY, id.as_bytes())
+            .unwrap(),
+        Some(b"body".to_vec())
+    );
+    assert!(store.compact_work(rules(), id).unwrap().is_none());
+    assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 0);
+    assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+    assert_eq!(store.load_body_pruning_cursor(genesis).unwrap(), None);
+
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn prepared_compact_pruning_commits_after_the_finalized_head_advances() {
+    let path = test_directory("compact-pruning-successor");
+    let (store, genesis, finalized, checkpoint) = prepared_pruning_store(&path);
+    let id = canonical_work(&store, 1);
+    let source = source(genesis, 99, vec![id]);
+    persist_source(&store, &source);
+    let plan = plan(&store, finalized, checkpoint, &source);
+    let metadata = store.load_retention_metadata(genesis).unwrap().unwrap();
+    store.record_retention_recovery_proof(&metadata).unwrap();
+
+    let prepared = store.prepare_body_pruning_history(&plan, rules());
+    assert!(prepared.is_ok());
+    let successor_height = finalized.height() + 1;
+    let successor = consistent_source(genesis, successor_height, finalized.cut_id());
+    persist_source(&store, &successor);
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        &store.cf(schema::CF_CUT_STATE).unwrap(),
+        successor.cut.id().as_bytes(),
+        state_at(genesis, successor_height).encode(),
+    );
+    batch.put_cf(
+        &store.cf(schema::CF_META).unwrap(),
+        FINALIZED_HEAD_KEY,
+        successor.finalized.encode(),
+    );
+    store.write_sync(batch).unwrap();
+
+    let applied = store
+        .apply_prepared_body_pruning(genesis, &plan, prepared)
+        .unwrap();
+    assert_eq!(applied.applied_work_bodies(), 1);
+    assert!(!has_body(&store, id));
+    assert!(store.compact_work(rules(), id).unwrap().is_some());
+    assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 100);
+    assert_eq!(
+        store.load_body_pruning_cursor(genesis).unwrap(),
+        plan.resume_after()
+    );
+    assert_eq!(
+        store.require_retention_genesis(genesis).unwrap(),
+        successor.finalized
+    );
+
+    drop(store);
     remove_test_directory(path);
 }
 
@@ -247,17 +340,24 @@ fn recent_executed_and_queued_work_stay_but_abandoned_work_is_reclaimed() {
     remove_test_directory(path);
 }
 
-fn consistent_source(genesis: GenesisDescriptor, height: u64) -> SourceFixture {
+fn consistent_source(genesis: GenesisDescriptor, height: u64, previous: Hash384) -> SourceFixture {
     let original = source(genesis, height, vec![hash(height as u8)]);
     let old = original.cut;
     let state = state_at(genesis, height);
+    let work_ids = original.execution.work_ids().to_vec();
+    let execution_id = ExecutionSet::new(work_ids.clone()).unwrap().execution_id(
+        old.chain_id(),
+        old.protocol_version(),
+        height,
+        previous,
+    );
     let cut = CutCommitment::new(
         old.chain_id(),
         old.protocol_version(),
         height,
         height,
-        old.previous_cut_id(),
-        old.execution_id(),
+        previous,
+        execution_id,
         old.registration_root(),
         state.root(),
         old.validator_set_id(),
@@ -271,13 +371,8 @@ fn consistent_source(genesis: GenesisDescriptor, height: u64) -> SourceFixture {
         &FinalizedHead::from_candidate(CutCandidate::new(cut, state).unwrap()).encode(),
     )
     .unwrap();
-    let execution = CutExecutionRecord::from_finalized_cut(
-        finalized,
-        cut,
-        original.execution.work_ids().to_vec(),
-        MAX_WORK_IDS,
-    )
-    .unwrap();
+    let execution =
+        CutExecutionRecord::from_finalized_cut(finalized, cut, work_ids, MAX_WORK_IDS).unwrap();
     let source =
         FinalizedCutExecution::verify(execution.clone(), finalized, cut, MAX_WORK_IDS).unwrap();
     SourceFixture {
@@ -294,7 +389,7 @@ fn bounded_execution_index_backfill_resumes_after_restart() {
     let genesis = genesis();
     let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
     for height in 1..=5 {
-        let source = consistent_source(genesis, height);
+        let source = consistent_source(genesis, height, hash(71));
         persist_source(&store, &source);
         let mut batch = WriteBatch::default();
         batch.put_cf(

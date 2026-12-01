@@ -2,7 +2,7 @@ use super::{RetentionStoreError, StoreError, TraiDagStore, schema};
 use crate::{
     CompactWork, CompactWorkError, RETAINED_HEADER_BYTES, RetainedWork, RetainedWorkError,
 };
-use rocksdb::WriteBatch;
+use rocksdb::{ReadOptions, WriteBatch};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{GenesisDescriptor, RuleSchedule, WORK_HEADER_BYTES, WorkHeader};
 use thiserror::Error;
@@ -15,6 +15,12 @@ pub(in crate::rocks) use work_execution_index::{
 
 pub(super) const COMPACT_HISTORY_FLOOR_KEY: &[u8] = b"retention/compact-history-floor/v1";
 
+pub(super) struct CompactWorkSource {
+    id: Hash384,
+    header: Vec<u8>,
+    body: Vec<u8>,
+}
+
 #[derive(Debug, Error)]
 pub enum CompactHistoryError {
     #[error(transparent)]
@@ -25,6 +31,8 @@ pub enum CompactHistoryError {
     Projection(#[from] CompactWorkError),
     #[error("a finalized work block is missing its canonical source")]
     MissingSource,
+    #[error("a finalized work block's canonical source changed during pruning")]
+    SourceChanged,
 }
 
 impl TraiDagStore {
@@ -53,21 +61,57 @@ impl TraiDagStore {
         batch: &mut WriteBatch,
         rules: RuleSchedule,
         id: Hash384,
-    ) -> Result<(), CompactHistoryError> {
+        reads: &ReadOptions,
+    ) -> Result<CompactWorkSource, CompactHistoryError> {
+        let key = id.as_bytes();
+        let raw_header = self
+            .db
+            .get_cf_opt(&self.cf(schema::CF_WORK_HEADER)?, key, reads)
+            .map_err(StoreError::from)?
+            .ok_or(CompactHistoryError::MissingSource)?;
+        let raw_body = self
+            .db
+            .get_cf_opt(&self.cf(schema::CF_WORK_BODY)?, key, reads)
+            .map_err(StoreError::from)?
+            .ok_or(CompactHistoryError::MissingSource)?;
         let header = self
-            .get_value(schema::CF_WORK_HEADER, id.as_bytes())?
+            .unmask_value(schema::CF_WORK_HEADER, key, Some(raw_header.clone()))?
             .ok_or(CompactHistoryError::MissingSource)?;
         let body = self
-            .get_value(schema::CF_WORK_BODY, id.as_bytes())?
+            .unmask_value(schema::CF_WORK_BODY, key, Some(raw_body.clone()))?
             .ok_or(CompactHistoryError::MissingSource)?;
         let (_, body, height) = RetainedWork::decode(id, &header, &body, rules)?;
         let compact = CompactWork::from_validated(&body, rules, height)?;
-        self.put_value(
-            batch,
-            schema::CF_COMPACT_WORK,
-            id.as_bytes(),
-            &compact.encode(),
-        )?;
+        self.put_value(batch, schema::CF_COMPACT_WORK, key, &compact.encode())?;
+        Ok(CompactWorkSource {
+            id,
+            header: raw_header,
+            body: raw_body,
+        })
+    }
+
+    /// The caller holds the install lock until the prepared batch is committed.
+    pub(super) fn verify_compact_work_sources(
+        &self,
+        sources: &[CompactWorkSource],
+    ) -> Result<(), CompactHistoryError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<_> = sources.iter().map(|source| source.id.as_bytes()).collect();
+        let headers = self
+            .db
+            .batched_multi_get_cf(&self.cf(schema::CF_WORK_HEADER)?, &keys, false);
+        let bodies = self
+            .db
+            .batched_multi_get_cf(&self.cf(schema::CF_WORK_BODY)?, &keys, false);
+        for ((source, header), body) in sources.iter().zip(headers).zip(bodies) {
+            if header.map_err(StoreError::from)?.as_deref() != Some(source.header.as_slice())
+                || body.map_err(StoreError::from)?.as_deref() != Some(source.body.as_slice())
+            {
+                return Err(CompactHistoryError::SourceChanged);
+            }
+        }
         Ok(())
     }
 
@@ -85,15 +129,26 @@ impl TraiDagStore {
     }
 
     pub(super) fn read_compact_history_floor(&self) -> Result<u64, RetentionStoreError> {
+        self.read_compact_history_floor_with(&ReadOptions::default())
+    }
+
+    pub(super) fn read_compact_history_floor_with(
+        &self,
+        reads: &ReadOptions,
+    ) -> Result<u64, RetentionStoreError> {
         self.db
-            .get_cf(&self.cf(schema::CF_RETENTION)?, COMPACT_HISTORY_FLOOR_KEY)
+            .get_cf_opt(
+                &self.cf(schema::CF_RETENTION)?,
+                COMPACT_HISTORY_FLOOR_KEY,
+                reads,
+            )
             .map_err(StoreError::from)?
             .map(|raw| {
                 <[u8; 8]>::try_from(raw.as_ref())
                     .map(u64::from_be_bytes)
                     .map_err(|_| StoreError::Corrupt.into())
             })
-            .unwrap_or_else(|| self.read_body_history_floor())
+            .unwrap_or_else(|| self.read_body_history_floor_with(reads))
     }
 
     pub(super) fn stage_initial_compact_history_floor(

@@ -290,12 +290,13 @@ impl TraiDagStore {
                 retired.pending() || summaries.pending() || items || history,
             ));
         };
+        let prepared = self.prepare_body_pruning_history(&plan, rules);
         if !admitted() {
             return Ok(RetentionMaintenanceOutcome::deferred_outcome(
                 checkpoint_updated,
             ));
         }
-        let applied = self.apply_body_pruning_with_history(genesis, &plan, rules)?;
+        let applied = self.apply_prepared_body_pruning(genesis, &plan, prepared)?;
         Ok(RetentionMaintenanceOutcome::complete(
             checkpoint_updated,
             applied.applied_work_bodies(),
@@ -380,10 +381,11 @@ impl TraiDagStore {
                 retired.pending() || summaries.pending() || items || history,
             ));
         };
+        let prepared = self.prepare_body_pruning_history(&plan, rules);
         if !admitted() {
             return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
         }
-        let applied = self.apply_body_pruning_with_history(genesis, &plan, rules)?;
+        let applied = self.apply_prepared_body_pruning(genesis, &plan, prepared)?;
         Ok(RetentionMaintenanceOutcome::complete(
             false,
             applied.applied_work_bodies(),

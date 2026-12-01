@@ -29,8 +29,9 @@ const RETENTION_CONTINUATION_RECORDS: u32 = 1 << 23;
 const RETENTION_CONTINUATION_BYTES: u64 = 1024 * MEBIBYTE as u64;
 // A manifest takes up to 110 MiB.
 const PACKAGE_BYTES: u64 = RETENTION_CONTINUATION_BYTES + SNAPSHOT_BYTES + 128 * MEBIBYTE as u64;
-const PRUNING_CUT_RECORDS: usize = 64;
-const PRUNING_WORK_IDS: usize = 4_096;
+// These batches share the cut installation lock.
+const PRUNING_CUT_RECORDS: usize = 4;
+const PRUNING_WORK_IDS: usize = 512;
 
 /// Local ceilings for snapshot and retention work.
 #[derive(Debug, Error)]

@@ -139,7 +139,7 @@ impl TraiDagStore {
         let finalized = tenrai_traidag::FinalizedHead::decode_record(&bytes)
             .map_err(|_| StoreError::FinalizedHeadMalformed)
             .map_err(RetentionStoreError::from)?;
-        self.require_current_retention_head(genesis, finalized)?;
+        self.require_indexed_retention_head(genesis, finalized)?;
         Ok(finalized)
     }
 
@@ -182,10 +182,17 @@ impl TraiDagStore {
     }
 
     pub(in crate::rocks) fn read_body_history_floor(&self) -> Result<u64, RetentionStoreError> {
+        self.read_body_history_floor_with(&rocksdb::ReadOptions::default())
+    }
+
+    pub(in crate::rocks) fn read_body_history_floor_with(
+        &self,
+        reads: &rocksdb::ReadOptions,
+    ) -> Result<u64, RetentionStoreError> {
         let retention = self.cf(CF_RETENTION)?;
         let Some(bytes) = self
             .db
-            .get_cf(&retention, BODY_HISTORY_FLOOR_KEY)
+            .get_cf_opt(&retention, BODY_HISTORY_FLOOR_KEY, reads)
             .map_err(StoreError::from)?
         else {
             return Ok(0);
@@ -344,7 +351,7 @@ impl TraiDagStore {
         Ok(())
     }
 
-    fn require_current_retention_head(
+    pub(in crate::rocks) fn require_indexed_retention_head(
         &self,
         genesis: GenesisDescriptor,
         finalized: DecodedFinalizedHeadRecord,

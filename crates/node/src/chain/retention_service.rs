@@ -162,6 +162,8 @@ async fn run(
                     }
                     RetentionWork::Paused => continue,
                 };
+                // Leave a poll interval between maintenance passes.
+                timer.reset();
                 match result {
                     Ok(outcome) => match schedule_next(&chain, policy, outcome) {
                         Ok((height, pending)) => {

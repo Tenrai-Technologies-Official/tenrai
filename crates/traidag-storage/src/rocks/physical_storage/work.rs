@@ -166,7 +166,14 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
                 let mut batch = WriteBatch::default();
                 for id in chunk {
                     if query_buckets > raw_buckets {
-                        store.stage_compact_work(&mut batch, rules(), *id).unwrap();
+                        store
+                            .stage_compact_work(
+                                &mut batch,
+                                rules(),
+                                *id,
+                                &rocksdb::ReadOptions::default(),
+                            )
+                            .unwrap();
                     }
                     batch.delete_cf(&store.cf(schema::CF_WORK_BODY).unwrap(), id.as_bytes());
                 }

@@ -1,6 +1,7 @@
 use super::{
     StoreError, TraiDagStore,
     archive_checkpoint::ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
+    compact_history::CompactWorkSource,
     retention::{BODY_HISTORY_FLOOR_KEY, BODY_PRUNING_CURSOR_KEY, RetentionMetadata},
     schema::{
         CF_CUT, CF_CUT_EXECUTION, CF_CUT_HEIGHT, CF_RETENTION, CF_VERIFIED_FINALITY, CF_WORK_BODY,
@@ -12,10 +13,12 @@ use crate::{
     MAX_CUT_EXECUTION_WORK_IDS, RetentionCheckpoint, RetentionDataKind, RetentionStoreError,
     WorkBodyKey, plan_body_pruning,
 };
-use rocksdb::WriteBatch;
+use rocksdb::{ReadOptions, WriteBatch};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tenrai_traidag::{
     CUT_COMMITMENT_BYTES, CutCommitment, DecodedFinalizedHeadRecord, FinalizedHead,
-    GenesisDescriptor,
+    GenesisDescriptor, RuleSchedule,
 };
 use thiserror::Error;
 
@@ -24,6 +27,16 @@ use thiserror::Error;
 pub struct BodyPruningApply {
     applied_work_bodies: usize,
     resume_after: Option<BodyPruningCursor>,
+}
+
+pub(super) struct PreparedBodyPruningHistory<'a> {
+    store: &'a TraiDagStore,
+    plan: &'a BodyPruningPlan,
+    body_floor: u64,
+    compact_floor: u64,
+    batch: WriteBatch,
+    sources: Vec<CompactWorkSource>,
+    elapsed: Duration,
 }
 
 #[derive(Debug, Error)]
@@ -48,6 +61,8 @@ pub enum BodyPruningStoreError {
     PlanFinalizedHeadMismatch,
     #[error("body-pruning plan is stale for the durable retention checkpoint")]
     PlanCheckpointMismatch,
+    #[error("retained-history floors changed while preparing body pruning")]
+    PlanFloorMismatch,
     #[error("stored body-pruning cursor is malformed")]
     CursorMalformed,
     #[error("stored body-pruning cursor belongs to another retention checkpoint")]
@@ -109,6 +124,7 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         limits: BodyPruningLimits,
     ) -> Result<Option<BodyPruningPlan>, BodyPruningStoreError> {
+        self.step_aside_for_cuts();
         let _guard = self
             .install_lock
             .lock()
@@ -239,28 +255,86 @@ impl TraiDagStore {
         self.apply_body_pruning_inner(genesis, plan, None)
     }
 
-    /// Publishes compact facts, removes canonical witnesses and advances progress in one batch.
+    #[cfg(test)]
     pub(crate) fn apply_body_pruning_with_history(
         &self,
         genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
-        rules: tenrai_traidag::RuleSchedule,
+        rules: RuleSchedule,
     ) -> Result<BodyPruningApply, BodyPruningStoreError> {
-        self.apply_body_pruning_inner(genesis, plan, Some(rules))
+        self.apply_prepared_body_pruning(
+            genesis,
+            plan,
+            self.prepare_body_pruning_history(plan, rules),
+        )
+    }
+
+    pub(super) fn prepare_body_pruning_history<'a>(
+        &'a self,
+        plan: &'a BodyPruningPlan,
+        rules: RuleSchedule,
+    ) -> Result<PreparedBodyPruningHistory<'a>, BodyPruningStoreError> {
+        let started = Instant::now();
+        let view = self.read_view();
+        let mut reads = ReadOptions::default();
+        view.apply(&mut reads);
+        let body_floor = self.read_body_history_floor_with(&reads)?;
+        let compact_floor = self.read_compact_history_floor_with(&reads)?;
+        let mut batch = WriteBatch::default();
+        let mut sources = Vec::with_capacity(plan.work_body_keys().len());
+        for source in plan.selected_sources() {
+            if source.height() >= compact_floor {
+                for key in source.work_ids() {
+                    sources.push(self.stage_compact_work(
+                        &mut batch,
+                        rules,
+                        key.work_id(),
+                        &reads,
+                    )?);
+                }
+            }
+        }
+        Ok(PreparedBodyPruningHistory {
+            store: self,
+            plan,
+            body_floor,
+            compact_floor,
+            batch,
+            sources,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    pub(super) fn apply_prepared_body_pruning(
+        &self,
+        genesis: GenesisDescriptor,
+        plan: &BodyPruningPlan,
+        prepared: Result<PreparedBodyPruningHistory<'_>, BodyPruningStoreError>,
+    ) -> Result<BodyPruningApply, BodyPruningStoreError> {
+        self.apply_body_pruning_inner(genesis, plan, Some(prepared))
     }
 
     fn apply_body_pruning_inner(
         &self,
         genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
-        compact_rules: Option<tenrai_traidag::RuleSchedule>,
+        prepared: Option<Result<PreparedBodyPruningHistory<'_>, BodyPruningStoreError>>,
     ) -> Result<BodyPruningApply, BodyPruningStoreError> {
-        let _guard = self
+        let keeps_compact_history = prepared.is_some();
+        self.step_aside_for_cuts();
+        let guard = self
             .install_lock
             .lock()
             .map_err(|_| BodyPruningStoreError::LockPoisoned)?;
+        let started = Instant::now();
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
-        self.require_plan_context(plan, finalized, metadata.checkpoint())?;
+        self.require_plan_context(
+            genesis,
+            plan,
+            finalized,
+            metadata.checkpoint(),
+            keeps_compact_history,
+        )?;
         self.require_provider_floor(
             metadata
                 .checkpoint()
@@ -314,20 +388,24 @@ impl TraiDagStore {
 
         let work_body = self.cf(CF_WORK_BODY)?;
         let retention = self.cf(CF_RETENTION)?;
-        let mut batch = WriteBatch::default();
-        self.stage_initial_compact_history_floor(&mut batch)?;
-        let compact_floor = self.read_compact_history_floor()?;
-        if let Some(rules) = compact_rules {
-            // Keep execution history contiguous until metadata retirement passes this cut.
-            // The configured target can be ahead of the durable retirement cursor.
-            for source in plan.selected_sources() {
-                if source.height() >= compact_floor {
-                    for key in source.work_ids() {
-                        self.stage_compact_work(&mut batch, rules, key.work_id())?;
-                    }
+        let (mut batch, projection_time) = match prepared {
+            Some(prepared) => {
+                let prepared = prepared?;
+                if !Arc::ptr_eq(&self.db, &prepared.store.db) || prepared.plan != plan {
+                    return Err(BodyPruningStoreError::PlanIdentityMismatch);
                 }
+                if prepared.body_floor != applied_floor
+                    || prepared.compact_floor != self.read_compact_history_floor()?
+                {
+                    return Err(BodyPruningStoreError::PlanFloorMismatch);
+                }
+                self.verify_compact_work_sources(&prepared.sources)?;
+                (prepared.batch, prepared.elapsed)
             }
-        } else {
+            None => (WriteBatch::default(), Duration::ZERO),
+        };
+        self.stage_initial_compact_history_floor(&mut batch)?;
+        if !keeps_compact_history {
             self.stage_compact_history_floor(&mut batch, next_floor)?;
         }
         for key in plan.work_body_keys() {
@@ -344,7 +422,21 @@ impl TraiDagStore {
             &self.cf(super::schema::CF_META)?,
             ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
         );
+        let prepare = started.elapsed();
         self.write_sync(batch)?;
+        let elapsed = started.elapsed();
+        drop(guard);
+        if elapsed >= Duration::from_millis(250) {
+            tracing::warn!(
+                height = finalized.height(),
+                cut_records = plan.selected_sources().len(),
+                work_bodies = plan.work_body_keys().len(),
+                projection_ms = projection_time.as_millis(),
+                prepare_ms = prepare.as_millis(),
+                write_ms = elapsed.saturating_sub(prepare).as_millis(),
+                "body pruning batch was slow"
+            );
+        }
 
         Ok(BodyPruningApply {
             applied_work_bodies: plan.work_body_keys().len(),
@@ -378,15 +470,20 @@ impl TraiDagStore {
 
     fn require_plan_context(
         &self,
+        genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
         finalized: DecodedFinalizedHeadRecord,
         checkpoint: RetentionCheckpoint,
+        allow_head_advance: bool,
     ) -> Result<(), BodyPruningStoreError> {
         if plan.identity() != self.identity() {
             return Err(BodyPruningStoreError::PlanIdentityMismatch);
         }
         if plan.finalized() != finalized {
-            return Err(BodyPruningStoreError::PlanFinalizedHeadMismatch);
+            if !allow_head_advance || plan.finalized().height() >= finalized.height() {
+                return Err(BodyPruningStoreError::PlanFinalizedHeadMismatch);
+            }
+            self.require_indexed_retention_head(genesis, plan.finalized())?;
         }
         if plan.checkpoint() != checkpoint {
             return Err(BodyPruningStoreError::PlanCheckpointMismatch);

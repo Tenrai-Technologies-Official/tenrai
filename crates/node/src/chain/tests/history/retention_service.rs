@@ -1,5 +1,5 @@
 use super::*;
-use crate::chain::engine::tests::{directory, engine, manifest};
+use crate::chain::engine::tests::{directory, engine, manifest, mine};
 use crate::{DiskPressureConfig, DiskPressureMode, StorageConfig, StorageMode};
 
 #[test]
@@ -56,8 +56,12 @@ fn the_first_snapshot_waits_for_the_retained_horizon() {
 #[test]
 fn local_limits_are_bounded() {
     let limits = retention_limits().unwrap();
-    assert_eq!(limits.pruning.maximum_cut_records(), 64);
-    assert_eq!(limits.pruning.maximum_work_ids(), 4_096);
+    assert_eq!(limits.pruning.maximum_cut_records(), 4);
+    assert_eq!(limits.pruning.maximum_work_ids(), 512);
+    assert!(
+        limits.pruning.maximum_work_ids()
+            >= tenrai_traidag_storage::MAX_CUT_EXECUTION_WORK_IDS as usize
+    );
 }
 
 #[test]
@@ -270,5 +274,64 @@ async fn soft_pressure_reclaims_only_from_the_active_snapshot() {
     assert_eq!(after, before);
 
     drop(chain);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn bounded_body_pruning_drains_a_checkpoint_while_cuts_keep_finalizing() {
+    let path = directory("pruned-retention-multiple-batches");
+    let mut node = engine(&path);
+    let mut work = Vec::new();
+    for height in 1..=9 {
+        if [2, 4, 8].contains(&height) {
+            work.push((height + 1, mine(&mut node, height)));
+        }
+        assert_eq!(node.advance().unwrap().height(), height);
+    }
+
+    let chain = node.chain().clone();
+    let store = chain.store();
+    let (genesis, rules) = (chain.genesis(), chain.rules());
+    let body = PruningPolicy::new(1, 86_400_000).unwrap();
+    let compact = pruning_policy(rules.genesis(), 1).unwrap();
+    let limits = retention_limits().unwrap();
+    let pass = || {
+        store
+            .maintain_retention_with_test_policies(genesis, rules, body, compact, limits)
+            .unwrap()
+    };
+    for (pruned_height, head_height) in [(4, 9), (8, 10)] {
+        let outcome = pass();
+        assert_eq!(outcome.checkpoint_updated(), head_height == 9);
+        assert_eq!(outcome.pruned_work_bodies(), 1);
+        assert!(outcome.pruning_pending());
+        assert_eq!(
+            store.retained_body_history_floor(genesis).unwrap(),
+            pruned_height + 1
+        );
+        for &(height, id) in &work {
+            let pruned = height <= pruned_height;
+            assert_eq!(store.retained_work(rules, id).unwrap().is_none(), pruned);
+            assert_eq!(store.compact_work(rules, id).unwrap().is_some(), pruned);
+        }
+        assert_eq!(node.advance().unwrap().height(), head_height + 1);
+    }
+
+    assert!((0..4).any(|_| !pass().pruning_pending()));
+    assert!(store.load_body_pruning_cursor(genesis).unwrap().is_none());
+    assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 9);
+    assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+    assert_eq!(
+        store
+            .load_retention_metadata(genesis)
+            .unwrap()
+            .unwrap()
+            .checkpoint()
+            .finalized_height(),
+        9
+    );
+
+    drop(chain);
+    drop(node);
     let _ = std::fs::remove_dir_all(path);
 }

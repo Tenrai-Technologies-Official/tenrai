@@ -11,6 +11,7 @@ use crate::{
 };
 use rocksdb::WriteBatch;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{GenesisDescriptor, RuleSchedule};
 use thiserror::Error;
@@ -90,10 +91,12 @@ impl TraiDagStore {
         rules: RuleSchedule,
         limits: BodyPruningLimits,
     ) -> Result<AvailabilityHistoryRetirementApply, AvailabilityHistoryRetirementError> {
-        let _guard = self
+        self.step_aside_for_cuts();
+        let guard = self
             .install_lock
             .lock()
             .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?;
+        let started = Instant::now();
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
         self.require_snapshot_recovery_proof(&metadata)?;
 
@@ -266,7 +269,21 @@ impl TraiDagStore {
             next_floor.to_be_bytes(),
         );
         batch.delete_cf(&self.cf(CF_META)?, ARCHIVE_VERIFICATION_CHECKPOINT_KEY);
+        let prepare = started.elapsed();
         self.write_sync(batch)?;
+        let elapsed = started.elapsed();
+        drop(guard);
+        if elapsed >= Duration::from_millis(250) {
+            tracing::warn!(
+                height = finalized.height(),
+                cut_records = retired.len(),
+                work_records = releases.len(),
+                bytes = release_bytes,
+                prepare_ms = prepare.as_millis(),
+                write_ms = elapsed.saturating_sub(prepare).as_millis(),
+                "availability history retirement batch was slow"
+            );
+        }
 
         Ok(AvailabilityHistoryRetirementApply {
             retired_cut_records: retired.len(),
