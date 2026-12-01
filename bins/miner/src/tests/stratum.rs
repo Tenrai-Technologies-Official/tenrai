@@ -141,6 +141,79 @@ fn standby_notice() -> StandbyNotice {
 }
 
 #[tokio::test]
+async fn stratum_tcp_socket_enables_keepalive() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let socket = open_socket("127.0.0.1", port).await.unwrap();
+    let options = SockRef::from(&socket);
+    assert!(options.keepalive().unwrap());
+    assert!(socket.nodelay().unwrap());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(options.tcp_keepalive_time().unwrap(), TCP_KEEPALIVE_IDLE);
+        assert_eq!(
+            options.tcp_keepalive_interval().unwrap(),
+            TCP_KEEPALIVE_INTERVAL
+        );
+        assert_eq!(
+            options.tcp_keepalive_retries().unwrap(),
+            TCP_KEEPALIVE_PROBES
+        );
+    }
+}
+
+#[tokio::test]
+async fn stratum_reconnects_after_a_peer_closes_the_socket() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut settings = settings();
+    settings.pools =
+        vec![Pool::parse(&format!("stratum+tcp://{address}"), Ports::MAINNET).unwrap()];
+    settings.retry_delay = Duration::from_millis(10);
+    let (work, stats) = (Work::default(), cpu_stats());
+    let shared = shared(&settings, &work, &stats);
+    let (_sending, mut finds) = crate::job::solution_queue();
+
+    let server = async {
+        for closing in [true, false] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = Framed::new(socket, LinesCodec::new());
+            for id in [SUBSCRIBE_ID, AUTHORIZE_ID] {
+                let message: Value =
+                    serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+                assert_eq!(message["id"], id);
+            }
+            if !closing {
+                let ServerMessage::Response {
+                    outcome: Ok(mut result),
+                    ..
+                } = subscribed()
+                else {
+                    unreachable!();
+                };
+                result["pool_address"] = json!(ADDRESS);
+                peer.send(ServerMessage::reply(json!(SUBSCRIBE_ID), result).to_line())
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(run(&shared, &mut finds, false), server)
+    })
+    .await
+    .expect("the miner must reconnect and subscribe again");
+    assert!(result.unwrap_err().downcast_ref::<PoolRefused>().is_some());
+}
+
+#[tokio::test]
 async fn standby_requires_v1_advertisement_and_authorization() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_util::codec::{Framed, LinesCodec};

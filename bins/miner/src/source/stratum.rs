@@ -10,9 +10,10 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt,
+    fmt, io,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -44,6 +45,11 @@ use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 const AGENT: &str = concat!("tenrai-miner/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+const TCP_KEEPALIVE_PROBES: u32 = 3;
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const ENABLE_STANDBY_ID: u64 = 3;
@@ -283,13 +289,7 @@ async fn connect(
     } else {
         tracing::info!("connecting to {}", pool.url);
     }
-    let socket = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((pool.host.as_str(), pool.port)),
-    )
-    .await
-    .map_err(|_| anyhow!("connection timed out"))??;
-    socket.set_nodelay(true)?;
+    let socket = open_socket(&pool.host, pool.port).await?;
     let session = Session {
         shared,
         pool,
@@ -329,6 +329,32 @@ async fn connect(
     } else {
         session.run(socket, found, once).await
     }
+}
+
+async fn open_socket(host: &str, port: u16) -> Result<TcpStream> {
+    let socket = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| anyhow!("connection timed out"))??;
+    socket.set_nodelay(true)?;
+    if let Err(error) = enable_keepalive(&socket) {
+        tracing::debug!(%error, "could not enable Stratum TCP keepalive");
+    }
+    Ok(socket)
+}
+
+fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
+    let socket = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let keepalive = keepalive.with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if socket
+        .set_tcp_keepalive(&keepalive.clone().with_retries(TCP_KEEPALIVE_PROBES))
+        .is_ok()
+    {
+        return Ok(());
+    }
+    socket.set_tcp_keepalive(&keepalive)
 }
 
 impl Connectors {
