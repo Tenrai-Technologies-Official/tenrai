@@ -118,7 +118,7 @@ fn authority(
     left: (&PeerId, &MlDsa65KeygenSeed, &Multiaddr),
     right: (&PeerId, &MlDsa65KeygenSeed, &Multiaddr),
 ) -> ValidatorOverlayAuthority {
-    let mut active = vec![
+    let active = vec![
         ActiveValidator {
             validator_id: Hash384([1; 48]),
             consensus_public_key: left.1.public_key().to_bytes(),
@@ -132,6 +132,13 @@ fn authority(
             weight: 100,
         },
     ];
+    authority_for_members(chain_id, active)
+}
+
+fn authority_for_members(
+    chain_id: Hash384,
+    mut active: Vec<ActiveValidator>,
+) -> ValidatorOverlayAuthority {
     active.sort_by(|left, right| {
         right
             .weight
@@ -141,7 +148,7 @@ fn authority(
     let committee = ActiveCommittee::new(
         chain_id,
         1,
-        200,
+        active.iter().map(|member| member.weight).sum(),
         active,
         CommitteeLimits {
             max_active_validators: 64,
@@ -358,6 +365,142 @@ fn certified_committee_endpoints_authenticate_over_tcp() {
             "both members authenticate"
         );
         assert_eq!(pair.left.state.metrics.disconnects(), (0, 0));
+        pair.finish();
+    });
+}
+
+#[test]
+fn epoch_weight_changes_keep_live_sessions_under_the_new_signer_indices() {
+    use crate::p2p::handshake::{Expectation, IdentityGate};
+
+    run(async {
+        let mut pair = pair(MEMBER, MEMBER).await;
+        dialing::dial_missing(&mut pair.left.swarm, &mut pair.left.state);
+        assert!(pair.drive(Pair::connected).await);
+        let left = &pair.left.state.sessions[&pair.right.peer];
+        let right = &pair.right.state.sessions[&pair.left.peer];
+        let (left_connection, left_generation) = (left.connection, left.generation());
+        let (right_connection, right_generation) = (right.connection, right.generation());
+
+        let mut members = pair.authority.committee().active().to_vec();
+        members[1].weight += 1;
+        let incoming = authority_for_members(pair.chain_id, members);
+        assert_ne!(
+            incoming.validator_set_id(),
+            pair.authority.validator_set_id()
+        );
+        assert_eq!(pair.authority.index_of(&pair.right.peer), Some(1));
+        assert_eq!(incoming.index_of(&pair.right.peer), Some(0));
+
+        install_authority(
+            &pair.node,
+            &mut pair.left.swarm,
+            &mut pair.left.state,
+            Some(incoming.clone()),
+        );
+        install_authority(
+            &pair.node,
+            &mut pair.right.swarm,
+            &mut pair.right.state,
+            Some(incoming),
+        );
+        assert!(pair.connected());
+        assert!(
+            pair.left
+                .state
+                .is_session(&pair.right.peer, left_connection)
+        );
+        assert!(
+            pair.right
+                .state
+                .is_session(&pair.left.peer, right_connection)
+        );
+        assert!(pair.left.state.sessions[&pair.right.peer].generation() > left_generation);
+        assert!(pair.right.state.sessions[&pair.left.peer].generation() > right_generation);
+        assert!(pair.left.state.routes.ready(&pair.right.peer));
+        assert!(pair.right.state.routes.ready(&pair.left.peer));
+        assert_eq!(pair.left.state.metrics.disconnects(), (0, 0));
+        assert_eq!(pair.right.state.metrics.disconnects(), (0, 0));
+
+        let only_left = vec![pair.authority.committee().active()[0].clone()];
+        let without_right = authority_for_members(pair.chain_id, only_left);
+        install_authority(
+            &pair.node,
+            &mut pair.left.swarm,
+            &mut pair.left.state,
+            Some(without_right),
+        );
+        assert!(pair.left.state.local_validator.is_some());
+        assert!(
+            !pair
+                .left
+                .state
+                .is_session(&pair.right.peer, left_connection)
+        );
+        assert!(!pair.left.state.routes.ready(&pair.right.peer));
+        assert_eq!(
+            pair.left.state.gate.expect(&pair.right.peer),
+            Expectation::Refuse
+        );
+        pair.finish();
+    });
+}
+
+#[test]
+fn epoch_endpoint_rotation_or_local_removal_retires_the_old_session() {
+    use crate::p2p::handshake::{Expectation, IdentityGate};
+
+    run(async {
+        let mut pair = pair(MEMBER, MEMBER).await;
+        dialing::dial_missing(&mut pair.left.swarm, &mut pair.left.state);
+        assert!(pair.drive(Pair::connected).await);
+        let left_connection = pair.left.state.sessions[&pair.right.peer].connection;
+        let right_connection = pair.right.state.sessions[&pair.left.peer].connection;
+
+        let mut members = pair.authority.committee().active().to_vec();
+        let new_identity = identity(&seed(FORGER));
+        members[1].endpoint = ValidatorOverlayEndpoint::new(
+            new_identity.to_bytes().to_vec(),
+            pair.right.peer.to_bytes(),
+            members[1].endpoint.routes().to_vec(),
+        )
+        .unwrap();
+        let incoming = authority_for_members(pair.chain_id, members);
+        install_authority(
+            &pair.node,
+            &mut pair.left.swarm,
+            &mut pair.left.state,
+            Some(incoming.clone()),
+        );
+        install_authority(
+            &pair.node,
+            &mut pair.right.swarm,
+            &mut pair.right.state,
+            Some(incoming),
+        );
+
+        assert!(
+            !pair
+                .left
+                .state
+                .is_session(&pair.right.peer, left_connection)
+        );
+        assert!(
+            !pair
+                .right
+                .state
+                .is_session(&pair.left.peer, right_connection)
+        );
+        assert_eq!(
+            pair.left.state.gate.expect(&pair.right.peer),
+            Expectation::Exactly(new_identity)
+        );
+        assert_eq!(
+            pair.right.state.gate.expect(&pair.left.peer),
+            Expectation::Refuse
+        );
+        assert!(pair.right.state.local_validator.is_none());
+        assert_eq!(pair.left.state.metrics.disconnects(), (2, 0));
         pair.finish();
     });
 }

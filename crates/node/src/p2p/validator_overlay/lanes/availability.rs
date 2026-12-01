@@ -37,10 +37,24 @@ pub(super) fn handle_availability_event(
     event: request_response::Event<AvailabilityRequest, ConsensusResponse>,
 ) {
     match event {
-        request_response::Event::Message { peer, message, .. } => match message {
+        request_response::Event::Message {
+            peer,
+            connection_id,
+            message,
+        } => match message {
             request_response::Message::Request {
                 request, channel, ..
-            } => handle_request(node, swarm, state, peer, request.0, channel),
+            } => {
+                if !state.is_session(&peer, connection_id) {
+                    send_response(
+                        swarm,
+                        channel,
+                        ConsensusResponse::Reject(REJECT_UNAVAILABLE),
+                    );
+                    return;
+                }
+                handle_request(node, swarm, state, peer, request.0, channel);
+            }
             request_response::Message::Response {
                 request_id,
                 response,

@@ -142,12 +142,16 @@ pub(crate) async fn run(
                     let wait = state.certificate_wait(height.saturating_add(1));
                     state.certificate_wants.finalized(height, wait);
                     state.kept_certificates.keep(height, cut.certificate, wait);
-                    refresh_authority(&node, swarm, &mut state);
+                    if refresh_authority(&node, swarm, &mut state) {
+                        own_vote_reoffer_due = Instant::now();
+                    }
                     holdings_lane::flush(&node, swarm, &mut state);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                     warn!(count, "validator overlay cut subscription lagged; refreshing authority");
-                    refresh_authority(&node, swarm, &mut state);
+                    if refresh_authority(&node, swarm, &mut state) {
+                        own_vote_reoffer_due = Instant::now();
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
             },
@@ -333,6 +337,12 @@ impl RunnerState {
                 .as_ref()
                 .is_some_and(|authority| authority.endpoint(peer).is_some())
     }
+
+    pub(super) fn is_session(&self, peer: &PeerId, connection: ConnectionId) -> bool {
+        self.sessions
+            .get(peer)
+            .is_some_and(|session| session.connection == connection)
+    }
 }
 
 pub(super) fn handle_swarm_event(
@@ -400,11 +410,8 @@ pub(super) fn handle_swarm_event(
             );
             state.dial_backoff.remove(&peer_id);
             state.missing_since.remove(&peer_id);
-            consensus_lane::authenticated(state, peer_id);
+            seed_session(state, peer_id);
             consensus_lane::reoffer_new_session(node, state, peer_id, Instant::now());
-            availability_lane::authenticated(state, peer_id);
-            route_lane::authenticated(state, peer_id);
-            holdings_lane::authenticated(state, peer_id);
         }
         SwarmEvent::ConnectionClosed {
             peer_id,
@@ -415,11 +422,7 @@ pub(super) fn handle_swarm_event(
             if state.relays.disconnected(connection_id) {
                 return;
             }
-            if state
-                .sessions
-                .get(&peer_id)
-                .is_some_and(|session| session.connection == connection_id)
-            {
+            if state.is_session(&peer_id, connection_id) {
                 remove_peer(state, peer_id);
             }
         }
@@ -483,52 +486,108 @@ pub(super) fn handle_swarm_event(
     }
 }
 
-fn refresh_authority(node: &NodeHost, swarm: &mut Swarm<Behaviour>, state: &mut RunnerState) {
-    match authority_for(node) {
-        Ok(authority) => {
-            node.set_abstention_committee(authority.committee());
-            let local = authority.local_validator(swarm.local_peer_id(), state.local_identity);
-            let changed = state.authority.as_ref().is_none_or(|current| {
-                current.validator_set_id() != authority.validator_set_id()
-                    || current.members_root() != authority.members_root()
-            }) || state.local_validator != local;
-            if !changed {
-                return;
-            }
-            disconnect_all(swarm, state);
-            state.consensus.reset_for_authority_change();
-            state.availability.reset_for_authority_change();
-            state.abstentions = AbstentionLane::default();
-            state.routes.reset(Some(&authority), local);
-            state.book.set_committee(authority.committee());
-            state.gate.set(local.is_some().then(|| authority.clone()));
-            state.authority = Some(authority);
-            state.local_validator = local;
-            state.dial_backoff.clear();
-            state.missing_since.clear();
-            state.direct_retry.clear();
-            if let Some(validator) = local {
-                info!(validator = %validator, "validator overlay authority changed");
-                dialing::dial_missing(swarm, state);
-            } else {
-                warn!("local validator identity is not active in the successor committee");
-            }
-        }
+fn refresh_authority(
+    node: &NodeHost,
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut RunnerState,
+) -> bool {
+    let authority = match authority_for(node) {
+        Ok(authority) => Some(authority),
         Err(error) => {
             warn!(%error, "validator overlay has no complete signed authority for the successor committee");
-            disconnect_all(swarm, state);
-            state.consensus.reset_for_authority_change();
-            state.availability.reset_for_authority_change();
-            state.abstentions = AbstentionLane::default();
-            state.routes.reset(None, None);
-            state.gate.set(None);
-            state.authority = None;
-            state.local_validator = None;
-            state.dial_backoff.clear();
-            state.missing_since.clear();
-            state.direct_retry.clear();
+            None
+        }
+    };
+    install_authority(node, swarm, state, authority)
+}
+
+fn install_authority(
+    node: &NodeHost,
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut RunnerState,
+    authority: Option<ValidatorOverlayAuthority>,
+) -> bool {
+    let local_peer = *swarm.local_peer_id();
+    let local = authority
+        .as_ref()
+        .and_then(|next| next.local_validator(&local_peer, state.local_identity));
+    if let Some(next) = &authority {
+        node.set_abstention_committee(next.committee());
+    }
+    let unchanged = match (&state.authority, &authority) {
+        (Some(current), Some(next)) => {
+            current.validator_set_id() == next.validator_set_id()
+                && current.members_root() == next.members_root()
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged && local == state.local_validator {
+        return false;
+    }
+
+    state
+        .gate
+        .set(authority.clone().filter(|_| local.is_some()));
+    let previous = state.authority.take();
+    let continuing = previous
+        .as_ref()
+        .zip(authority.as_ref())
+        .filter(|(old, next)| {
+            local.is_some()
+                && local == state.local_validator
+                && old.retains_session(next, &local_peer)
+        });
+    let mut retained = Vec::new();
+    for peer in state.sessions.keys().copied().collect::<Vec<_>>() {
+        if continuing.is_some_and(|(old, next)| old.retains_session(next, &peer))
+            && swarm.is_connected(&peer)
+            && let Some(generation) = next_session_generation(state)
+        {
+            state
+                .sessions
+                .get_mut(&peer)
+                .expect("selected session")
+                .generation = generation;
+            state.certificate_wants.forget(peer);
+            retained.push(peer);
+        } else {
+            disconnect_peer(swarm, state, peer, false);
         }
     }
+
+    state.consensus.reset_for_authority_change();
+    state.availability.reset_for_authority_change();
+    state.holdings = HoldingsLane::default();
+    state.abstentions = AbstentionLane::default();
+    state.certificate_requests.clear();
+    state.routes.reset(authority.as_ref(), local, &retained);
+    if let Some(next) = &authority {
+        state.book.set_committee(next.committee());
+    }
+    state.authority = authority;
+    state.local_validator = local;
+    state.dial_backoff.clear();
+    state.missing_since.clear();
+    state.direct_retry.clear();
+    for peer in retained {
+        seed_session(state, peer);
+    }
+    if let Some(validator) = local {
+        info!(validator = %validator, "validator overlay authority changed");
+        dialing::dial_missing(swarm, state);
+        route_lane::flush(swarm, state);
+    } else if state.authority.is_some() {
+        warn!("local validator identity is not active in the successor committee");
+    }
+    true
+}
+
+fn seed_session(state: &mut RunnerState, peer: PeerId) {
+    consensus_lane::authenticated(state, peer);
+    availability_lane::authenticated(state, peer);
+    route_lane::authenticated(state, peer);
+    holdings_lane::authenticated(state, peer);
 }
 
 pub(super) fn authority_for(node: &NodeHost) -> io::Result<ValidatorOverlayAuthority> {
@@ -556,13 +615,6 @@ pub(super) fn disconnect_peer(
     state.metrics.record_disconnect(violation);
     remove_peer(state, peer);
     let _ = swarm.disconnect_peer_id(peer);
-}
-
-fn disconnect_all(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState) {
-    let peers = state.sessions.keys().copied().collect::<Vec<_>>();
-    for peer in peers {
-        disconnect_peer(swarm, state, peer, false);
-    }
 }
 
 fn remove_peer(state: &mut RunnerState, peer: PeerId) {

@@ -40,24 +40,45 @@ pub(super) fn handle_consensus_event(
     event: request_response::Event<ConsensusRequest, ConsensusResponse>,
 ) {
     match event {
-        request_response::Event::Message { peer, message, .. } => match message {
+        request_response::Event::Message {
+            peer,
+            connection_id,
+            message,
+        } => match message {
             request_response::Message::Request {
                 request, channel, ..
-            } => match request {
-                ConsensusRequest::Message(message) => {
-                    let message = Arc::unwrap_or_clone(message);
-                    handle_request(node, swarm, state, peer, message, channel);
+            } => {
+                if !state.is_session(&peer, connection_id) {
+                    send_response(
+                        swarm,
+                        channel,
+                        ConsensusResponse::Reject(REJECT_UNAVAILABLE),
+                    );
+                    return;
                 }
-                ConsensusRequest::Certificate(height) => {
-                    answer_certificate_request(swarm, state, peer, height, channel);
+                match request {
+                    ConsensusRequest::Message(message) => {
+                        let message = Arc::unwrap_or_clone(message);
+                        handle_request(node, swarm, state, peer, message, channel);
+                    }
+                    ConsensusRequest::Certificate(height) => {
+                        answer_certificate_request(swarm, state, peer, height, channel);
+                    }
+                    ConsensusRequest::Holdings(report) => {
+                        super::holdings_lane::answer(node, swarm, state, peer, report, channel);
+                    }
+                    ConsensusRequest::Abstention(abstention) => {
+                        super::abstention_lane::answer(
+                            node,
+                            swarm,
+                            state,
+                            peer,
+                            *abstention,
+                            channel,
+                        );
+                    }
                 }
-                ConsensusRequest::Holdings(report) => {
-                    super::holdings_lane::answer(node, swarm, state, peer, report, channel);
-                }
-                ConsensusRequest::Abstention(abstention) => {
-                    super::abstention_lane::answer(node, swarm, state, peer, *abstention, channel);
-                }
-            },
+            }
             request_response::Message::Response {
                 request_id,
                 response,

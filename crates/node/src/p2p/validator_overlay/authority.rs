@@ -97,6 +97,18 @@ impl ValidatorOverlayAuthority {
             .and_then(|index| self.members.get(*index))
     }
 
+    pub(super) fn retains_session(&self, successor: &Self, peer: &PeerId) -> bool {
+        self.index_of(peer)
+            .zip(successor.index_of(peer))
+            .is_some_and(|(current, next)| {
+                let current = &self.committee.active()[current];
+                let next = &successor.committee.active()[next];
+                current.validator_id == next.validator_id
+                    && current.consensus_public_key == next.consensus_public_key
+                    && current.endpoint == next.endpoint
+            })
+    }
+
     pub(crate) fn local_validator(
         &self,
         peer_id: &PeerId,

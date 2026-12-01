@@ -59,7 +59,7 @@ impl RouteLane {
             neighbours: HashMap::new(),
             reported_missing: None,
         };
-        lane.reset(authority, local_validator);
+        lane.reset(authority, local_validator, &[]);
         lane
     }
 
@@ -67,8 +67,9 @@ impl RouteLane {
         &mut self,
         authority: Option<&ValidatorOverlayAuthority>,
         local_validator: Option<Hash384>,
+        retained: &[PeerId],
     ) {
-        self.neighbours.clear();
+        self.neighbours.retain(|peer, _| retained.contains(peer));
         self.reported_missing = None;
         self.table = authority
             .zip(local_validator)
@@ -87,6 +88,10 @@ impl RouteLane {
             return;
         };
         table.link_up(index);
+        let received = self
+            .neighbours
+            .get(&peer)
+            .and_then(|current| current.received);
         self.neighbours.insert(
             peer,
             Neighbour {
@@ -95,7 +100,7 @@ impl RouteLane {
                 not_before: now,
                 refresh_at: now,
                 in_flight: None,
-                received: None,
+                received,
             },
         );
     }
@@ -113,7 +118,7 @@ impl RouteLane {
     }
 
     /// Updates that arrive before the session is replayed are answered with a retry.
-    fn ready(&self, peer: &PeerId) -> bool {
+    pub(super) fn ready(&self, peer: &PeerId) -> bool {
         self.neighbours.contains_key(peer)
     }
 
@@ -288,11 +293,15 @@ pub(super) fn handle_route_event(
 ) {
     let now = Instant::now();
     match event {
-        request_response::Event::Message { peer, message, .. } => match message {
+        request_response::Event::Message {
+            peer,
+            connection_id,
+            message,
+        } => match message {
             request_response::Message::Request {
                 request, channel, ..
             } => {
-                if !state.sessions.contains_key(&peer) || !state.routes.ready(&peer) {
+                if !state.is_session(&peer, connection_id) || !state.routes.ready(&peer) {
                     respond(
                         swarm,
                         channel,
