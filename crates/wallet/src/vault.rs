@@ -267,7 +267,7 @@ impl Wallet {
         message: &[u8],
         purpose: SigningPurpose,
     ) -> Result<(MlDsa65PublicKey, [u8; MLDSA65_SIGNATURE_BYTES]), WalletError> {
-        let seed = self.keygen_seed_at(path)?;
+        let key = self.keygen_seed_at(path)?.expand();
         let context = match purpose {
             SigningPurpose::Spend => SPEND_CONTEXT,
             SigningPurpose::Operation => OPERATION_CONTEXT,
@@ -278,10 +278,10 @@ impl Wallet {
         };
         let mut randomness = [0_u8; ML_DSA65_SIGNING_RANDOMNESS_BYTES];
         OsRng.fill_bytes(&mut randomness);
-        let signature = seed.sign(message, context, randomness);
+        let signature = key.sign(message, context, randomness);
         randomness.zeroize();
         let signature = signature.map_err(|_| WalletError::Crypto)?;
-        Ok((seed.public_key(), signature.to_bytes()))
+        Ok((key.public_key().clone(), signature.to_bytes()))
     }
 
     /// Signs a verifier's challenge with the key behind the address at `path`.

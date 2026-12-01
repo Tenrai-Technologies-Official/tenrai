@@ -283,24 +283,6 @@ impl Mldsa65KeyResolver for LocalKeyResolver {
     }
 }
 
-pub(super) fn local_key_resolver(
-    wallet: &Wallet,
-    inputs: &[Coin],
-) -> Result<LocalKeyResolver, SpendError> {
-    let mut keys = BTreeMap::new();
-    for coin in inputs {
-        let key = wallet.public_key_at(coin.path)?.to_bytes();
-        if SpendLock::for_mldsa65(&key) != coin.lock {
-            return Err(SpendError::Verification);
-        }
-        match keys.insert(coin.lock, key) {
-            Some(existing) if existing != key => return Err(SpendError::Verification),
-            _ => {}
-        }
-    }
-    Ok(LocalKeyResolver(keys))
-}
-
 pub(super) fn single_key_resolver(
     lock: SpendLock,
     public_key: [u8; MLDSA65_PUBLIC_KEY_BYTES],

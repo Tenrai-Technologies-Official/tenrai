@@ -419,6 +419,7 @@ pub fn sign_with_operation_signers(
     let authority_count =
         usize::try_from(operation_authority_count(kind)).map_err(|_| SpendError::Verification)?;
     let mut witnesses = Vec::with_capacity(plan.inputs.len() + authority_count);
+    let mut keys = BTreeMap::new();
     validate_plan_layout(plan)?;
     for (index, (coin, profile)) in plan
         .inputs
@@ -430,10 +431,17 @@ pub fn sign_with_operation_signers(
         let message = plan.body.spend_message(index, coin.amount, coin.lock)?;
         let (key, signature) =
             wallet.sign_at(coin.path, message.as_bytes(), SigningPurpose::Spend)?;
-        if SpendLock::for_mldsa65(key.as_bytes()) != coin.lock {
+        let key = key.to_bytes();
+        if SpendLock::for_mldsa65(&key) != coin.lock {
             return Err(SpendError::Verification);
         }
-        witnesses.push(witness(*profile, key.to_bytes(), signature));
+        if keys
+            .insert(coin.lock, key)
+            .is_some_and(|existing| existing != key)
+        {
+            return Err(SpendError::Verification);
+        }
+        witnesses.push(witness(*profile, key, signature));
     }
     if let Some(role) = operation_owner_role(kind) {
         let (path, lock) = signers.owner.ok_or(SpendError::Verification)?;
@@ -477,7 +485,7 @@ pub fn sign_with_operation_signers(
     if witnesses.len() != plan.inputs.len() + authority_count {
         return Err(SpendError::Verification);
     }
-    let resolver = local_key_resolver(wallet, &plan.inputs)?;
+    let resolver = LocalKeyResolver(keys);
     let target = signers
         .owner
         .and_then(|(_, lock)| operation_target(kind, lock))

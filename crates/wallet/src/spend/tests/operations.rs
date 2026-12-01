@@ -111,6 +111,43 @@ fn compounding_merges_coins_and_skips_dust() {
 }
 
 #[test]
+fn compounding_signs_eight_inputs_with_one_registered_key() {
+    let fixture = fixture();
+    let wallet = &fixture.wallet;
+    let rules = rules();
+    let coins = (0..8)
+        .map(|marker| coin(wallet, marker, 400_000))
+        .collect::<Vec<_>>();
+    let destination = coins[0].lock;
+    let batch = compound_with_registered_locks_limited(
+        &rules,
+        &coins,
+        destination,
+        FeePolicy::PerMass(2),
+        40,
+        &BTreeSet::from([destination]),
+        1,
+        2,
+    )
+    .unwrap();
+    let mut plan = batch.plans.into_iter().next().unwrap();
+    assert_eq!(plan.inputs.len(), 8);
+    assert!(
+        plan.input_witness_profiles
+            .iter()
+            .all(|profile| matches!(profile, WitnessProfile::Referenced))
+    );
+    let signed = sign(&rules, &plan, wallet, None).unwrap();
+    assert_eq!(signed.transaction.witnesses().len(), plan.inputs.len());
+
+    plan.inputs[7].path = path(AddressBranch::Receive, 1);
+    assert!(matches!(
+        sign(&rules, &plan, wallet, None),
+        Err(SpendError::Verification)
+    ));
+}
+
+#[test]
 fn compounding_uses_a_fee_paying_coin_to_absorb_dust() {
     let fixture = fixture();
     let wallet = &fixture.wallet;
