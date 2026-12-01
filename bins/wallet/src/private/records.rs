@@ -1,7 +1,7 @@
 //! Complete public record streaming, retaining only the requested local recipient paths.
 
-use crate::private_scan::{HISTORY_HINT, PAGE};
-use anyhow::{Context, Result, anyhow, ensure};
+use crate::private_scan::{PAGE, history_error};
+use anyhow::{Result, anyhow, ensure};
 use tenrai_primitives::{SPEND_LOCK_BYTES, SpendLock};
 use tenrai_traidag::tsp2::{
     Tsp2RecipientRecord,
@@ -28,7 +28,7 @@ pub(crate) async fn fill_records(
         let page = service
             .private_records(from, PAGE)
             .await
-            .context(HISTORY_HINT)?;
+            .map_err(history_error)?;
         ensure!(
             !page.records.is_empty()
                 && page.records.len() <= usize::from(PAGE)

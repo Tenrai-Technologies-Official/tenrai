@@ -74,14 +74,13 @@ impl Scan {
                                     refresh.anchor(),
                                     &[account.owner()],
                                 )
-                                .await
-                                .context(HISTORY_HINT)?;
+                                .await?;
                                 refresh
                                     .unpublished(account, &records)
                                     .context(HISTORY_HINT)?;
                                 continue;
                             }
-                            Err(error) => return Err(error).context(HISTORY_HINT),
+                            Err(error) => return Err(history_error(error)),
                         };
                         ensure!(
                             page.notes.len() <= usize::from(PAGE),
@@ -114,7 +113,7 @@ impl Scan {
                                 restart = true;
                                 break;
                             }
-                            Err(error) => return Err(error).context(HISTORY_HINT),
+                            Err(error) => return Err(history_error(error)),
                         };
                         ensure!(
                             page.keys.len() <= usize::from(PAGE),

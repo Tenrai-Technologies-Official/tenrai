@@ -30,7 +30,7 @@ mod private_pending;
 
 /// The most rows a node serves in one page.
 pub(crate) const PAGE: u16 = 512;
-pub(crate) const HISTORY_HINT: &str = "this node does not hold the complete private recovery log; use a synchronized full or pruned node";
+const HISTORY_HINT: &str = "this node does not hold the complete private recovery log; use a synchronized full or pruned node";
 const LARGEST_MANIFEST_BYTES: usize = 16 << 20;
 const LARGEST_STATE_BYTES: usize = TSP2_PAGED_WALLET_MAX_STATE;
 const MARK_NAME_DOMAIN: &[u8] = b"TRAI/WALLET/PRIVATE-SCAN-MARK";
@@ -138,6 +138,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The node holds no such rows or state, which is no fault: another way or node may.
 fn not_held(error: &ServiceError) -> bool {
     matches!(error, ServiceError::Refused { status: 404, .. })
+}
+
+pub(crate) fn history_error(error: ServiceError) -> anyhow::Error {
+    let absent = not_held(&error);
+    let error = anyhow::Error::new(error);
+    if absent {
+        error.context(HISTORY_HINT)
+    } else {
+        error
+    }
 }
 
 /// A finalized cut this wallet verified, with what it commits.
@@ -357,5 +367,34 @@ impl Scan {
             _ => bail!("head-only finality requested private history"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_history_response_gets_the_history_hint() {
+        for status in [404, 429, 503] {
+            let refusal = ServiceError::Refused {
+                status,
+                message: "private recovery read refused".to_owned(),
+                authenticated: true,
+                retry_after: None,
+                reason: None,
+            };
+            let service_message = refusal.to_string();
+            let error = history_error(refusal);
+            assert!(matches!(
+                error.downcast_ref::<ServiceError>(),
+                Some(ServiceError::Refused { status: actual, .. }) if *actual == status
+            ));
+            if status == 404 {
+                assert_eq!(error.to_string(), HISTORY_HINT);
+            } else {
+                assert_eq!(error.to_string(), service_message);
+            }
+        }
     }
 }
