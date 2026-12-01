@@ -302,6 +302,48 @@ pub(super) fn collect_position_records<R: NodeReader>(
     Ok(records)
 }
 
+pub(super) fn unbonding_after_changes<R: NodeReader>(
+    map: &StateMap,
+    reader: &R,
+    limits: WalkLimits,
+    previous_root: Hash384,
+    mut principal: u128,
+) -> Result<u128, PosStateError> {
+    use crate::patricia::{LeafChange, diff_leaves};
+
+    let count_key = position_count_key();
+    for change in diff_leaves(
+        STAKE_MAP_CONFIG,
+        reader,
+        previous_root,
+        map.root(),
+        limits.max_nodes,
+    )? {
+        let (key, value, removed) = match &change {
+            LeafChange::Removed(key, value) => (*key, value, true),
+            LeafChange::Inserted(key, value) => (*key, value, false),
+        };
+        if key == count_key {
+            decode_position_count(value)?;
+            continue;
+        }
+        let record = decode_position_at_key(key, value)?;
+        if record.principal_is_bonded() {
+            continue;
+        }
+        principal = if removed {
+            principal
+                .checked_sub(record.principal_atoms())
+                .ok_or(MapError::SubtotalMismatch)?
+        } else {
+            principal
+                .checked_add(record.principal_atoms())
+                .ok_or(MapError::SubtotalOverflow)?
+        };
+    }
+    Ok(principal)
+}
+
 fn position_walk_limits(limits: WalkLimits) -> Result<WalkLimits, PosStateError> {
     if limits.max_leaves == 0 {
         return Ok(limits);

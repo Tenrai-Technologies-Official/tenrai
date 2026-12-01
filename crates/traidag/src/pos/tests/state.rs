@@ -128,6 +128,90 @@ fn authenticated_pos_state_commits_validator_and_principal() {
 }
 
 #[test]
+fn unbonding_principal_tracks_release_detachment_and_withdrawal() {
+    let mut state = PosState::empty();
+    let mut store = PosMemoryNodeStore::default();
+    let held = position();
+    let stake = StakePositionRecord::new(
+        Hash384([19; 48]),
+        lock(2),
+        lock(7),
+        Hash384([1; 48]),
+        0,
+        5_600,
+        1,
+        StakePositionKind::Delegated,
+        StakePositionLifecycle::Bonded,
+    )
+    .unwrap();
+    let exit = stake.request_exit(stake.position_nonce(), 2).unwrap();
+    let policy = UnbondingPolicy::new(10, 1).unwrap();
+    let released = exit.release(2, 4, policy).unwrap().unwrap();
+    let detached = released.detach_from_validator(12).unwrap();
+    let limits = WalkLimits::new(64, 2);
+    let mut previous_unbonding = 0;
+    for (index, (position, expected)) in [
+        (Some(stake), 0),
+        (Some(exit), 0),
+        (Some(released), 5_600),
+        (Some(detached), 5_600),
+        (None, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let previous = (state.stake_state_root(), previous_unbonding);
+        let mut overlay = state.overlay(
+            store.validator_reader(),
+            store.position_reader(),
+            store.pending_exit_reader(),
+        );
+        match position {
+            Some(record) if index == 0 => {
+                overlay.insert_position(held, 2).unwrap();
+                overlay.insert_position(record, 2).unwrap();
+            }
+            Some(record) => {
+                overlay.replace_position(record).unwrap();
+            }
+            None => {
+                overlay.remove_position(stake.position_id()).unwrap();
+            }
+        }
+        let update = overlay.finish().unwrap();
+        state = state.apply_to_memory_store(&mut store, &update).unwrap();
+        let reader = store.position_reader();
+        for previous in [None, Some(previous), Some((Hash384([255; 48]), 0))] {
+            assert_eq!(
+                state.unbonding_principal(reader, limits, previous),
+                Ok(expected)
+            );
+        }
+        assert_eq!(
+            state.unbonding_principal(
+                reader,
+                WalkLimits::new(0, 0),
+                Some((state.stake_state_root(), expected)),
+            ),
+            Ok(expected)
+        );
+        let total = state.stake_principal(reader).unwrap();
+        assert_eq!(
+            total,
+            held.principal_atoms() + position.map_or(0, |p| p.principal_atoms())
+        );
+        assert_eq!(
+            total - expected,
+            held.principal_atoms()
+                + position
+                    .filter(|record| record.principal_is_bonded())
+                    .map_or(0, |p| p.principal_atoms())
+        );
+        previous_unbonding = expected;
+    }
+}
+
+#[test]
 fn empty_pos_state_has_no_position_counter() {
     let state = PosState::empty();
     let store = PosMemoryNodeStore::default();

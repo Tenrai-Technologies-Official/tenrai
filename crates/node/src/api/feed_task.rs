@@ -105,7 +105,8 @@ async fn refresh(node: &NodeHost, feed: &Arc<Feed>) {
         let Some((chain, anchor)) = chain_and_anchor(&node) else {
             return;
         };
-        match snapshot::build(&chain, anchor) {
+        let previous = feed.snapshot();
+        match snapshot::build_with_previous(&chain, anchor, previous.as_deref()) {
             Ok(snapshot) => feed.store_snapshot(snapshot),
             Err(error) => tracing::warn!(%error, "node API could not rebuild its chain snapshot"),
         }

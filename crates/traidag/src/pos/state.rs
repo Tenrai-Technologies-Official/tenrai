@@ -87,6 +87,33 @@ impl PosState {
         Ok(self.positions.total(position_reader)?)
     }
 
+    pub fn unbonding_principal<R: NodeReader>(
+        &self,
+        reader: &R,
+        limits: WalkLimits,
+        previous: Option<(Hash384, u128)>,
+    ) -> Result<u128, PosStateError> {
+        if let Some((root, principal)) = previous {
+            match unbonding_after_changes(&self.positions, reader, limits, root, principal) {
+                Ok(amount) => return Ok(amount),
+                // Pruning may have removed nodes between two API snapshots.
+                Err(PosStateError::StateMap(MapError::MissingNode | MapError::ValidationLimit)) => {
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let principal = self
+            .position_records(reader, limits)?
+            .into_iter()
+            .filter(|record| !record.principal_is_bonded())
+            .try_fold(0_u128, |total, record| {
+                total
+                    .checked_add(record.principal_atoms())
+                    .ok_or(MapError::SubtotalOverflow)
+            })?;
+        Ok(principal)
+    }
+
     pub fn position_count<R: NodeReader>(&self, reader: &R) -> Result<u32, PosStateError> {
         position_count_from_map(&self.positions, reader)
     }

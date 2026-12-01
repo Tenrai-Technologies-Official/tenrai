@@ -4,12 +4,13 @@ use tenrai_client_api::{
     Hash384Hex, ManifestError, Network, NodeStatus, RuleChange, TransactionLimitsDto,
     TransactionManifest, TransactionMassRulesDto,
 };
-use tenrai_primitives::params::consensus::{
-    DAY_MILLIS, MAX_TRANSACTION_VALIDITY_CUTS, MAX_TRANSPARENT_PAYLOAD_BYTES,
+use tenrai_primitives::{
+    Hash384,
+    params::consensus::{DAY_MILLIS, MAX_TRANSACTION_VALIDITY_CUTS, MAX_TRANSPARENT_PAYLOAD_BYTES},
 };
 use tenrai_traidag::{
     ConsensusProfile, EmissionError, EpochRulesError, FinalizedAnchorDescriptor, FinalizedHead,
-    PosState, PosStateError, WorkMassError,
+    PosState, PosStateError, WorkMassError, patricia::WalkLimits,
 };
 use tenrai_traidag_storage::{FinalizedAnchorStoreError, FinalizedStateStoreError};
 use thiserror::Error;
@@ -28,6 +29,7 @@ pub(crate) struct ChainSnapshot {
     pub(crate) emission: EmissionSchedule,
     pub(crate) manifest: TransactionManifest,
     pub(crate) total_bonded: u128,
+    stake_state_root: Hash384,
     pub(crate) work_subsidy_per_day: u128,
     pub(crate) stake_subsidy_per_day: u128,
 }
@@ -48,6 +50,8 @@ pub(crate) enum SnapshotError {
     Manifest(#[from] ManifestError),
     #[error(transparent)]
     WorkMass(#[from] WorkMassError),
+    #[error("unbonding principal exceeds the total held stake")]
+    StakePrincipal,
     #[error("a protocol value does not fit the client schema")]
     Range,
 }
@@ -77,9 +81,18 @@ pub(crate) fn client_network(network: tenrai_traidag::Network) -> Network {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build(
     chain: &ChainStore,
     anchor: Option<FinalizedAnchorDescriptor>,
+) -> Result<ChainSnapshot, SnapshotError> {
+    build_with_previous(chain, anchor, None)
+}
+
+pub(crate) fn build_with_previous(
+    chain: &ChainStore,
+    anchor: Option<FinalizedAnchorDescriptor>,
+    previous: Option<&ChainSnapshot>,
 ) -> Result<ChainSnapshot, SnapshotError> {
     let view = chain
         .store()
@@ -99,12 +112,25 @@ pub(crate) fn build(
     let state = view.state();
     let reader = view.state_nodes();
     let committee = view.active_committee()?;
+    let stake_state_root = state.stake_state_root();
     let stake = PosState::from_roots(
         state.validator_registry_root(),
-        state.stake_state_root(),
+        stake_state_root,
         state.pending_exit_root(),
     )?;
-    let bonded = stake.stake_principal(&reader)?;
+    let limits = chain.rules().widest().epoch_snapshot_limits();
+    let unbonding = stake.unbonding_principal(
+        &reader,
+        WalkLimits::new(
+            limits.max_nodes_per_map() as usize,
+            limits.max_stake_positions() as usize,
+        ),
+        previous.map(|snapshot| (snapshot.stake_state_root, snapshot.supply.unbonding.atoms())),
+    )?;
+    let bonded = stake
+        .stake_principal(&reader)?
+        .checked_sub(unbonding)
+        .ok_or(SnapshotError::StakePrincipal)?;
     let daa = view.successor_daa()?;
     let emission = view.emission_state()?;
     let accounting = view.emission_accounting()?;
@@ -129,18 +155,9 @@ pub(crate) fn build(
     let minted = accounting.minted_atoms();
     let burned = accounting.burned_atoms();
     let circulating = state.utxo().subtotal();
-    let reserves = accounting
-        .work_reserve_atoms()
-        .saturating_add(accounting.stake_reserve_atoms());
     let private = view
         .tsp2_state()?
         .map_or(0, |private| private.confidential_atoms());
-    let unbonding = minted
-        .saturating_sub(burned)
-        .saturating_sub(circulating)
-        .saturating_sub(bonded)
-        .saturating_sub(reserves)
-        .saturating_sub(private);
 
     let execution = profile.execution_rules();
     let ledger = execution.ledger();
@@ -231,6 +248,7 @@ pub(crate) fn build(
             max_validity_cuts: MAX_TRANSACTION_VALIDITY_CUTS,
         },
         total_bonded: bonded,
+        stake_state_root,
         work_subsidy_per_day: per_day(reward.scheduled_work_atoms, cut_interval),
         stake_subsidy_per_day: per_day(reward.scheduled_stake_atoms, cut_interval),
     })

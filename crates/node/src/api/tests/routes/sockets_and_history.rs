@@ -395,6 +395,22 @@ async fn status_routes_answer_from_the_finalized_snapshot() {
 
     let (_, supply) = get(&router, "/v1/economics/supply").await;
     assert_eq!(supply["max_supply"], "20000000000000000");
+    assert_eq!(supply["bonded"], epoch["bonded"]);
+    let amount = |key| supply[key].as_str().unwrap().parse::<u128>().unwrap();
+    assert_eq!(
+        amount("total_supply"),
+        [
+            "circulating_supply",
+            "bonded",
+            "unbonding",
+            "private_supply",
+            "work_reserve",
+            "stake_reserve",
+        ]
+        .into_iter()
+        .map(amount)
+        .sum::<u128>()
+    );
 
     let (_, emission) = get(&router, "/v1/economics/emission").await;
     assert_ne!(emission["cut_subsidy"], "0");
