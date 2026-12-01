@@ -601,6 +601,10 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
                 .filter(|sent| sent.kind == "compound")
                 .count(),
         )
+        .put(
+            "pending_executable_compounds",
+            session.pending_executable_compounds(),
+        )
         .put("unconfirmed_incoming", session.incoming.len())
         .put("started_at_millis", state.started_at_millis)
         .doc("auto", state.auto.describe()))

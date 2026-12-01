@@ -26,16 +26,28 @@ pub(super) struct PublicState {
     after: Option<Hash384>,
     registration: Option<(Hash384, RegistrationExecutionVerifier)>,
 }
-#[cfg(test)]
 impl PublicState {
     pub(super) fn verified_height(&self) -> Option<u64> {
         self.verifier
             .as_ref()
-            .and_then(|verifier| verifier.verified_height())
+            .and_then(PublicSendVerifier::verified_height)
     }
 }
 
 impl Session {
+    pub(crate) fn pending_executable_compounds(&self) -> usize {
+        let height = self
+            .public_state
+            .key
+            .filter(|key| *key == (self.chain_id(), self.account.account()))
+            .and_then(|_| self.public_state.verified_height());
+        self.waiting()
+            .filter(|sent| {
+                sent.kind == "compound" && height.is_none_or(|height| sent.valid_until >= height)
+            })
+            .count()
+    }
+
     pub(super) fn public_trust(&self) -> Option<tenrai_traidag::TrustedGenesisFinalityBundle> {
         self.operations_trust().ok()
     }

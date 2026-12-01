@@ -3,6 +3,56 @@ pub(crate) mod fixture;
 pub(crate) mod harness;
 use fixture::{Basis, Proofs, input, output, point};
 use harness::Harness;
+
+#[tokio::test]
+async fn executable_compound_count_requires_a_current_scope_and_certified_expiry() {
+    let basis = Basis::new();
+    let compound = basis.compound(SpendLock::key_mldsa65([42; 40]).unwrap());
+    let payment = basis.sent_with_inputs([point(6), point(7)]);
+    let expiry = compound.valid_until;
+    let harness = Harness::new(Proofs::with_sent(basis, compound.clone(), expiry, |_| {
+        Vec::new()
+    }))
+    .await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![compound.clone(), payment], &operation)
+        .unwrap();
+
+    session.observe(expiry + 1);
+    assert!(session.public_verifier().unwrap());
+    assert_eq!(session.pending_executable_compounds(), 1);
+    for (height, executable) in [(expiry, 1), (expiry + 1, 0)] {
+        harness.switch_source(Proofs::new(height, |_| Vec::new()));
+        assert!(
+            session
+                .public_state
+                .verifier
+                .as_mut()
+                .unwrap()
+                .head_with_budget(&session.service, height, &mut FinalityPollBudget::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(session.pending_executable_compounds(), executable);
+        assert_eq!(session.waiting().count(), 2);
+        let reserved = session.reserved();
+        assert!(compound.spends.iter().all(|point| reserved.contains(point)));
+    }
+
+    session.public_state.key = Some((session.chain_id(), session.account.account() + 1));
+    assert_eq!(session.pending_executable_compounds(), 1);
+    session.public_state.key = Some((Hash384([255; 48]), session.account.account()));
+    assert_eq!(session.pending_executable_compounds(), 1);
+
+    let restored = harness.session().await;
+    assert_eq!(restored.pending_executable_compounds(), 1);
+    assert!(restored.waiting().any(|sent| sent == &compound));
+    assert_eq!(harness.posts(), 0);
+}
+
 fn intent() -> crate::transfer::PublicIntent {
     let signer = tenrai_auth::MlDsa65KeygenSeed::from_bytes([41; 32]);
     let address =

@@ -110,12 +110,9 @@ async fn pass(state: &State) -> Result<()> {
     let auto = &state.auto;
     let mut session = state.session.lock().await;
     // Serialize sweeps. Compounds can overlap on disjoint reserved inputs.
-    let busy = |session: &Session, kind: &str| {
-        let limit = match kind {
-            "compound" => MAX_OPEN_COMPOUND_TRANSFERS,
-            _ => 1,
-        };
-        session.waiting().filter(|sent| sent.kind == kind).count() >= limit
+    let busy = |session: &Session, kind: &str| match kind {
+        "compound" => session.pending_executable_compounds() >= MAX_OPEN_COMPOUND_TRANSFERS,
+        _ => session.waiting().any(|sent| sent.kind == kind),
     };
     let (gather, kind) = match &auto.sweep_to {
         Some(to) => {
