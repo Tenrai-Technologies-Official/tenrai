@@ -95,10 +95,110 @@ fn only_the_typed_public_index_error_is_retryable_for_the_certified_floor() {
     let untyped = Fault::from(anyhow::anyhow!(message)).to_json();
     assert_eq!(untyped["code"], -32000);
     assert_eq!(untyped["data"], json!({"retryable":false}));
-    let unknown =
-        Fault::from(anyhow::Error::new(PublicCoinIndexBehind).context(OutcomeUnknown)).to_json();
+    assert!(sync_deferral(&anyhow::anyhow!(message)).is_none());
+    let unknown = anyhow::Error::new(PublicCoinIndexBehind).context(OutcomeUnknown);
+    assert!(sync_deferral(&unknown).is_none());
+    let unknown = Fault::from(unknown).to_json();
     assert_eq!(unknown["code"], -32002);
     assert_eq!(unknown["data"], json!({"retryable":false}));
+}
+
+#[tokio::test]
+async fn a_coin_index_lag_repeats_the_scoped_deferral_without_reauthorizing_recovery() {
+    use crate::session::{
+        OperationLock,
+        public_settlement::tests::{fixture::Proofs, harness::Harness},
+    };
+    use tenrai_primitives::Hash384;
+    use tenrai_traidag::{UtxoRecord, UtxoSource};
+    use tenrai_wire::OutPoint;
+
+    let harness = Harness::new(Proofs::new(9, |_| Vec::new())).await;
+    let mut session = harness.session().await;
+    let request_id = "payout-after-index-lag";
+    let archive_id = session.public_archive_identity().unwrap();
+    let account = session.account.account();
+    let chain_id = session.chain_id();
+    let scope = |recovery_only| {
+        RequestScope::from_fields(
+            Some(request_id),
+            Some(archive_id.clone()),
+            Some(account),
+            Some(chain_id.to_hex()),
+            Some(recovery_only),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let recipient = session.receive_address().unwrap();
+    let intent = transfer::PublicIntent::send(
+        session.network(),
+        &recipient.address,
+        "1",
+        "minimum",
+        &[],
+        false,
+        false,
+    )
+    .unwrap();
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .begin_public_request(Some(request_id), intent.clone(), Some(&scope(false)))
+        .unwrap();
+    let expected = json!({
+        "outcome": "deferred",
+        "reason": "node_sync",
+        "request_id": request_id,
+        "request_archive_id": archive_id,
+        "account": account,
+        "chain_id": chain_id.to_hex(),
+    });
+    let cause = sync_deferral(&NotSynced("catching up".to_owned()).into()).unwrap();
+    let answer = defer_payment(&mut session, request_id, cause)
+        .unwrap_or_else(|fault| panic!("{}", fault.message));
+    assert_eq!(serde_json::to_value(answer).unwrap(), expected);
+    session
+        .begin_public_request(None, intent.clone(), None)
+        .unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    drop(operation);
+    let settled = session.settle().await.unwrap();
+    assert_eq!(settled.done[0].1, tenrai_wallet::Settlement::Unknown);
+    drop(session);
+
+    let coin = UtxoRecord::new(
+        OutPoint {
+            transaction_id: Hash384([43; 48]),
+            output_index: 0,
+        },
+        100_000_000,
+        recipient.lock,
+        1,
+        UtxoSource::Regular,
+    )
+    .unwrap();
+    harness.switch_source(Proofs::new(5, |_| vec![coin]));
+    let mut retry = harness.session().await;
+    harness.coin_snapshot(&retry.account.addresses(), &recipient.address, coin);
+    let _operation = retry.begin(false).await.unwrap();
+    retry
+        .begin_public_request(Some(request_id), intent.clone(), Some(&scope(false)))
+        .unwrap();
+    let error = retry.ensure_public_coins_current().unwrap_err();
+    let cause = sync_deferral(&error).unwrap();
+    assert_eq!(cause, "coin_index_behind");
+    let answer = defer_payment(&mut retry, request_id, cause)
+        .unwrap_or_else(|fault| panic!("{}", fault.message));
+    assert_eq!(serde_json::to_value(answer).unwrap(), expected);
+    assert_eq!(harness.posts(), 0);
+
+    retry
+        .begin_public_request(Some(request_id), intent, Some(&scope(true)))
+        .unwrap();
+    let error = retry.public_request_recovery(request_id).unwrap_err();
+    assert!(error.is::<crate::journal::RequestNotArchived>());
 }
 
 #[test]

@@ -265,10 +265,15 @@ async fn spend_payment(
             );
         }
         Err(error) => {
+            let cause = if transfer::compound_needed(&error) {
+                Some("compound_needed")
+            } else {
+                sync_deferral(&error)
+            };
             if let Some(id) = deferral_request
-                && transfer::compound_needed(&error)
+                && let Some(cause) = cause
             {
-                return defer_payment(&mut session, id, "compound_needed");
+                return defer_payment(&mut session, id, cause);
             }
             return Err(error.into());
         }
@@ -277,21 +282,42 @@ async fn spend_payment(
         return Ok(receipt);
     }
     let result = execute(state, &mut session, &operation, &rules, vec![step], dry_run).await;
-    // The sync check in reserve runs before the first submission.
+    // Both sync errors are checked before the signed originals are archived.
     if let Some(id) = deferral_request
-        && result.as_ref().is_err_and(|error| error.is::<NotSynced>())
+        && let Err(error) = &result
+        && let Some(cause) = sync_deferral(error)
     {
-        return defer_payment(&mut session, id, "node_sync");
+        return defer_payment(&mut session, id, cause);
     }
     first(result?)
 }
 
-fn defer_payment(session: &mut Session, id: &str, reason: &str) -> Result<Doc, Fault> {
+pub(super) fn sync_deferral(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<OutcomeUnknown>() {
+        return None;
+    }
+    if error.is::<PublicCoinIndexBehind>() {
+        Some("coin_index_behind")
+    } else if error.is::<NotSynced>() {
+        Some("node_sync")
+    } else {
+        None
+    }
+}
+
+pub(super) fn defer_payment(session: &mut Session, id: &str, cause: &str) -> Result<Doc, Fault> {
+    let reason = if cause == "coin_index_behind" {
+        "node_sync"
+    } else {
+        cause
+    };
+    let archive_id = session.public_archive_identity()?;
+    tracing::info!(request_id = id, cause, "payment deferred before submission");
     Ok(Doc::new()
         .put("outcome", "deferred")
         .put("reason", reason)
         .put("request_id", id)
-        .put("request_archive_id", session.public_archive_identity()?)
+        .put("request_archive_id", archive_id)
         .put("account", session.account.account())
         .put("chain_id", session.chain_id().to_hex()))
 }
