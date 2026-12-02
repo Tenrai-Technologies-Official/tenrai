@@ -22,6 +22,7 @@ const SHARE_BATCH_TIME: Duration = Duration::from_millis(32);
 const AUTO_MIN_BATCH: u32 = 64;
 const AUTO_BUFFER_BUDGET: u64 = 64 << 20;
 const EXPECTED_FINDS_PER_BATCH: u128 = 24;
+const EXPECTED_SINGLE_JOB_FINDS_PER_BATCH: u128 = 2;
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 const STEADY: Duration = Duration::from_secs(600);
@@ -243,7 +244,7 @@ fn mine(
         let max = if fixed {
             memory_max
         } else {
-            target_batch_max(&job.block_target, memory_max)
+            target_batch_max(&job.block_target, memory_max, job.single_block)
         };
         tuner.set_limits(max, batch_time(&job.target, max));
         let batch = tuner.batch();
@@ -311,8 +312,13 @@ fn auto_batch_max(memory: u64) -> u32 {
     ((memory / 64).min(AUTO_BUFFER_BUDGET) / ATTEMPT_BYTES).max(u64::from(AUTO_MIN_BATCH)) as u32
 }
 
-fn target_batch_max(target: &[u8; 32], memory_max: u32) -> u32 {
-    let expected = (EXPECTED_FINDS_PER_BATCH << 64) / target_prefix(target);
+fn target_batch_max(block_target: &[u8; 32], memory_max: u32, single_block: bool) -> u32 {
+    let finds = if single_block {
+        EXPECTED_SINGLE_JOB_FINDS_PER_BATCH
+    } else {
+        EXPECTED_FINDS_PER_BATCH
+    };
+    let expected = (finds << 64) / target_prefix(block_target);
     expected.clamp(u128::from(AUTO_MIN_BATCH), u128::from(memory_max)) as u32
 }
 

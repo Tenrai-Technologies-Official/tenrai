@@ -17,9 +17,12 @@ fn automatic_batches_are_limited_by_block_target_and_buffer_budget() {
 
     let card = auto_batch_max(11 << 30);
     let target = target_for(&ShareDifficulty::from_u64(62));
-    assert!((1487..=1488).contains(&target_batch_max(&target, card)));
-    assert_eq!(target_batch_max(&[0; 32], card), card);
-    assert_eq!(target_batch_max(&[u8::MAX; 32], card), AUTO_MIN_BATCH);
+    assert!((1487..=1488).contains(&target_batch_max(&target, card, false)));
+    assert_eq!(target_batch_max(&[0; 32], card, false), card);
+    assert_eq!(
+        target_batch_max(&[u8::MAX; 32], card, false),
+        AUTO_MIN_BATCH
+    );
     assert!(u64::from(card) * ATTEMPT_BYTES <= AUTO_BUFFER_BUDGET);
     assert!(auto_batch_max(2 << 30) < card);
 }
@@ -30,11 +33,26 @@ fn share_heavy_jobs_use_shorter_launches_without_limiting_the_block_batch() {
 
     let share = target_for(&ShareDifficulty::from_u64(16));
     let block = target_for(&ShareDifficulty::from_u64(65_536));
-    let batch = target_batch_max(&block, 8192);
-    assert!(batch > target_batch_max(&share, 8192));
+    let batch = target_batch_max(&block, 8192, false);
+    assert!(batch > target_batch_max(&share, 8192, false));
     assert_eq!(batch_time(&share, batch), SHARE_BATCH_TIME);
     assert_eq!(batch_time(&share, 512), TARGET_BATCH_TIME);
     assert_eq!(batch_time(&block, batch), TARGET_BATCH_TIME);
+}
+
+#[test]
+fn single_block_jobs_use_smaller_batches_at_the_same_network_difficulty() {
+    use tenrai_mining::stratum::{ShareDifficulty, target_for};
+    let block = target_for(&ShareDifficulty::from_u64(1000));
+    let share = target_for(&ShareDifficulty::from_u64(16));
+    let memory_max = 32_768;
+    let single = target_batch_max(&block, memory_max, true);
+    let reusable = target_batch_max(&block, memory_max, false);
+    assert!((1999..=2000).contains(&single));
+    assert!((23_999..=24_000).contains(&reusable));
+    assert_eq!(batch_time(&share, single), SHARE_BATCH_TIME);
+    assert_eq!(batch_time(&block, single), TARGET_BATCH_TIME);
+    assert_eq!(target_batch_max(&block, 1024, true), 1024);
 }
 
 #[test]

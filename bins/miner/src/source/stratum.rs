@@ -748,7 +748,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn install_job(&mut self, notice: JobNotice, job: Job, received: Instant) -> u64 {
+    fn install_job(&mut self, notice: JobNotice, mut job: Job, received: Instant) -> u64 {
         tracing::debug!(
             "job {} at height {}, share difficulty {}",
             short(&job.id),
@@ -759,6 +759,7 @@ impl Session<'_> {
         let light = job.tenq.dataset().is_none();
         let share_difficulty = difficulty_of(&job.target).as_f64();
         let network_difficulty = difficulty_of(&job.block_target).as_f64();
+        job.single_block = notice.single_block;
         let serial = self.shared.work.publish(Some(job));
         self.job_at = Some(received);
         if let Some(since) = self.idle_since.take() {

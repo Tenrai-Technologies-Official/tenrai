@@ -288,6 +288,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
         .await
         .unwrap();
     let first = work.current().unwrap();
+    assert!(first.single_block);
     session.cache_standby(standby_notice());
     assert!(session.standby.is_empty());
     session.standby_support = StandbySupport::Enabled;
@@ -328,6 +329,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
     assert_eq!(submitted["params"][1], first.id);
     assert!(first.consumed());
     assert_eq!(replacement.id, "cd".repeat(48));
+    assert!(replacement.single_block);
     assert_ne!(replacement.preimage, first.preimage);
     assert!(session.standby.is_empty());
 
