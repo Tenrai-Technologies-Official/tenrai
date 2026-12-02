@@ -192,6 +192,126 @@ fn revalidation_rejects_a_missing_genesis_proposer_priority_record() {
 }
 
 #[test]
+fn reopening_restores_the_missing_genesis_priority_in_a_masked_store() {
+    let (profile, bundle, nodes) = bundle_and_nodes(RegistrationQueue::default().root());
+    let path = test_directory("genesis-priority-restore-masked");
+    let mask_key = [21; 32];
+    let open = || {
+        TraiDagStore::open_with_genesis_state_masked(
+            &path,
+            profile.into(),
+            &bundle,
+            &nodes,
+            mask_key,
+        )
+        .unwrap()
+    };
+    let genesis = bundle.descriptor();
+    let signer = bundle.committee(profile).unwrap().active()[0].consensus_public_key;
+    let priority = bundle.proposer_priority_state();
+    {
+        let store = open();
+        store
+            .require_validator_signer_continuity(&signer, true)
+            .unwrap();
+        store
+            .db
+            .delete_cf(
+                &store.cf(schema::CF_STATE_VALUE).unwrap(),
+                priority.root().as_bytes(),
+            )
+            .unwrap();
+    }
+    {
+        let store = open();
+        store.verify_genesis_state(profile.into(), &bundle).unwrap();
+        assert_eq!(
+            store.finalized_head(genesis, profile.into()).unwrap(),
+            genesis.finalized_head()
+        );
+        assert!(store.has_validator_signer_continuity(&signer).unwrap());
+        let stored_bytes = store
+            .get_value(schema::CF_STATE_VALUE, priority.root().as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_bytes, priority.to_bytes());
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn reopening_checks_the_genesis_committee_before_restoring_priority() {
+    let (profile, bundle, nodes) = bundle_and_nodes(RegistrationQueue::default().root());
+    let path = test_directory("genesis-priority-restore-committee");
+    let key = bundle.proposer_priority_state().root();
+    let open = || TraiDagStore::open_with_genesis_state(&path, profile.into(), &bundle, &nodes);
+    let identity = crate::StoreIdentity::from_genesis(bundle.descriptor()).unwrap();
+    {
+        let store = open().unwrap();
+        store
+            .db
+            .delete_cf(&store.cf(schema::CF_STATE_VALUE).unwrap(), key.as_bytes())
+            .unwrap();
+        store
+            .db
+            .delete_cf(
+                &store.cf(schema::CF_COMMITTEE_MEMBERS).unwrap(),
+                bundle.epoch_snapshot().committee_members_root().as_bytes(),
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        open(),
+        Err(GenesisStateBootstrapError::CommitteeMembers(_))
+    ));
+    {
+        let (store, _) = TraiDagStore::open_with_identity(&path, identity).unwrap();
+        assert_eq!(
+            store
+                .get_value(schema::CF_STATE_VALUE, key.as_bytes())
+                .unwrap(),
+            None
+        );
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn reopening_does_not_replace_a_present_invalid_genesis_priority() {
+    let (profile, bundle, nodes) = bundle_and_nodes(RegistrationQueue::default().root());
+    let path = test_directory("genesis-priority-restore-invalid");
+    let key = bundle.proposer_priority_state().root();
+    let open = || TraiDagStore::open_with_genesis_state(&path, profile.into(), &bundle, &nodes);
+    {
+        let store = open().unwrap();
+        store
+            .db
+            .put_cf(
+                &store.cf(schema::CF_STATE_VALUE).unwrap(),
+                key.as_bytes(),
+                b"invalid",
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        open(),
+        Err(GenesisStateBootstrapError::ProposerPriority(_))
+    ));
+    let identity = crate::StoreIdentity::from_genesis(bundle.descriptor()).unwrap();
+    {
+        let (store, _) = TraiDagStore::open_with_identity(&path, identity).unwrap();
+        assert_eq!(
+            store
+                .get_value(schema::CF_STATE_VALUE, key.as_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(b"invalid".as_slice())
+        );
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn revalidation_rejects_missing_or_invalid_genesis_emission_accounting() {
     let (profile, bundle, nodes) = bundle_and_nodes(RegistrationQueue::default().root());
     let path = test_directory("genesis-state-emission-accounting-record");

@@ -238,8 +238,7 @@ impl TraiDagStore {
             .collect()
     }
 
-    /// Heights whose records stay whatever their age: the anchor of a store restored from a
-    /// snapshot, which it checks each time it opens, and a checkpoint the node was built with.
+    /// Roots checked at startup stay even when they are shared with a retiring cut.
     fn heights_kept_for_good(
         &self,
         checkpoint: Option<u64>,
@@ -250,7 +249,7 @@ impl TraiDagStore {
             .transpose()
             .map_err(|_| HistoryRetirementError::HeightIndexMalformed)?
             .map(|head| head.height());
-        Ok(anchor.into_iter().chain(checkpoint).collect())
+        Ok(std::iter::once(0).chain(anchor).chain(checkpoint).collect())
     }
 
     /// Going through all stake positions each pass would cost more than what it frees.

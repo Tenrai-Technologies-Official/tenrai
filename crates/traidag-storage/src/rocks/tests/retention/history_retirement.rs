@@ -173,6 +173,39 @@ fn a_root_a_kept_state_holds_stays() {
 }
 
 #[test]
+fn retirement_keeps_a_genesis_priority_reused_by_an_old_cut() {
+    let path = test_directory("history-retirement-genesis-priority");
+    {
+        let store = TraiDagStore::open(&path, identity()).unwrap();
+        let genesis_id = root(70);
+        let genesis = state(0, 40, 50);
+        let mut batch = WriteBatch::default();
+        batch.put_cf(
+            &store.cf(schema::CF_CUT_HEIGHT).unwrap(),
+            0_u64.to_be_bytes(),
+            genesis_id.as_bytes(),
+        );
+        batch.put_cf(
+            &store.cf(schema::CF_CUT_STATE).unwrap(),
+            genesis_id.as_bytes(),
+            genesis.encode(),
+        );
+        store.write_sync(batch).unwrap();
+
+        write_value(&store, 50, 10);
+        write_value(&store, 41, 10);
+        let kept = store
+            .states_at(&store.heights_kept_for_good(None).unwrap())
+            .unwrap();
+        retire(&store, 10, state(10, 41, 50), state(11, 42, 51), &kept);
+
+        assert!(holds(&store, 50));
+        assert!(!holds(&store, 41));
+    }
+    remove_test_directory(path);
+}
+
+#[test]
 fn a_value_a_held_cut_kept_goes_with_it_unless_a_state_above_holds_it() {
     let path = test_directory("history-retirement-held-values");
     {

@@ -286,7 +286,7 @@ impl TraiDagStore {
             Ok(()) => {}
             Err(GenesisStateBootstrapError::Head(GenesisBootstrapError::AlreadyInitialized))
             | Err(GenesisStateBootstrapError::AlreadyInitialized) => {
-                store.verify_genesis_state(rules, bundle)?;
+                store.verify_genesis_state_inner(rules, bundle, true)?;
             }
             Err(error) => return Err(error),
         };
@@ -436,6 +436,15 @@ impl TraiDagStore {
         rules: RuleSchedule,
         bundle: &GenesisStateBundle,
     ) -> Result<(), GenesisStateBootstrapError> {
+        self.verify_genesis_state_inner(rules, bundle, false)
+    }
+
+    fn verify_genesis_state_inner(
+        &self,
+        rules: RuleSchedule,
+        bundle: &GenesisStateBundle,
+        restore_missing_priority: bool,
+    ) -> Result<(), GenesisStateBootstrapError> {
         let state = bundle.resolved_state(rules.genesis())?.state();
         let settlement = ensure_supported_roots(rules, bundle, state)?;
         self.assert_genesis_descriptor(bundle.descriptor())?;
@@ -516,20 +525,6 @@ impl TraiDagStore {
             return Err(GenesisStateBootstrapError::SettlementStateMismatch);
         }
 
-        let expected_priority = bundle.proposer_priority_state();
-        let durable_priority = self
-            .get_value(schema::CF_STATE_VALUE, expected_priority.root().as_bytes())?
-            .ok_or(GenesisStateBootstrapError::ProposerPriorityStateMissing)?;
-        let durable_priority = ProposerPriorityState::from_bytes(
-            &durable_priority,
-            &bundle.committee(rules.genesis())?,
-        )?;
-        if &durable_priority != expected_priority
-            || durable_priority.root() != state.proposer_priority_root()
-        {
-            return Err(GenesisStateBootstrapError::ProposerPriorityStateMismatch);
-        }
-
         let durable_members =
             self.committee_members(rules, bundle.epoch_snapshot().committee_members_root())?;
         if &durable_members != bundle.committee_members() {
@@ -537,7 +532,26 @@ impl TraiDagStore {
         }
 
         let reader = RocksGenesisNodeReader { store: self };
-        validate_committed_state(rules, bundle, state, &reader)
+        validate_committed_state(rules, bundle, state, &reader)?;
+
+        let expected_priority = bundle.proposer_priority_state();
+        let key = state.proposer_priority_root();
+        let committee = bundle.committee(rules.genesis())?;
+        let durable_priority = match self.get_value(schema::CF_STATE_VALUE, key.as_bytes())? {
+            Some(bytes) => ProposerPriorityState::from_bytes(&bytes, &committee)?,
+            None if restore_missing_priority => {
+                let bytes = expected_priority.to_bytes();
+                let mut batch = WriteBatch::default();
+                self.put_value(&mut batch, schema::CF_STATE_VALUE, key.as_bytes(), &bytes)?;
+                self.write_sync(batch)?;
+                return Ok(());
+            }
+            None => return Err(GenesisStateBootstrapError::ProposerPriorityStateMissing),
+        };
+        if &durable_priority != expected_priority || durable_priority.root() != key {
+            return Err(GenesisStateBootstrapError::ProposerPriorityStateMismatch);
+        }
+        Ok(())
     }
 
     fn append_identity_if_needed(

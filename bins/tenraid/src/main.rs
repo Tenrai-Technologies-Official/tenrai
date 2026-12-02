@@ -13,62 +13,72 @@ mod validator_heartbeat;
 mod validator_signer;
 
 use anyhow::{Result, bail};
-use cli::{Command, LogArgs, ResetArgs};
+use cli::{ChainArgs, Command, LogArgs, ResetArgs};
 use paths::{Chain, Reset, print_head};
+use std::{future::Future, process::ExitCode};
 use tenrai_mining::console::{self, LogOptions};
 use tenrai_node::StorageConfig;
 
 /// The node runs on a thread of its own: Windows gives the main thread 1 MiB of stack, and a
 /// snapshot start checks and installs a whole state before its runtime spreads the work.
 const NODE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+const HISTORY_RECOVERY_EXIT_CODE: u8 = 75;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // Keep high-resolution timers active for QUIC pacing until shutdown.
     let _fine_timers = tenrai_platform::fine_timers();
+    run_on_node_thread(node_main)
+}
+
+fn run_on_node_thread<F>(run: impl FnOnce() -> F + Send + 'static) -> Result<ExitCode>
+where
+    F: Future<Output = Result<ExitCode>>,
+{
     let node = std::thread::Builder::new()
         .name("tenraid".to_owned())
         .stack_size(NODE_THREAD_STACK_BYTES)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(node_main())
+                .block_on(run())
         })?;
     node.join()
         .map_err(|_| anyhow::anyhow!("the tenraid thread panicked"))?
 }
 
-async fn node_main() -> Result<()> {
+async fn node_main() -> Result<ExitCode> {
     tenrai_transport::install_pinned_provider()?;
     let cli = start::parse(std::env::args_os());
-    let chain = match cli.command {
+    match cli.command {
         Command::Run(args) => return Box::pin(run_command(*args, cli.log)).await,
-        Command::Init(args) => ("initialized", args),
-        Command::Inspect(args) => ("chain", args),
-        Command::VerifyStore(args) => ("verified", args),
-        Command::ResetDb(args) => return reset(&args, Reset::Database),
-        Command::ResetPeers(args) => return reset(&args, Reset::PeerBook),
-        Command::ValidatorEndpoint(args) => return overlay_endpoint::print(&args),
+        Command::Init(args) => print_command_head("initialized", &args, &cli.log),
+        Command::Inspect(args) => print_command_head("chain", &args, &cli.log),
+        Command::VerifyStore(args) => print_command_head("verified", &args, &cli.log),
+        Command::ResetDb(args) => reset(&args, Reset::Database),
+        Command::ResetPeers(args) => reset(&args, Reset::PeerBook),
+        Command::ValidatorEndpoint(args) => overlay_endpoint::print(&args),
         Command::PrepareGenesisValidatorSigner(args) => {
-            return validator_signer::prepare_genesis_validator_signer(&args);
+            validator_signer::prepare_genesis_validator_signer(&args)
         }
-        Command::Genesis(args) => return paths::print_genesis(&Chain::locate(&args)?),
-        Command::ResetIdentity(args) => return reset(&args, Reset::Identity),
-    };
-    init_logging(&cli.log)?;
-    let (label, args) = chain;
-    print_head(
-        label,
-        &Chain::locate(&args)?.open(StorageConfig::default())?,
-    )
+        Command::Genesis(args) => paths::print_genesis(&Chain::locate(&args)?),
+        Command::ResetIdentity(args) => reset(&args, Reset::Identity),
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
-async fn run_command(args: cli::RunArgs, log: LogArgs) -> Result<()> {
+fn print_command_head(label: &str, args: &ChainArgs, log: &LogArgs) -> Result<()> {
+    init_logging(log)?;
+    print_head(label, &Chain::locate(args)?.open(StorageConfig::default())?)
+}
+
+async fn run_command(args: cli::RunArgs, log: LogArgs) -> Result<ExitCode> {
     match run::run(args, log).await? {
-        run::RunExit::Stopped => Ok(()),
+        run::RunExit::Stopped => Ok(ExitCode::SUCCESS),
         run::RunExit::RestartForHistoryRecovery => {
             eprintln!("tenraid recorded a history recovery handoff; restart required");
-            std::process::exit(75);
+            // Return through the runtime so active snapshot workers can finish.
+            Ok(ExitCode::from(HISTORY_RECOVERY_EXIT_CODE))
         }
     }
 }
@@ -106,4 +116,36 @@ pub(crate) fn init_logging(log: &LogArgs) -> Result<()> {
         stderr: false,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn recovery_exit_waits_for_blocking_workers() -> Result<()> {
+        let (finished, completion) = mpsc::channel();
+        let status = run_on_node_thread(|| async move {
+            let (sender, receiver) = mpsc::channel::<()>();
+            tokio::spawn(async move {
+                let _sender = sender;
+                std::future::pending::<()>().await;
+            });
+            let (started, ready) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                assert_eq!(
+                    receiver.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
+                finished.send(()).unwrap();
+            });
+            ready.await?;
+            Ok(ExitCode::from(HISTORY_RECOVERY_EXIT_CODE))
+        })?;
+        assert_eq!(status, ExitCode::from(HISTORY_RECOVERY_EXIT_CODE));
+        completion.try_recv()?;
+        Ok(())
+    }
 }
