@@ -12,7 +12,7 @@ fn gpu_duty_cycle_sets_the_period_between_batches() {
 }
 
 #[test]
-fn automatic_batches_are_limited_by_share_target_and_buffer_budget() {
+fn automatic_batches_are_limited_by_block_target_and_buffer_budget() {
     use tenrai_mining::stratum::{ShareDifficulty, target_for};
 
     let card = auto_batch_max(11 << 30);
@@ -22,6 +22,19 @@ fn automatic_batches_are_limited_by_share_target_and_buffer_budget() {
     assert_eq!(target_batch_max(&[u8::MAX; 32], card), AUTO_MIN_BATCH);
     assert!(u64::from(card) * ATTEMPT_BYTES <= AUTO_BUFFER_BUDGET);
     assert!(auto_batch_max(2 << 30) < card);
+}
+
+#[test]
+fn share_heavy_jobs_use_shorter_launches_without_limiting_the_block_batch() {
+    use tenrai_mining::stratum::{ShareDifficulty, target_for};
+
+    let share = target_for(&ShareDifficulty::from_u64(16));
+    let block = target_for(&ShareDifficulty::from_u64(65_536));
+    let batch = target_batch_max(&block, 8192);
+    assert!(batch > target_batch_max(&share, 8192));
+    assert_eq!(batch_time(&share, batch), SHARE_BATCH_TIME);
+    assert_eq!(batch_time(&share, 512), TARGET_BATCH_TIME);
+    assert_eq!(batch_time(&block, batch), TARGET_BATCH_TIME);
 }
 
 #[test]

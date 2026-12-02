@@ -42,6 +42,9 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 
+mod batch;
+use batch::BatchCollection;
+
 const AGENT: &str = concat!("tenrai-miner/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -56,6 +59,7 @@ const ENABLE_STANDBY_ID: u64 = 3;
 const MAX_STANDBY_WINDOW: usize = 6;
 const MAX_STANDBY_FINDS: usize = 64;
 const MAX_PENDING: usize = 1_024;
+const MAX_PENDING_WITH_SHARES: usize = 8;
 /// Bridges and pools close a connection above 100 requests a second; blocks go before shares.
 const SHARES_PER_SECOND: usize = 50;
 const SUBMITS_PER_SECOND: usize = 90;
@@ -110,11 +114,13 @@ struct StandbyJob {
     notice: JobNotice,
     work: Job,
     received: Instant,
+    batchable: bool,
 }
 
 struct PromotedJob {
     predecessor: u64,
     serial: u64,
+    batchable: bool,
 }
 
 struct Session<'a> {
@@ -128,6 +134,8 @@ struct Session<'a> {
     authorized: bool,
     standby_support: StandbySupport,
     standby_window: usize,
+    standby_batch: bool,
+    batch: Option<BatchCollection>,
     standby: VecDeque<StandbyJob>,
     promoted: VecDeque<PromotedJob>,
     held: VecDeque<Solution>,
@@ -303,6 +311,8 @@ async fn connect(
         authorized: false,
         standby_support: StandbySupport::Disabled,
         standby_window: 1,
+        standby_batch: false,
+        batch: None,
         standby: VecDeque::new(),
         promoted: VecDeque::new(),
         held: VecDeque::new(),
@@ -410,6 +420,7 @@ impl Session<'_> {
         .await?;
         loop {
             let job_ends = self.job_at.map(|at| at + JOB_MAX_AGE);
+            let batch_ends = self.batch.as_ref().map(|batch| batch.deadline);
             let retry_at = self
                 .next_confirmed_find()
                 .and_then(|index| self.confirmed_block_retry_at(index));
@@ -417,8 +428,11 @@ impl Session<'_> {
                 () = tokio::time::sleep_until(job_ends.unwrap_or_else(Instant::now).into()), if job_ends.is_some() => {
                     self.wait_for_work();
                 }
-                () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => {
-                    self.flush_confirmed(&mut wire).await?;
+                () = tokio::time::sleep_until(batch_ends.unwrap_or_else(Instant::now).into()), if batch_ends.is_some() => {
+                    self.flush_batch(&mut wire, true).await?;
+                }
+                () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() && batch_ends.is_none() => {
+                    self.flush_confirmed(&mut wire, true).await?;
                 }
                 event = timeout(IDLE_TIMEOUT, wire.next()) => {
                     let event = event
@@ -426,12 +440,16 @@ impl Session<'_> {
                         .context("the bridge closed the connection")??;
                     match event {
                         Event::Standard(ClientEvent::Message(message)) => {
+                            if self.batch.is_some() && matches!(message, ServerMessage::Notify(_)) {
+                                self.flush_batch(&mut wire, false).await?;
+                            }
                             if self.handle(message).await? && once {
                                 return Ok(());
                             }
-                            self.flush_confirmed(&mut wire).await?;
+                            self.flush_confirmed(&mut wire, true).await?;
                             if self.authorized && self.standby_support == StandbySupport::Offered {
-                                wire.enable_standby(ENABLE_STANDBY_ID, self.standby_window).await?;
+                                self.standby_batch &= !once;
+                                wire.enable_standby(ENABLE_STANDBY_ID, self.standby_window, self.standby_batch).await?;
                                 self.standby_support = StandbySupport::Requested;
                             }
                         }
@@ -483,6 +501,8 @@ impl Session<'_> {
                         .unwrap_or(1)
                         .clamp(1, MAX_STANDBY_WINDOW as u64)
                         as usize;
+                    let standby_batch = standby_window > 1
+                        && result.get("standby_batch_v1") == Some(&Value::Bool(true));
                     let result: SubscribeResult = serde_json::from_value(result)?;
                     let expected = self.pool.protocol.id();
                     ensure!(
@@ -532,6 +552,7 @@ impl Session<'_> {
                     self.prefix = Some(prefix);
                     if standby_offered {
                         self.standby_window = standby_window;
+                        self.standby_batch = standby_batch;
                         self.standby_support = StandbySupport::Offered;
                     }
                     let protocol = self.pool.protocol.name();
@@ -773,6 +794,7 @@ impl Session<'_> {
     }
 
     fn revoke_standby(&mut self) {
+        self.batch = None;
         self.standby.clear();
         self.held.clear();
         let latest = self.recent.back().map(|job| job.serial);
@@ -792,7 +814,14 @@ impl Session<'_> {
         }
     }
 
-    fn cache_standby(&mut self, StandbyNotice { replaces, job }: StandbyNotice) {
+    fn cache_standby(
+        &mut self,
+        StandbyNotice {
+            replaces,
+            job,
+            batchable,
+        }: StandbyNotice,
+    ) {
         if self.standby_support != StandbySupport::Enabled
             || self.standby.len() >= self.standby_window
             || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
@@ -850,6 +879,7 @@ impl Session<'_> {
             notice: job,
             work,
             received: Instant::now(),
+            batchable,
         });
         if let Some(job) = self.recent.back()
             && (job.status == JobStatus::QueuedBlock
@@ -898,10 +928,13 @@ impl Session<'_> {
             .then(|| self.sent[0] + SUBMIT_INTERVAL)
     }
 
-    async fn flush_confirmed<S>(&mut self, wire: &mut Wire<S>) -> Result<()>
+    async fn flush_confirmed<S>(&mut self, wire: &mut Wire<S>, allow_batch: bool) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if self.batch.is_some() {
+            return Ok(());
+        }
         if self.job_at.is_some_and(|at| at.elapsed() >= JOB_MAX_AGE) {
             self.wait_for_work();
             return Ok(());
@@ -921,6 +954,9 @@ impl Session<'_> {
             if self.confirmed_block_retry_at(index).is_some() {
                 break;
             }
+            if allow_batch && self.resume_batch(self.held[index].serial) {
+                break;
+            }
             let solution = self.held.remove(index).expect("located a confirmed find");
             if solution.block
                 && let Some(job) = self
@@ -931,7 +967,7 @@ impl Session<'_> {
             {
                 job.status = JobStatus::Active;
             }
-            self.send_solution(wire, solution).await?;
+            self.send_confirmed(wire, solution).await?;
         }
         Ok(())
     }
@@ -940,14 +976,33 @@ impl Session<'_> {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        self.start_batch(&solution);
         if self
             .promoted
             .iter()
             .any(|job| job.serial == solution.serial)
+            || self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.head == solution.serial)
         {
             self.hold_find(solution);
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| self.batch_ready(batch))
+            {
+                self.flush_batch(wire, true).await?;
+            }
             return Ok(());
         }
+        self.send_confirmed(wire, solution).await
+    }
+
+    async fn send_confirmed<S>(&mut self, wire: &mut Wire<S>, solution: Solution) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let block = solution.block.then_some(solution.serial);
         if let Some(message) = self.submit(solution) {
             wire.send(message).await?;
@@ -984,6 +1039,7 @@ impl Session<'_> {
         self.promoted.push_back(PromotedJob {
             predecessor,
             serial,
+            batchable: standby.batchable,
         });
     }
 
@@ -1007,6 +1063,14 @@ impl Session<'_> {
             return None;
         }
         let (height, serial, single_block) = (job.height, job.serial, job.single_block);
+        if !solution.block
+            && self.standby_batch
+            && self.standby_support == StandbySupport::Enabled
+            && self.pending.len() >= MAX_PENDING_WITH_SHARES
+        {
+            dropped(0, 1);
+            return None;
+        }
         let now = Instant::now();
         self.prune_sent(now);
         let limit = if solution.block {

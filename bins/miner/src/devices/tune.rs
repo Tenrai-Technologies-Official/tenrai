@@ -118,9 +118,10 @@ impl Tuner {
         self.batch
     }
 
-    pub(super) fn set_max(&mut self, max: u32) {
-        if self.limits.max != max {
+    pub(super) fn set_limits(&mut self, max: u32, target: Duration) {
+        if self.limits.max != max || self.limits.target != target {
             self.limits.max = max;
+            self.limits.target = target;
             self.batch = self.batch.min(max);
             self.restart();
         }

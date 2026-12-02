@@ -18,6 +18,7 @@ use std::{
 use tenrai_mining::{POW_PREIMAGE_BYTES, TenQContext};
 
 const TARGET_BATCH_TIME: Duration = Duration::from_millis(200);
+const SHARE_BATCH_TIME: Duration = Duration::from_millis(32);
 const AUTO_MIN_BATCH: u32 = 64;
 const AUTO_BUFFER_BUDGET: u64 = 64 << 20;
 const EXPECTED_FINDS_PER_BATCH: u128 = 24;
@@ -242,9 +243,9 @@ fn mine(
         let max = if fixed {
             memory_max
         } else {
-            target_batch_max(&job.target, memory_max)
+            target_batch_max(&job.block_target, memory_max)
         };
-        tuner.set_max(max);
+        tuner.set_limits(max, batch_time(&job.target, max));
         let batch = tuner.batch();
         let started = Instant::now();
         let start = cursor.take(u64::from(batch));
@@ -311,9 +312,20 @@ fn auto_batch_max(memory: u64) -> u32 {
 }
 
 fn target_batch_max(target: &[u8; 32], memory_max: u32) -> u32 {
-    let prefix = u64::from_be_bytes(*target.first_chunk::<8>().unwrap());
-    let expected = (EXPECTED_FINDS_PER_BATCH << 64) / (u128::from(prefix) + 1);
+    let expected = (EXPECTED_FINDS_PER_BATCH << 64) / target_prefix(target);
     expected.clamp(u128::from(AUTO_MIN_BATCH), u128::from(memory_max)) as u32
+}
+
+fn target_prefix(target: &[u8; 32]) -> u128 {
+    u128::from(u64::from_be_bytes(*target.first_chunk::<8>().unwrap())) + 1
+}
+
+fn batch_time(share_target: &[u8; 32], max_batch: u32) -> Duration {
+    if target_prefix(share_target) * u128::from(max_batch) > (MAX_FINDS as u128) << 64 {
+        SHARE_BATCH_TIME
+    } else {
+        TARGET_BATCH_TIME
+    }
 }
 
 fn block_first<'a>(

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tenrai_mining::stratum::{
     ClientMessage, JobNotice, MAX_LINE_BYTES, Protocol, ServerMessage,
@@ -24,6 +25,8 @@ pub(super) enum Event {
 pub(super) struct StandbyNotice {
     pub replaces: String,
     pub job: JobNotice,
+    #[serde(default)]
+    pub batchable: bool,
 }
 
 #[derive(Deserialize)]
@@ -73,13 +76,46 @@ where
         .context("Stratum write timed out")?
     }
 
-    pub(super) async fn enable_standby(&mut self, id: u64, window: usize) -> Result<()> {
+    pub(super) async fn enable_standby(
+        &mut self,
+        id: u64,
+        window: usize,
+        batch: bool,
+    ) -> Result<()> {
+        let params = if batch {
+            json!([window, true])
+        } else if window > 1 {
+            json!([window])
+        } else {
+            json!([])
+        };
+        self.extension(id, "mining.enable_standby", params).await
+    }
+
+    pub(super) async fn submit_batch(&mut self, submissions: Vec<ClientMessage>) -> Result<()> {
+        let mut params = Vec::with_capacity(submissions.len());
+        for submit in submissions {
+            let ClientMessage::Submit {
+                id, job_id, nonce, ..
+            } = submit
+            else {
+                anyhow::bail!("only proofs can be submitted in a batch");
+            };
+            params.push(json!([id, job_id, nonce]));
+        }
+        let id = params
+            .first()
+            .and_then(|row| row[0].as_u64())
+            .context("empty proof batch")?;
+        self.extension(id, "mining.submit_batch", Value::Array(params))
+            .await
+    }
+
+    async fn extension(&mut self, id: u64, method: &str, params: Value) -> Result<()> {
         let Self::V1(framed) = self else {
             anyhow::bail!("prepared jobs require Stratum V1");
         };
-        let params: Vec<_> = (window > 1).then_some(window).into_iter().collect();
-        let line =
-            serde_json::json!({"id": id, "method": "mining.enable_standby", "params": params});
+        let line = json!({"id": id, "method": method, "params": params});
         timeout(WRITE_TIMEOUT, framed.send(line.to_string()))
             .await
             .context("Stratum write timed out")??;

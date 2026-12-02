@@ -62,10 +62,10 @@ development node, start the node with `tenraid run --network development --mine-
 | `--backend auto\|opencl-3.0\|opencl-1.2\|cuda` | `auto` | GPU backend to start with, see [GPUs](#gpus) |
 | `--no-fallback` | fallback on | Stay on the chosen backend when it fails |
 | `-g, --devices <0,2,...>` | all | GPUs to use, see `--list-devices` |
-| `-i, --intensity <N,...>` | tuned | Hashes per GPU launch, one value or one per GPU. Automatic tuning considers memory and the share target. The miner reduces a batch the driver cannot allocate. |
+| `-i, --intensity <N,...>` | tuned | Hashes per GPU launch, one value or one per GPU. Automatic tuning accounts for available memory and the block target. The miner reduces a batch the driver cannot allocate. |
 | `--gpu-duty-cycle <1-100>` | 100 | Target percentage of time spent running GPU mining batches. Lower values pause between launches. |
 | `--cpu-batch <N,...>` | tuned | Hashes per CPU batch, one value or one per thread |
-| `--no-autotune` | tuning on | Target 0.2 s per GPU launch, within the memory and share limits. Default CPU batches stay at 32 hashes. |
+| `--no-autotune` | tuning on | Use the standard target time per GPU launch. Default CPU batches stay at 32 hashes. |
 | `--temp-limit <C>` | | Pause a GPU at this temperature, resume 5 degrees below |
 | `--api-bind <IP[:PORT]>` | `127.0.0.1:28770`, testnet 28773, development 28776 | The dashboard at `/` and the JSON statistics |
 | `--no-dashboard` | dashboard on | Serve the JSON statistics without the dashboard |

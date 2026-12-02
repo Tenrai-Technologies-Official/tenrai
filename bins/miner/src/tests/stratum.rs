@@ -56,6 +56,8 @@ fn session<'a>(
         authorized: false,
         standby_support: StandbySupport::Disabled,
         standby_window: 1,
+        standby_batch: false,
+        batch: None,
         standby: VecDeque::new(),
         promoted: VecDeque::new(),
         held: VecDeque::new(),
@@ -138,7 +140,11 @@ fn standby_notice() -> StandbyNotice {
     let mut header = hex::decode(&job.header).unwrap();
     *header.last_mut().unwrap() = 1;
     job.header = hex::encode(header);
-    StandbyNotice { replaces, job }
+    StandbyNotice {
+        replaces,
+        job,
+        batchable: false,
+    }
 }
 
 #[tokio::test]
@@ -504,7 +510,7 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
         .handle(ServerMessage::Notify(second_job))
         .await
         .unwrap();
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
     assert_eq!(submitted["id"], first_submission + 1);
     assert_eq!(submitted["params"][1], "cd".repeat(48));
@@ -520,6 +526,158 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     assert!(work.current().is_none());
     assert!(session.promoted.is_empty());
     assert!(session.submit(latest.solution(0, 0, 0, [0; 32])).is_none());
+}
+
+#[tokio::test]
+async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
+    use futures_util::{FutureExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    let ServerMessage::Response {
+        id,
+        outcome: Ok(mut result),
+    } = subscribed()
+    else {
+        panic!("expected a subscribe reply");
+    };
+    result["standby_v1"] = json!(true);
+    result["standby_window"] = json!(6);
+    result["standby_batch_v1"] = json!(true);
+    session
+        .handle(ServerMessage::reply(id, result))
+        .await
+        .unwrap();
+    assert!(session.standby_batch);
+    session.standby_support = StandbySupport::Enabled;
+    let head = single_notice();
+    session
+        .handle(ServerMessage::Notify(head.clone()))
+        .await
+        .unwrap();
+    let mut next = standby_notice();
+    next.batchable = true;
+    let next_notice = next.job.clone();
+    session.cache_standby(next);
+
+    let (client, peer) = tokio::io::duplex(8192);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+    let active = work.current().unwrap();
+    session
+        .send_solution(&mut wire, active.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    assert!(peer.next().now_or_never().is_none());
+    session.batch.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(1);
+    let next = work.current().unwrap();
+    assert_eq!(next.id, next_notice.job_id);
+    session
+        .send_solution(&mut wire, next.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(frame["method"], "mining.submit_batch");
+    let first = ENABLE_STANDBY_ID + 1;
+    assert_eq!(frame["id"], first);
+    assert_eq!(frame["params"][0][0], first);
+    assert_eq!(frame["params"][0][1], head.job_id);
+    assert_eq!(frame["params"][1][0], first + 1);
+    assert_eq!(frame["params"][1][1], next_notice.job_id);
+    assert_eq!(session.pending.len(), 2);
+    assert!(session.held.is_empty());
+
+    session
+        .handle(ServerMessage::reply(json!(first), json!(true)))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::Notify(next_notice))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::reply(json!(first + 1), json!(true)))
+        .await
+        .unwrap();
+    assert!(session.pending.is_empty());
+    assert!(session.promoted.is_empty());
+}
+
+#[tokio::test]
+async fn a_single_submit_does_not_prevent_batching_confirmed_successors() {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_window = 6;
+    session.standby_batch = true;
+    session.standby_support = StandbySupport::Enabled;
+    let head = single_notice();
+    session
+        .handle(ServerMessage::Notify(head.clone()))
+        .await
+        .unwrap();
+    let mut second = standby_notice();
+    second.batchable = true;
+    let second_notice = second.job.clone();
+    let mut third = standby_notice();
+    third.batchable = true;
+    third.replaces = second_notice.job_id.clone();
+    third.job.job_id = "ef".repeat(48);
+    let mut header = hex::decode(&third.job.header).unwrap();
+    *header.last_mut().unwrap() = 2;
+    third.job.header = hex::encode(header);
+    let third_id = third.job.job_id.clone();
+    session.cache_standby(second);
+    session.cache_standby(third);
+
+    let (client, peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+    let active = work.current().unwrap();
+    session
+        .send_solution(&mut wire, active.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    assert!(session.batch.is_some());
+    session.flush_batch(&mut wire, true).await.unwrap();
+    let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(frame["method"], "mining.submit");
+    assert_eq!(frame["params"][1], head.job_id);
+    assert!(session.batch.is_none());
+    assert_eq!(session.promoted.len(), 1);
+    for id in [&second_notice.job_id, &third_id] {
+        let job = work.current().unwrap();
+        assert_eq!(&job.id, id);
+        session
+            .send_solution(&mut wire, job.solution(0, 0, 0, [0; 32]))
+            .await
+            .unwrap();
+    }
+
+    let first = frame["id"].as_u64().unwrap();
+    session
+        .handle(ServerMessage::reply(json!(first), json!(true)))
+        .await
+        .unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
+    assert!(session.batch.is_none());
+    session
+        .handle(ServerMessage::Notify(second_notice.clone()))
+        .await
+        .unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
+    assert!(session.batch.is_some());
+    session.flush_batch(&mut wire, true).await.unwrap();
+    let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(frame["method"], "mining.submit_batch");
+    assert_eq!(frame["params"][0][1], second_notice.job_id);
+    assert_eq!(frame["params"][1][1], third_id);
 }
 
 #[tokio::test]
@@ -569,7 +727,7 @@ async fn a_confirmed_block_waits_for_the_submit_limit_instead_of_losing_its_job(
         .unwrap();
     let now = Instant::now();
     session.sent = VecDeque::from(vec![now; SUBMITS_PER_SECOND]);
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     assert_eq!(session.held.len(), 1);
     assert_eq!(
         session.confirmed_block_retry_at(session.next_confirmed_find().unwrap()),
@@ -577,7 +735,7 @@ async fn a_confirmed_block_waits_for_the_submit_limit_instead_of_losing_its_job(
     );
 
     session.sent = VecDeque::from(vec![now - SUBMIT_INTERVAL; SUBMITS_PER_SECOND]);
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     assert!(session.held.is_empty());
     assert_eq!(session.sent.len(), 1);
     let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
@@ -598,7 +756,7 @@ async fn an_expired_confirmed_block_is_not_retried_even_if_the_latest_job_is_new
 
     let (client, _peer) = tokio::io::duplex(4096);
     let mut wire = Wire::new(client, Protocol::V1);
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     assert!(session.held.is_empty());
     assert!(session.pending.is_empty());
     assert!(session.sent.is_empty());
@@ -638,7 +796,7 @@ async fn a_new_job_discards_held_finds_even_after_the_predecessor_was_accepted()
         .handle(ServerMessage::reply(sent["id"].clone(), json!(true)))
         .await
         .unwrap();
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     assert_eq!(session.held.len(), 1);
 
     let mut replacement = standby_notice().job;
@@ -647,7 +805,7 @@ async fn a_new_job_discards_held_finds_even_after_the_predecessor_was_accepted()
         .handle(ServerMessage::Notify(replacement.clone()))
         .await
         .unwrap();
-    session.flush_confirmed(&mut wire).await.unwrap();
+    session.flush_confirmed(&mut wire, true).await.unwrap();
     assert!(session.held.is_empty());
     assert_eq!(work.current().unwrap().id, replacement.job_id);
     assert!(
@@ -1052,6 +1210,25 @@ fn unanswered_submissions_are_bounded() {
         session.submit(find(false));
     }
     assert_eq!(session.pending.len(), MAX_PENDING);
+}
+
+#[test]
+fn pending_shares_do_not_block_submitting_a_block() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.standby_batch = true;
+    session.standby_support = StandbySupport::Enabled;
+    session.recent.push_back(recent(false));
+    let first = session.next_id;
+    for _ in 0..MAX_PENDING_WITH_SHARES {
+        assert!(session.submit(find(false)).is_some());
+    }
+    assert!(session.submit(find(false)).is_none());
+    assert!(session.submit(find(true)).is_some());
+    assert!(session.settle(first, Ok(json!(true))));
+    assert!(session.settle(first + 1, Ok(json!(true))));
+    assert!(session.submit(find(false)).is_some());
 }
 
 #[test]
