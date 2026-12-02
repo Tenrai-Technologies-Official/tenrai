@@ -187,6 +187,7 @@ pub async fn serve_with_mining_control_limits_and_public_api(
                     runtime.block_on(async move {
                         let listener = tokio::net::TcpListener::bind(public_bind).await?;
                         tokio::spawn(feed_task::run(node.clone(), Arc::clone(&feed)));
+                        tokio::spawn(submissions::watch_mining_candidates(node.clone()));
                         let _nullifier_keys = private_nullifier_keys::Worker::start(node.clone());
                         tokio::spawn(indexer::run(node, feed));
                         listener::serve(

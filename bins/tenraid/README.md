@@ -168,6 +168,10 @@ listener. Peer addresses also accept hostnames.
 | `--upnp` | off | Asks the router to forward the P2P port, and on a validator the overlay port |
 | `--no-relay-service` | | Relays for no validator, even when other nodes reach this node |
 
+Set `public_p2p.quic_receive_buffer_bytes` in the node configuration to request a
+receive buffer for public QUIC listeners. On Linux, request `524288` for a 1 MiB
+effective buffer and allow at least `524288` in `net.core.rmem_max`.
+
 ## Storage
 
 | Option | Default | Meaning |

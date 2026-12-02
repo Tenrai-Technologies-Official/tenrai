@@ -245,6 +245,13 @@ impl PreparedRawWorkAdmission {
         self.verified.header.block_id()
     }
 
+    pub(crate) const fn registration_end(&self) -> u64 {
+        let anchor = self.snapshot.anchor;
+        anchor
+            .finalized_height()
+            .saturating_add(anchor.registration_window_heights())
+    }
+
     pub(crate) fn authorize(self) -> Result<AuthorizedRawWorkAdmission, RawWorkAuthorizationError> {
         authorize_raw_work(&self.snapshot, &self.verified.header, &self.verified.body)?;
         Ok(AuthorizedRawWorkAdmission(self))

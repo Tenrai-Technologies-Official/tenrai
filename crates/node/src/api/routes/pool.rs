@@ -3,7 +3,7 @@ use super::{
     error::Failure,
     live::{self, fee_per_mass},
     state::ApiState,
-    submissions::Outcome,
+    submissions::{CandidateProgress, MiningBusyReason, Outcome},
 };
 use crate::chain::api_limits::RpcLane;
 use crate::p2p::host::Acceptance;
@@ -25,7 +25,7 @@ use tenrai_client_api::{
     PendingPayments, WorkPoolInfo,
 };
 use tenrai_primitives::{Address, Hash384, SpendLock, params::consensus::WORK_TRANSACTIONS};
-use tenrai_traidag::{WorkBody, WorkHeader};
+use tenrai_traidag::{WORK_HEADER_BYTES, WorkBody, WorkHeader};
 
 const MAX_PENDING_ENTRIES: usize = 1_024;
 const MAX_PENDING_OUTPUTS: usize = 4_096;
@@ -207,7 +207,24 @@ async fn admit_candidate(
         .node
         .require_optional_ingress()
         .map_err(Failure::from)?;
-    let permit = state.admit(RpcLane::Mining).await?;
+    let started = Instant::now();
+    let permit = match state.admit(RpcLane::Mining).await {
+        Ok(permit) => permit,
+        Err(failure) => {
+            let mut bytes = [0; WORK_HEADER_BYTES];
+            let block_id = hex::decode_to_slice(&request.header_hex, &mut bytes)
+                .ok()
+                .and_then(|_| WorkHeader::from_bytes(&bytes).ok())
+                .map(|header| header.block_id());
+            state.node.submissions().mining.busy(
+                MiningBusyReason::LaneTimeout,
+                block_id,
+                CandidateProgress::default(),
+                started.elapsed(),
+            );
+            return Err(failure);
+        }
+    };
     let node = state.node.clone();
     let body_lease = super::signing::request_work_lease();
     let (block_id, acceptance) = tokio::task::spawn_blocking(move || {

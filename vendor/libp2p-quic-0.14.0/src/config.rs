@@ -75,6 +75,8 @@ pub struct Config {
 
     /// Congestion controller of every connection; quinn's default when unset.
     congestion_controller: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+
+    pub(crate) listen_receive_buffer_size: Option<usize>,
 }
 
 #[expect(deprecated)]
@@ -112,6 +114,7 @@ impl Config {
             keypair: keypair.clone(),
             mtu_discovery_config: Some(Default::default()),
             congestion_controller: None,
+            listen_receive_buffer_size: None,
         }
     }
 
@@ -147,6 +150,12 @@ impl Config {
         self.congestion_controller = Some(factory);
         self
     }
+
+    /// Requests an OS receive buffer size for listening UDP sockets.
+    pub fn with_listen_receive_buffer_size(mut self, bytes: usize) -> Self {
+        self.listen_receive_buffer_size = Some(bytes);
+        self
+    }
 }
 
 /// Represents the inner configuration for [`quinn`].
@@ -173,6 +182,7 @@ impl From<Config> for QuinnConfig {
             keypair,
             mtu_discovery_config,
             congestion_controller,
+            listen_receive_buffer_size: _,
         } = config;
         let mut transport = quinn::TransportConfig::default();
         // Disable uni-directional streams.

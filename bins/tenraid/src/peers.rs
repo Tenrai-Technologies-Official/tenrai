@@ -32,6 +32,8 @@ pub(crate) struct P2pSettings {
     #[serde(default)]
     pub(crate) quic_congestion_control: Option<String>,
     #[serde(default)]
+    pub(crate) quic_receive_buffer_bytes: Option<usize>,
+    #[serde(default)]
     pub(crate) max_inbound_connections: Option<u32>,
     #[serde(default)]
     pub(crate) max_outbound_connections: Option<u32>,
@@ -181,6 +183,7 @@ pub(crate) fn public_p2p_settings(
             .quic_congestion_control
             .clone()
             .or(file.quic_congestion_control),
+        quic_receive_buffer_bytes: file.quic_receive_buffer_bytes,
         max_inbound_connections: args.max_inbound.or(file.max_inbound_connections),
         max_outbound_connections: args.max_outbound.or(file.max_outbound_connections),
         connections_per_ip: args.connections_per_ip.or(file.connections_per_ip),

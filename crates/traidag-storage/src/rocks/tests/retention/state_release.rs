@@ -167,6 +167,11 @@ impl Chain {
             status.0,
             status.1,
         ));
+        let total = self.utxos.total(&self.built).unwrap();
+        self.install_nodes(nodes, total);
+    }
+
+    fn install_nodes(&mut self, mut nodes: Vec<(Hash384, Vec<u8>)>, utxo_total: u128) {
         nodes.sort_by_key(|(id, _)| *id);
         nodes.dedup_by_key(|(id, _)| *id);
         let writes = nodes
@@ -181,7 +186,7 @@ impl Chain {
                 self.identity.params_hash(),
                 20,
             ),
-            ValueRoot::new(self.utxos.root(), self.utxos.total(&self.built).unwrap()),
+            ValueRoot::new(self.utxos.root(), utxo_total),
             self.statuses.root(),
         );
         if self.precheck {
@@ -734,3 +739,7 @@ mod deferred;
 
 #[path = "state_release/key_registry.rs"]
 mod key_registry;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "state_release/heap_replay.rs"]
+mod heap_replay;

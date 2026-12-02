@@ -197,6 +197,16 @@ impl Feed {
     }
 
     pub(crate) fn push_cut(&self, cut: CutSummary) {
+        if let Some(finalized_at) = cut.finalized_at_millis {
+            self.with_meter(|meter| {
+                meter.record_cut(
+                    cut.cut.height,
+                    finalized_at,
+                    cut.registered_blocks,
+                    cut.executed_blocks,
+                );
+            });
+        }
         if let Ok(mut work) = self.work.lock() {
             work.note(cut.cut.height, cut.registered_blocks);
         }

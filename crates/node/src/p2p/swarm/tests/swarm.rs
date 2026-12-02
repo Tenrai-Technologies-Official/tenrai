@@ -500,6 +500,7 @@ fn public_settings_build_the_explicit_swarm_configuration() {
         relay_service: true,
         allow_private_discovery: false,
         quic_congestion_control: Some("bbr".into()),
+        quic_receive_buffer_bytes: Some(512 * 1024),
         max_inbound_connections: Some(48),
         max_outbound_connections: Some(12),
         connections_per_ip: Some(3),
@@ -511,6 +512,7 @@ fn public_settings_build_the_explicit_swarm_configuration() {
     let config = PublicP2pConfig::from_settings(settings).unwrap();
     assert!(config.enable_upnp);
     assert_eq!(config.quic_congestion_control, QuicCongestionControl::Bbr);
+    assert_eq!(config.quic_receive_buffer_bytes, Some(512 * 1024));
     assert_eq!(config.capacity.max_established_inbound, 48);
     assert_eq!(config.capacity.max_established_outbound, 12);
     assert_eq!(config.connections_per_ip, 3);
@@ -535,6 +537,7 @@ fn public_settings_reject_an_invalid_node_identity() {
         relay_service: false,
         allow_private_discovery: false,
         quic_congestion_control: None,
+        quic_receive_buffer_bytes: None,
         max_inbound_connections: None,
         max_outbound_connections: None,
         connections_per_ip: None,

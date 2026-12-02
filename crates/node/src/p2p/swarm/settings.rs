@@ -123,10 +123,13 @@ pub async fn run_public_swarm(
     };
     let directory_lookup =
         DirectoryLookup::configured(&config, &host_key, &handshake, chain_id, wire);
-    let quic_config = transport::with_congestion_control(
+    let mut quic_config = transport::with_congestion_control(
         transport::bounded_quic_config(transport::quic_config(&host_key).map_err(io_other)?),
         config.quic_congestion_control,
     );
+    if let Some(bytes) = config.quic_receive_buffer_bytes {
+        quic_config = quic_config.with_listen_receive_buffer_size(bytes);
+    }
     let tcp_handshake = handshake.clone();
     let relay_handshake = handshake.clone();
     let quic_handshake = handshake.clone();

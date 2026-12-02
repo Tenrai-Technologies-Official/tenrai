@@ -190,11 +190,13 @@ pub(crate) async fn log_status(node: NodeHost, engine: SharedCutEngine, epochs: 
                 last = now;
             }
             _ = submissions.tick() => {
-                let (transactions, blocks) = node.submissions().take();
+                let counts = node.submissions();
+                let (transactions, blocks) = counts.take();
                 log(submitted("transaction", &transactions)
                     .into_iter()
                     .chain(submitted("block", &blocks))
                     .collect());
+                counts.log_mining_busy();
             }
             event = next_event(&mut events) => {
                 if let Some(NodeEvent::CutFinalized(cut)) = event {

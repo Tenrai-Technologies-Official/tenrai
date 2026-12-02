@@ -163,6 +163,8 @@ pub struct PublicP2pSettings {
     #[serde(default)]
     pub quic_congestion_control: Option<String>,
     #[serde(default)]
+    pub quic_receive_buffer_bytes: Option<usize>,
+    #[serde(default)]
     pub max_inbound_connections: Option<u32>,
     #[serde(default)]
     pub max_outbound_connections: Option<u32>,
@@ -203,6 +205,7 @@ pub struct PublicP2pConfig {
     pub allow_private_discovery: bool,
     /// Also used by the validator overlay; bootstrap downloads keep CUBIC.
     pub quic_congestion_control: QuicCongestionControl,
+    quic_receive_buffer_bytes: Option<usize>,
     /// Validators serve history to fewer peers at once so syncing nodes cannot slow consensus.
     pub validator: bool,
     /// No TCP: a validator's links run QUIC only, as TCP under packet loss cannot carry its load.
@@ -315,6 +318,14 @@ impl PublicP2pConfig {
         if let Some(name) = &settings.quic_congestion_control {
             config.quic_congestion_control = QuicCongestionControl::parse(name)?;
         }
+        if let Some(bytes) = settings.quic_receive_buffer_bytes {
+            if !(16 * 1024..=1024 * 1024).contains(&bytes) {
+                return Err(invalid_input(
+                    "quic_receive_buffer_bytes must be between 16384 and 1048576",
+                ));
+            }
+            config.quic_receive_buffer_bytes = Some(bytes);
+        }
         config.snapshot_package_dir = snapshot_package_dir;
         config.snapshot_packages = snapshot_packages;
         config.configure_capacity(
@@ -346,6 +357,7 @@ impl PublicP2pConfig {
             relay_service: true,
             allow_private_discovery: false,
             quic_congestion_control: QuicCongestionControl::default(),
+            quic_receive_buffer_bytes: None,
             validator: false,
             quic_only: false,
             snapshot_package_dir: None,

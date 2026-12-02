@@ -165,7 +165,6 @@ fn stored_work(chain: &ChainStore, newest: u64) -> WorkTally {
 /// Stored commit time, so it survives a restart.
 async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: CutFinalizedEvent) {
     let now = now_millis();
-    feed.with_meter(|meter| meter.record_cut(now, event.registered_work, event.executed_work));
     let (store, height) = (chain.clone(), event.cut.height);
     let committed = tokio::task::spawn_blocking(move || {
         store

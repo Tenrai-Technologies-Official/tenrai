@@ -9,24 +9,29 @@ const CUT_TIMES: usize = 64;
 struct Slot {
     second: u64,
     received: u64,
-    registered: u64,
-    executed: u64,
     transactions: u64,
-    cuts: u64,
 }
 
-/// Per-second counters over the last minute, keyed by wall-clock second.
+#[derive(Clone, Copy, Debug)]
+struct CutRate {
+    height: u64,
+    finalized_at_millis: u64,
+    registered: u32,
+    executed: u32,
+}
+
+/// Arrival counters use wall-clock seconds. Finalized work uses completed cut intervals.
 #[derive(Debug)]
 pub(crate) struct RateMeter {
     slots: [Slot; SLOTS],
-    cut_millis: VecDeque<u64>,
+    cuts: VecDeque<CutRate>,
 }
 
 impl Default for RateMeter {
     fn default() -> Self {
         Self {
             slots: [Slot::default(); SLOTS],
-            cut_millis: VecDeque::with_capacity(CUT_TIMES),
+            cuts: VecDeque::with_capacity(CUT_TIMES),
         }
     }
 }
@@ -40,18 +45,32 @@ impl RateMeter {
         self.slot(now_millis).transactions += 1;
     }
 
-    pub(crate) fn record_cut(&mut self, now_millis: u64, registered: u32, executed: u32) {
-        let slot = self.slot(now_millis);
-        slot.cuts += 1;
-        slot.registered += u64::from(registered);
-        slot.executed += u64::from(executed);
-        if self.cut_millis.len() == CUT_TIMES {
-            self.cut_millis.pop_front();
+    pub(crate) fn record_cut(
+        &mut self,
+        height: u64,
+        finalized_at_millis: u64,
+        registered: u32,
+        executed: u32,
+    ) {
+        if let Some(last) = self.cuts.back() {
+            if height <= last.height {
+                return;
+            }
+            if height - last.height != 1 || finalized_at_millis < last.finalized_at_millis {
+                self.cuts.clear();
+            }
         }
-        self.cut_millis.push_back(now_millis);
+        if self.cuts.len() == CUT_TIMES {
+            self.cuts.pop_front();
+        }
+        self.cuts.push_back(CutRate {
+            height,
+            finalized_at_millis,
+            registered,
+            executed,
+        });
     }
 
-    /// Windows end at the last complete second so a partial second never halves a rate.
     pub(crate) fn windows(&self, now_millis: u64) -> Vec<RateWindow> {
         let current = now_millis / 1_000;
         WINDOWS
@@ -62,34 +81,63 @@ impl RateMeter {
                 for slot in &self.slots {
                     if slot.second >= first && slot.second < current {
                         total.received += slot.received;
-                        total.registered += slot.registered;
-                        total.executed += slot.executed;
                         total.transactions += slot.transactions;
-                        total.cuts += slot.cuts;
                     }
                 }
                 let span = f64::from(seconds);
+                let (registered, executed, cuts) = self
+                    .cut_rates(now_millis, u64::from(seconds) * 1_000)
+                    .unwrap_or_default();
                 RateWindow {
                     seconds,
                     received_blocks_per_second: total.received as f64 / span,
-                    registered_blocks_per_second: total.registered as f64 / span,
-                    executed_blocks_per_second: total.executed as f64 / span,
+                    registered_blocks_per_second: registered,
+                    executed_blocks_per_second: executed,
                     transactions_per_second: total.transactions as f64 / span,
-                    cuts_per_second: total.cuts as f64 / span,
+                    cuts_per_second: cuts,
                 }
             })
             .collect()
     }
 
     pub(crate) fn average_cut_interval_millis(&self) -> Option<f64> {
-        let first = self.cut_millis.front()?;
-        let last = self.cut_millis.back()?;
-        let intervals = self
-            .cut_millis
-            .len()
-            .checked_sub(1)
-            .filter(|count| *count > 0)?;
-        Some(last.saturating_sub(*first) as f64 / intervals as f64)
+        let first = self.cuts.front()?.finalized_at_millis;
+        let last = self.cuts.back()?.finalized_at_millis;
+        (last > first).then(|| (last - first) as f64 / (self.cuts.len() - 1) as f64)
+    }
+
+    fn cut_rates(&self, now_millis: u64, target: u64) -> Option<(f64, f64, f64)> {
+        let end = self.cuts.len().checked_sub(1)?;
+        let newest = self.cuts[end].finalized_at_millis;
+        let previous = self.cuts.get(end.checked_sub(1)?)?.finalized_at_millis;
+        if now_millis.saturating_sub(newest) > target.max(newest - previous) {
+            return None;
+        }
+        // Use the nearest whole cut interval, even if it ends up just shorter than the window.
+        let (start, elapsed) = self
+            .cuts
+            .iter()
+            .take(end)
+            .enumerate()
+            .map(|(index, cut)| (index, newest - cut.finalized_at_millis))
+            .filter(|&(_, elapsed)| elapsed > 0)
+            .min_by_key(|&(_, elapsed)| elapsed.abs_diff(target))?;
+        let (registered, executed) =
+            self.cuts
+                .iter()
+                .skip(start + 1)
+                .fold((0_u64, 0_u64), |(registered, executed), cut| {
+                    (
+                        registered + u64::from(cut.registered),
+                        executed + u64::from(cut.executed),
+                    )
+                });
+        let seconds = elapsed as f64 / 1_000.0;
+        Some((
+            registered as f64 / seconds,
+            executed as f64 / seconds,
+            (end - start) as f64 / seconds,
+        ))
     }
 
     fn slot(&mut self, now_millis: u64) -> &mut Slot {

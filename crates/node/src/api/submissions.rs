@@ -3,6 +3,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+mod mining;
+pub(crate) use mining::{
+    CandidateProgress, CandidateValidation, MiningBusyReason, watch_mining_candidates,
+};
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Submitted {
     pub accepted: u64,
@@ -16,6 +21,7 @@ pub struct Submitted {
 pub struct Submissions {
     transactions: Tally,
     blocks: Tally,
+    pub(crate) mining: mining::MiningDiagnostics,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +55,10 @@ impl Submissions {
     /// Transactions first, then blocks, counted since the node started; never reset.
     pub fn totals(&self) -> (Submitted, Submitted) {
         (totals(&self.transactions), totals(&self.blocks))
+    }
+
+    pub fn log_mining_busy(&self) {
+        self.mining.log_busy();
     }
 }
 

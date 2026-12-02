@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::submissions::{CandidateProgress, CandidateValidation, MiningBusyReason};
 
 impl NodeHost {
     /// What this node's swarm has moved.
@@ -213,7 +214,18 @@ impl NodeHost {
         body: WorkBody,
         deadline: Instant,
     ) -> Result<Acceptance, HostError> {
-        match self.admit_mined_work(header, body, deadline) {
+        let started = Instant::now();
+        let block_id = header.block_id();
+        let mut progress = CandidateProgress::default();
+        let mut reason = MiningBusyReason::EngineDeadline;
+        let result = match self.admit_mined_work(
+            header,
+            body,
+            deadline,
+            block_id,
+            &mut progress,
+            &mut reason,
+        ) {
             Err(
                 HostError::Engine(CutEngineError::Pool(
                     crate::chain::work_pool::WorkPoolError::Duplicate,
@@ -224,7 +236,25 @@ impl NodeHost {
                 Ok(Acceptance::Known)
             }
             other => other,
+        };
+        match result.as_ref() {
+            Err(HostError::Busy) => {
+                self.submissions
+                    .mining
+                    .busy(reason, Some(block_id), progress, started.elapsed());
+            }
+            Ok(acceptance) => {
+                let outcome = match acceptance {
+                    Acceptance::Accepted => "accepted",
+                    Acceptance::Known => "known",
+                };
+                self.submissions
+                    .mining
+                    .acknowledged(block_id, progress, outcome);
+            }
+            Err(_) => {}
         }
+        result
     }
 
     fn admit_mined_work(
@@ -232,9 +262,11 @@ impl NodeHost {
         header: WorkHeader,
         body: WorkBody,
         deadline: Instant,
+        block_id: Hash384,
+        progress: &mut CandidateProgress,
+        reason: &mut MiningBusyReason,
     ) -> Result<Acceptance, HostError> {
         self.require_optional_ingress()?;
-        let block_id = header.block_id();
         if !self.read_by(deadline, |engine| {
             engine.pool().has_room_for_mined(block_id)
         })? {
@@ -248,6 +280,7 @@ impl NodeHost {
             cache
                 .verify(&header, anchor)
                 .map_err(crate::chain::work_pool::WorkPoolError::TenQ)?;
+            progress.validation = CandidateValidation::WorkVerified;
         }
         let announcement = RawWorkPayload {
             header: header.clone(),
@@ -257,13 +290,17 @@ impl NodeHost {
             let prepared = self.write_by(deadline, |engine| {
                 engine.prepare_live_work(header.clone(), body.clone())
             })??;
+            progress.window_end = Some(prepared.registration_end());
+            progress.validation = progress.validation.max(CandidateValidation::WorkVerified);
             let authorized = self.authorize_live_work(prepared)?;
+            progress.validation = CandidateValidation::BodyAuthorized;
             let result =
                 self.optional_write_by(deadline, |engine| engine.commit_live_work(authorized))?;
             if matches!(result, Err(CutEngineError::LiveWorkAdmissionStale)) {
                 if attempt == 0 {
                     continue;
                 }
+                *reason = MiningBusyReason::StaleAdmission;
                 return Err(HostError::Busy);
             }
             return self.finish_live_work(announcement, result);

@@ -74,6 +74,7 @@ pub struct GenTransport<P: Provider> {
     handshake_timeout: Duration,
     /// Whether draft-29 is supported for dialing and listening.
     support_draft_29: bool,
+    listen_receive_buffer_size: Option<usize>,
     /// Streams of active [`Listener`]s.
     listeners: SelectAll<Listener<P>>,
     /// Dialer for each socket family if no matching listener exists.
@@ -90,6 +91,7 @@ impl<P: Provider> GenTransport<P> {
     pub fn new(config: Config) -> Self {
         let handshake_timeout = config.handshake_timeout;
         let support_draft_29 = config.support_draft_29;
+        let listen_receive_buffer_size = config.listen_receive_buffer_size;
         let quinn_config = config.into();
         Self {
             listeners: SelectAll::new(),
@@ -98,6 +100,7 @@ impl<P: Provider> GenTransport<P> {
             dialer: HashMap::new(),
             waker: None,
             support_draft_29,
+            listen_receive_buffer_size,
             hole_punch_attempts: Default::default(),
         }
     }
@@ -188,6 +191,18 @@ impl<P: Provider> GenTransport<P> {
         )?;
         if socket_addr.is_ipv6() {
             socket.set_only_v6(true)?;
+        }
+        if let Some(requested) = self.listen_receive_buffer_size {
+            socket.set_recv_buffer_size(requested)?;
+            let effective = socket.recv_buffer_size()?;
+            let expected = if cfg!(target_os = "linux") {
+                requested.saturating_mul(2)
+            } else {
+                requested
+            };
+            if effective < expected {
+                tracing::warn!(%socket_addr, requested, effective, "QUIC receive buffer capped by OS");
+            }
         }
 
         socket.bind(&socket_addr.into())?;

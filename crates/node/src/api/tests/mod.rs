@@ -168,6 +168,7 @@ fn rate_windows_exclude_the_current_partial_second() {
         for _ in 0..100 {
             meter.record_received(base + second * 1_000);
         }
+        meter.record_transaction(base + second * 1_000);
     }
     meter.record_received(base + 60_000);
 
@@ -179,6 +180,11 @@ fn rate_windows_exclude_the_current_partial_second() {
     assert_eq!(
         rates,
         vec![(1, 100.0), (10, 100.0), (30, 100.0), (60, 100.0)]
+    );
+    assert!(
+        windows
+            .iter()
+            .all(|window| window.transactions_per_second == 1.0)
     );
 }
 
@@ -195,13 +201,54 @@ fn slots_from_an_older_minute_do_not_leak_into_windows() {
 }
 
 #[test]
-fn cut_intervals_average_the_observed_arrivals() {
+fn cut_intervals_average_the_finalization_times() {
     let mut meter = RateMeter::default();
     assert_eq!(meter.average_cut_interval_millis(), None);
     for index in 0..5 {
-        meter.record_cut(10_000 + index * 2_500, 3, 2);
+        meter.record_cut(index + 1, 10_000 + index * 2_500, 3, 2);
     }
     assert_eq!(meter.average_cut_interval_millis(), Some(2_500.0));
+}
+
+#[test]
+fn block_rates_use_whole_cuts_across_wall_clock_boundaries() {
+    let mut meter = RateMeter::default();
+    for (index, (time, registered, executed)) in [
+        (37_998, 81, 88),
+        (40_498, 60, 81),
+        (42_998, 74, 60),
+        (45_500, 41, 74),
+        (48_002, 80, 41),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        meter.record_cut(index as u64 + 78_814, time, registered, executed);
+    }
+    let rate = |now| {
+        meter
+            .windows(now)
+            .into_iter()
+            .find(|window| window.seconds == 10)
+            .unwrap()
+    };
+    assert_eq!(rate(48_002).registered_blocks_per_second, 255.0 / 10.004);
+    assert_eq!(rate(49_999).executed_blocks_per_second, 256.0 / 10.004);
+    assert_eq!(rate(58_003).registered_blocks_per_second, 0.0);
+}
+
+#[test]
+fn block_rates_do_not_bridge_missing_cuts_or_recount_duplicates() {
+    let mut meter = RateMeter::default();
+    meter.record_cut(1, 10_000, 10, 5);
+    meter.record_cut(3, 15_000, 10, 5);
+    assert_eq!(meter.windows(15_000)[1].registered_blocks_per_second, 0.0);
+    meter.record_cut(4, 17_500, 20, 10);
+    meter.record_cut(4, 18_000, 100, 100);
+    assert_eq!(meter.windows(18_000)[1].registered_blocks_per_second, 8.0);
+    assert_eq!(meter.average_cut_interval_millis(), Some(2_500.0));
+    meter.record_cut(5, 17_499, 10, 5);
+    assert_eq!(meter.average_cut_interval_millis(), None);
 }
 
 #[test]
