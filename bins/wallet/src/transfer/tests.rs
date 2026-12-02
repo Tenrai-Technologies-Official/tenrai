@@ -9,6 +9,15 @@ use tenrai_primitives::{
     params::consensus::{MAX_TRANSACTION_VALIDITY_CUTS, MAX_TRANSPARENT_PAYLOAD_BYTES},
 };
 
+#[test]
+fn compound_wave_fits_the_current_open_limit() {
+    assert_eq!(compound_capacity(128, 0), MAX_COMPOUND_TRANSFERS_PER_RUN);
+    assert_eq!(compound_capacity(128, 63), MAX_COMPOUND_TRANSFERS_PER_RUN);
+    assert_eq!(compound_capacity(128, 127), 1);
+    assert_eq!(compound_capacity(128, 128), 0);
+    assert_eq!(compound_capacity(128, 129), 0);
+}
+
 fn address() -> Address {
     Address::from_mldsa65_public_key(&[9; MLDSA65_PUBLIC_KEY_BYTES])
 }

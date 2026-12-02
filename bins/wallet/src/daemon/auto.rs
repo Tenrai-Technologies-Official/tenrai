@@ -109,19 +109,15 @@ pub(crate) async fn run(state: Arc<State>, stop: impl Future<Output = ()>) {
 async fn pass(state: &State) -> Result<()> {
     let auto = &state.auto;
     let mut session = state.session.lock().await;
-    // Serialize sweeps. Compounds can overlap on disjoint reserved inputs.
-    let busy = |session: &Session, kind: &str| match kind {
-        "compound" => session.pending_executable_compounds() >= MAX_OPEN_COMPOUND_TRANSFERS,
-        _ => session.waiting().any(|sent| sent.kind == kind),
-    };
-    let (gather, kind) = match &auto.sweep_to {
+    let sweep_pending = |session: &Session| session.waiting().any(|sent| sent.kind == "sweep");
+    let gather = match &auto.sweep_to {
         Some(to) => {
             let amount = session.available()?;
-            if busy(&session, "sweep") || amount == 0 || amount < auto.sweep_min {
+            if sweep_pending(&session) || amount == 0 || amount < auto.sweep_min {
                 return Ok(());
             }
             tracing::info!("forwarding {} TRAI to {to}", trai(amount));
-            (Gather::To(to.as_str()), "sweep")
+            Gather::To(to.as_str())
         }
         None => match auto.compound_above {
             Some(limit)
@@ -130,16 +126,19 @@ async fn pass(state: &State) -> Result<()> {
                     .addresses()
                     .iter()
                     .any(|address| session.account.address_total(address).1 > limit as u64)
-                    && !busy(&session, "compound") =>
+                    && session.pending_executable_compounds() < MAX_OPEN_COMPOUND_TRANSFERS =>
             {
                 tracing::info!("compounding addresses that hold more than {limit} outputs");
-                (Gather::Compound(limit), "compound")
+                Gather::Compound {
+                    above: limit,
+                    max_open_transactions: Some(MAX_OPEN_COMPOUND_TRANSFERS),
+                }
             }
             _ => return Ok(()),
         },
     };
     let operation = session.begin(false).await?;
-    if busy(&session, kind) {
+    if matches!(gather, Gather::To(_)) && sweep_pending(&session) {
         return Ok(());
     }
     let rules = transfer::rules(&session).await?;

@@ -278,6 +278,9 @@ pub(crate) async fn execute(
     steps: Vec<Step>,
     dry_run: bool,
 ) -> Result<Vec<Doc>> {
+    if steps.is_empty() {
+        return Ok(Vec::new());
+    }
     let prepared = transfer::prepare_verified_steps(session, rules, steps).await?;
     if dry_run {
         return transfer::export_signed(session, &prepared, operation).await;

@@ -345,6 +345,8 @@ struct CompoundParams {
     fee: String,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    max_open_transactions: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -593,6 +595,7 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
         .put("pending_sends", session.waiting().count())
         .put("durable_request_ids", true)
         .put("send_many_preflight_deferral", true)
+        .put("compound_open_limit", true)
         .put("request_archive_id", archive_id)
         .put(
             "pending_compounds",

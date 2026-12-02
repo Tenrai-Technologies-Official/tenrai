@@ -545,7 +545,16 @@ pub(crate) enum Gather<'a> {
     /// Everything spendable, from every address, to one address.
     To(&'a str),
     /// Each address holding more than this many outputs merges them into one of its own.
-    Compound(usize),
+    Compound {
+        above: usize,
+        max_open_transactions: Option<usize>,
+    },
+}
+
+fn compound_capacity(limit: usize, open: usize) -> usize {
+    limit
+        .saturating_sub(open)
+        .min(MAX_COMPOUND_TRANSFERS_PER_RUN)
 }
 
 pub(crate) async fn sweep_steps(
@@ -555,15 +564,25 @@ pub(crate) async fn sweep_steps(
     fee: &str,
     request: Option<String>,
 ) -> Result<Vec<Step>> {
+    let capacity = match gather {
+        Gather::Compound {
+            max_open_transactions: Some(limit),
+            ..
+        } => compound_capacity(limit, session.pending_executable_compounds()),
+        _ => MAX_COMPOUND_TRANSFERS_PER_RUN,
+    };
+    if capacity == 0 {
+        return Ok(Vec::new());
+    }
     let policy = fee_policy(session, rules, fee).await?;
     let coins = match gather {
-        Gather::Compound(above) => session.consolidation_coins(above)?,
+        Gather::Compound { above, .. } => session.consolidation_coins(above)?,
         Gather::To(_) => session.spendable()?,
     };
     // Consolidate only addresses above the configured output count.
     if coins.is_empty() {
         return Err(match gather {
-            Gather::Compound(above) => nothing_to_compound(above),
+            Gather::Compound { above, .. } => nothing_to_compound(above),
             Gather::To(_) => anyhow!("there are no spendable outputs"),
         });
     }
@@ -578,7 +597,7 @@ pub(crate) async fn sweep_steps(
                 .is_some();
             ("sweep", vec![(destination.lock(), coins)], own)
         }
-        Gather::Compound(above) => {
+        Gather::Compound { above, .. } => {
             let mut by_address = BTreeMap::<SpendLock, Vec<Coin>>::new();
             for coin in coins {
                 by_address.entry(coin.lock).or_default().push(coin);
@@ -618,13 +637,11 @@ pub(crate) async fn sweep_steps(
     let mut skipped = 0_usize;
     let mut deferred = session.account.outputs()? > coins_window_count;
     'groups: for (destination, coins) in groups {
-        if plans.len() == MAX_COMPOUND_TRANSFERS_PER_RUN {
+        if plans.len() == capacity {
             deferred = true;
             break;
         }
-        let capacity = MAX_COMPOUND_TRANSFERS_PER_RUN
-            .checked_sub(plans.len())
-            .ok_or_else(|| anyhow!("the compound transaction count cannot be represented"))?;
+        let remaining = capacity - plans.len();
         let minimum_inputs = if kind == "compound" { 2 } else { 1 };
         let planned = compound_with_registered_locks_limited(
             rules,
@@ -633,7 +650,7 @@ pub(crate) async fn sweep_steps(
             policy,
             rules.finalized_height,
             &registered,
-            capacity,
+            remaining,
             minimum_inputs,
         )
         .map_err(|error| explain(error, session))?;
@@ -656,7 +673,7 @@ pub(crate) async fn sweep_steps(
     }
     if deferred {
         output::note(&format!(
-            "NOTE: one run sends at most {MAX_COMPOUND_TRANSFERS_PER_RUN} {kind} transactions; run it again after these are final."
+            "NOTE: one run sends at most {capacity} {kind} transactions; run it again after these are final."
         ));
     }
     if !session.account.crowded().is_empty() {

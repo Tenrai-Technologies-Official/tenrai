@@ -403,7 +403,13 @@ pub(crate) async fn sweep(
         return Ok(());
     }
     let rules = rules(session).await?;
-    let gather = to.map_or(Gather::Compound(1), Gather::To);
+    let gather = to.map_or(
+        Gather::Compound {
+            above: 1,
+            max_open_transactions: None,
+        },
+        Gather::To,
+    );
     let steps = sweep_steps(session, &rules, gather, &submit.fee, request).await?;
     run(session, &rules, steps, submit, format, operation).await
 }

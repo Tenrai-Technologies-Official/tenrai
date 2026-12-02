@@ -484,6 +484,9 @@ async fn the_daemon_answers_json_rpc_over_http_and_websocket() {
     assert_eq!(status["node_behind_by"], 0);
     assert_eq!(status["pending_sends"], 0);
     assert_eq!(status["pending_compounds"], 0);
+    assert_eq!(status["compound_open_limit"], true);
+    let invalid_limit = call(port, token, "compound", json!({"max_open_transactions":0})).await;
+    assert_eq!(invalid_limit["error"]["code"], -32602);
     let largest = result(port, token, "outputs", json!({ "largest": 1 })).await;
     assert_eq!(largest["count"], 1);
     assert_eq!(largest["outputs"][0]["amount"], "50.00000000");

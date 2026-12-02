@@ -595,6 +595,11 @@ pub(super) async fn sweep(state: &State, params: SweepParams) -> Result<Doc, Fau
 
 pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Doc, Fault> {
     check_fee(&params.fee)?;
+    if params.max_open_transactions == Some(0) {
+        return Err(Fault::invalid(
+            "max_open_transactions must be greater than zero",
+        ));
+    }
     let documents = spend(
         state,
         None,
@@ -605,7 +610,10 @@ pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Do
             transfer::sweep_steps(
                 session,
                 rules,
-                transfer::Gather::Compound(1),
+                transfer::Gather::Compound {
+                    above: 1,
+                    max_open_transactions: params.max_open_transactions,
+                },
                 &params.fee,
                 None,
             )
