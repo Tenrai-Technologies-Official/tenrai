@@ -19,6 +19,7 @@ pub(crate) struct Job {
     pub block_target: [u8; 32],
     pub prefix: Vec<u8>,
     pub tenq: TenQContext,
+    consumed: AtomicBool,
 }
 
 pub(crate) struct Solution {
@@ -119,6 +120,7 @@ impl Job {
             block_target,
             prefix,
             tenq,
+            consumed: AtomicBool::new(false),
         }
     }
 
@@ -154,6 +156,10 @@ impl Job {
 
     pub(crate) fn is_block(&self, value: &[u8; 32]) -> bool {
         value <= &self.block_target
+    }
+
+    pub(crate) fn consumed(&self) -> bool {
+        self.consumed.load(Ordering::Acquire)
     }
 }
 
@@ -211,6 +217,13 @@ impl Work {
 
     pub(crate) fn is_current_serial(&self, serial: u64) -> bool {
         self.serial.load(Ordering::Acquire) == serial
+    }
+
+    pub(crate) fn consume_current(&self, serial: u64) {
+        if let Some(job) = self.current().filter(|job| job.serial == serial) {
+            job.consumed.store(true, Ordering::Release);
+            self.publish(None);
+        }
     }
 
     pub(crate) fn stop(&self) {

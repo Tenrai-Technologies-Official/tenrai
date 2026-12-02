@@ -274,6 +274,9 @@ fn mine(
             dropped(skipped_blocks as u64, (skipped - skipped_blocks) as u64);
         }
         for (counter, value) in block_first(&found, &job.block_target).take(MAX_FINDS) {
+            if job.consumed() {
+                break;
+            }
             match verify(&job, nonce_unit, (counter, value)) {
                 Ok(()) => {
                     wrong = 0;

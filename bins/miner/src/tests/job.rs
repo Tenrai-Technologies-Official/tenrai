@@ -120,6 +120,25 @@ fn stopping_is_visible_to_every_device() {
 }
 
 #[test]
+fn consuming_a_job_only_stops_finds_for_that_published_instance() {
+    let work = Work::default();
+    let first = work.publish(Some(job(1, [0xff; 32])));
+    let previous = work.current().unwrap();
+    let second = work.publish(Some(job(2, [0xff; 32])));
+    let current = work.current().unwrap();
+    assert!(!previous.consumed());
+
+    work.consume_current(first);
+    assert!(work.is_current(&current));
+    assert!(!current.consumed());
+
+    work.consume_current(second);
+    assert!(current.consumed());
+    assert!(work.current().is_none());
+    assert!(!previous.consumed());
+}
+
+#[test]
 fn epoch_retirement_releases_cursor_work_but_not_the_share_metadata() {
     let work = Work::default();
     let mut cursor = Cursor::default();

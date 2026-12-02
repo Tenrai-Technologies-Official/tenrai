@@ -59,6 +59,7 @@ const MAX_PENDING: usize = 1_024;
 /// Bridges and pools close a connection above 100 requests a second; blocks go before shares.
 const SHARES_PER_SECOND: usize = 50;
 const SUBMITS_PER_SECOND: usize = 90;
+const SUBMIT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct Shared<'a> {
     pub settings: &'a StratumSettings,
@@ -73,6 +74,7 @@ struct Recent {
     id: String,
     serial: u64,
     height: u64,
+    received: Instant,
     /// The server retires this job after its first block.
     single_block: bool,
     status: JobStatus,
@@ -408,9 +410,15 @@ impl Session<'_> {
         .await?;
         loop {
             let job_ends = self.job_at.map(|at| at + JOB_MAX_AGE);
+            let retry_at = self
+                .next_confirmed_find()
+                .and_then(|index| self.confirmed_block_retry_at(index));
             tokio::select! {
                 () = tokio::time::sleep_until(job_ends.unwrap_or_else(Instant::now).into()), if job_ends.is_some() => {
                     self.wait_for_work();
+                }
+                () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => {
+                    self.flush_confirmed(&mut wire).await?;
                 }
                 event = timeout(IDLE_TIMEOUT, wire.next()) => {
                     let event = event
@@ -744,6 +752,7 @@ impl Session<'_> {
             id: notice.job_id.clone(),
             serial,
             height: notice.registration_height - 1,
+            received,
             single_block: notice.single_block,
             status: JobStatus::Active,
             notice: Some(notice.clone()),
@@ -874,21 +883,44 @@ impl Session<'_> {
         }
         self.held.push_front(solution);
         job.status = JobStatus::QueuedBlock;
-        if self.shared.work.is_current_serial(serial) {
-            self.shared.work.publish(None);
-        }
+        self.shared.work.consume_current(serial);
         self.activate_standby(serial);
+    }
+
+    fn next_confirmed_find(&self) -> Option<usize> {
+        self.held
+            .iter()
+            .position(|find| !self.promoted.iter().any(|job| job.serial == find.serial))
+    }
+
+    fn confirmed_block_retry_at(&self, index: usize) -> Option<Instant> {
+        (self.held[index].block && self.sent.len() >= SUBMITS_PER_SECOND)
+            .then(|| self.sent[0] + SUBMIT_INTERVAL)
     }
 
     async fn flush_confirmed<S>(&mut self, wire: &mut Wire<S>) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        while let Some(index) = self
-            .held
-            .iter()
-            .position(|find| !self.promoted.iter().any(|job| job.serial == find.serial))
-        {
+        if self.job_at.is_some_and(|at| at.elapsed() >= JOB_MAX_AGE) {
+            self.wait_for_work();
+            return Ok(());
+        }
+        while let Some(index) = self.next_confirmed_find() {
+            let find = &self.held[index];
+            if find.block
+                && self
+                    .recent
+                    .iter()
+                    .any(|job| job.serial == find.serial && job.received.elapsed() >= JOB_MAX_AGE)
+            {
+                self.wait_for_work();
+                break;
+            }
+            self.prune_sent(Instant::now());
+            if self.confirmed_block_retry_at(index).is_some() {
+                break;
+            }
             let solution = self.held.remove(index).expect("located a confirmed find");
             if solution.block
                 && let Some(job) = self
@@ -955,6 +987,16 @@ impl Session<'_> {
         });
     }
 
+    fn prune_sent(&mut self, now: Instant) {
+        while self
+            .sent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= SUBMIT_INTERVAL)
+        {
+            self.sent.pop_front();
+        }
+    }
+
     fn submit(&mut self, solution: Solution) -> Option<ClientMessage> {
         let job = self
             .recent
@@ -966,13 +1008,7 @@ impl Session<'_> {
         }
         let (height, serial, single_block) = (job.height, job.serial, job.single_block);
         let now = Instant::now();
-        while self
-            .sent
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
-        {
-            self.sent.pop_front();
-        }
+        self.prune_sent(now);
         let limit = if solution.block {
             SUBMITS_PER_SECOND
         } else {
@@ -989,10 +1025,7 @@ impl Session<'_> {
             if let Some(job) = self.recent.iter_mut().find(|job| job.serial == serial) {
                 job.status = JobStatus::Submitted(id);
             }
-            // Pause this job until the server sends fresh work.
-            if self.shared.work.is_current_serial(serial) {
-                self.shared.work.publish(None);
-            }
+            self.shared.work.consume_current(serial);
         }
         if self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();

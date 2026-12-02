@@ -83,6 +83,7 @@ fn recent(single_block: bool) -> Recent {
         id: "ab".repeat(48),
         serial: 0,
         height: 0,
+        received: Instant::now(),
         single_block,
         status: JobStatus::Active,
         notice: None,
@@ -319,6 +320,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
     let replacement = work.current().unwrap();
     assert_eq!(submitted["id"], ENABLE_STANDBY_ID + 1);
     assert_eq!(submitted["params"][1], first.id);
+    assert!(first.consumed());
     assert_eq!(replacement.id, "cd".repeat(48));
     assert_ne!(replacement.preimage, first.preimage);
     assert!(session.standby.is_empty());
@@ -518,6 +520,88 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     assert!(work.current().is_none());
     assert!(session.promoted.is_empty());
     assert!(session.submit(latest.solution(0, 0, 0, [0; 32])).is_none());
+}
+
+#[tokio::test]
+async fn a_confirmed_block_waits_for_the_submit_limit_instead_of_losing_its_job() {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    session.standby_support = StandbySupport::Enabled;
+    let initial = single_notice();
+    session
+        .handle(ServerMessage::Notify(initial.clone()))
+        .await
+        .unwrap();
+    let next = standby_notice();
+    let confirmed = next.job.clone();
+    session.cache_standby(next);
+
+    let (client, peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+    let first = work.current().unwrap();
+    session
+        .send_solution(&mut wire, first.solution(0, 0, 0, [0; 32]))
+        .await
+        .unwrap();
+    let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(submitted["params"][1], initial.job_id);
+    let prepared = work.current().unwrap();
+    session
+        .send_solution(&mut wire, prepared.solution(0, 0, 1, [0; 32]))
+        .await
+        .unwrap();
+    assert!(prepared.consumed());
+    assert!(work.current().is_none());
+
+    session
+        .handle(ServerMessage::reply(submitted["id"].clone(), json!(true)))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::Notify(confirmed.clone()))
+        .await
+        .unwrap();
+    let now = Instant::now();
+    session.sent = VecDeque::from(vec![now; SUBMITS_PER_SECOND]);
+    session.flush_confirmed(&mut wire).await.unwrap();
+    assert_eq!(session.held.len(), 1);
+    assert_eq!(
+        session.confirmed_block_retry_at(session.next_confirmed_find().unwrap()),
+        Some(now + SUBMIT_INTERVAL)
+    );
+
+    session.sent = VecDeque::from(vec![now - SUBMIT_INTERVAL; SUBMITS_PER_SECOND]);
+    session.flush_confirmed(&mut wire).await.unwrap();
+    assert!(session.held.is_empty());
+    assert_eq!(session.sent.len(), 1);
+    let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(submitted["params"][1], confirmed.job_id);
+}
+
+#[tokio::test]
+async fn an_expired_confirmed_block_is_not_retried_even_if_the_latest_job_is_newer() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.job_at = Some(Instant::now());
+    let mut expired = recent(true);
+    expired.received -= JOB_MAX_AGE;
+    expired.status = JobStatus::QueuedBlock;
+    session.recent.push_back(expired);
+    session.held.push_back(find(true));
+
+    let (client, _peer) = tokio::io::duplex(4096);
+    let mut wire = Wire::new(client, Protocol::V1);
+    session.flush_confirmed(&mut wire).await.unwrap();
+    assert!(session.held.is_empty());
+    assert!(session.pending.is_empty());
+    assert!(session.sent.is_empty());
 }
 
 #[tokio::test]
