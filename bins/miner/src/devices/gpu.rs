@@ -20,7 +20,7 @@ use tenrai_mining::{POW_PREIMAGE_BYTES, TenQContext};
 const TARGET_BATCH_TIME: Duration = Duration::from_millis(200);
 const AUTO_MIN_BATCH: u32 = 64;
 const AUTO_BUFFER_BUDGET: u64 = 64 << 20;
-const EXPECTED_FINDS_PER_BATCH: u128 = 16;
+const EXPECTED_FINDS_PER_BATCH: u128 = 24;
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 const STEADY: Duration = Duration::from_secs(600);

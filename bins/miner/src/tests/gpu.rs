@@ -17,7 +17,7 @@ fn automatic_batches_are_limited_by_share_target_and_buffer_budget() {
 
     let card = auto_batch_max(11 << 30);
     let target = target_for(&ShareDifficulty::from_u64(62));
-    assert!((991..=992).contains(&target_batch_max(&target, card)));
+    assert!((1487..=1488).contains(&target_batch_max(&target, card)));
     assert_eq!(target_batch_max(&[0; 32], card), card);
     assert_eq!(target_batch_max(&[u8::MAX; 32], card), AUTO_MIN_BATCH);
     assert!(u64::from(card) * ATTEMPT_BYTES <= AUTO_BUFFER_BUDGET);
