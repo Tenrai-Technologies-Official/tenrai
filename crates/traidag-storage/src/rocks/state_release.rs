@@ -1,13 +1,14 @@
 use super::{
     FinalizedStateLocator, FinalizedStateStoreError, ReadView, RetentionStoreError,
-    SnapshotArtifactStoreError, StateNodeReader, StateWrite, StoreError, TraiDagStore,
+    SnapshotArtifactStoreError, StateNodeReader, StateReleaseMemory, StateWrite, StoreError,
+    TraiDagStore,
     history_retirement::NamedHeights,
     lock_index::stored_lock_index_height,
     pending_releases::PendingReleases,
     schema,
     tsp2_rows::{tsp2_anchor_height, tsp2_anchor_key},
 };
-use rocksdb::{DB, Direction, IteratorMode, WriteBatch};
+use rocksdb::{DB, Direction, IteratorMode, ReadOptions, ReadTier, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use tenrai_primitives::Hash384;
@@ -389,6 +390,31 @@ impl TraiDagStore {
             .lock()
             .map(|bounds| bounds.floor)
             .unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn sample_state_release(&self) -> Result<StateReleaseMemory, StoreError> {
+        let mut reads = ReadOptions::default();
+        reads.set_read_tier(ReadTier::BlockCache);
+        reads.fill_cache(false);
+        let cursor = self
+            .db
+            .get_cf_opt(&self.cf(schema::CF_META)?, STATE_RELEASE_CURSOR_KEY, &reads)
+            .ok()
+            .and_then(|stored| match stored {
+                Some(bytes) => decode_height(&bytes),
+                None => Some(0),
+            });
+        let history = &self.state_history;
+        Ok(StateReleaseMemory {
+            history_floor: history.bounds.try_lock().ok().map(|bounds| bounds.floor),
+            cursor,
+            pending_heights: history
+                .pending
+                .try_lock()
+                .ok()
+                .and_then(|pending| pending.as_ref().map(PendingReleases::height_count)),
+            deferred_writes: history.deferred.completed_writes(),
+        })
     }
 
     /// Keeps every finalized state from `height` on complete until the pin is dropped.

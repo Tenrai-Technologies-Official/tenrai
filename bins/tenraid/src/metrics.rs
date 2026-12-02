@@ -2,7 +2,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Instant,
@@ -12,6 +12,8 @@ use tenrai_node::{
     CutStep, NodeEvent, NodeHost, SharedCutEngine, Submitted, TraiDagChainStore, sync_status,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
+
+mod memory;
 
 const SUBMISSIONS: &str = "tenrai_node_submissions_total";
 const STEPS: &str = "tenrai_node_cut_step_seconds";
@@ -28,6 +30,7 @@ struct NodeMetrics {
     registered: AtomicU64,
     executed: AtomicU64,
     rewards: AtomicU64,
+    memory: RwLock<Option<Arc<memory::Sample>>>,
 }
 
 pub(crate) async fn serve(
@@ -52,11 +55,15 @@ pub(crate) async fn serve(
         registered: AtomicU64::new(0),
         executed: AtomicU64::new(0),
         rewards: AtomicU64::new(0),
+        memory: RwLock::new(None),
     });
+    let renderer = Arc::clone(&metrics);
+    let address = tenrai_metrics::serve(bind, move || renderer.render()).await?;
+    tokio::spawn(memory::collect(Arc::downgrade(&metrics)));
     if let Some(events) = events {
-        tokio::spawn(count(Arc::clone(&metrics), events));
+        tokio::spawn(count(metrics, events));
     }
-    tenrai_metrics::serve(bind, move || metrics.render()).await
+    Ok(address)
 }
 
 async fn count(metrics: Arc<NodeMetrics>, mut events: Receiver<NodeEvent>) {
@@ -120,6 +127,10 @@ impl NodeMetrics {
         self.pools(&mut out);
         self.network_traffic(&mut out);
         self.steps(&mut out);
+        let memory = self.memory.read().ok().and_then(|sample| sample.clone());
+        if let Some(memory) = memory {
+            memory.render(&mut out);
+        }
         out.finish()
     }
 

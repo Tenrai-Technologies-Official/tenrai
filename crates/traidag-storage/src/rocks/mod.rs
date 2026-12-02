@@ -50,6 +50,8 @@ mod local_snapshot_recovery;
 mod lock_index;
 mod masked_values;
 mod measurement;
+mod memory;
+pub use memory::{ColumnMemory, StateReleaseMemory, StorageMemory};
 mod path_measurement;
 #[cfg(any(test, feature = "test-support"))]
 pub use layout_measurement::StateNodeLayout;

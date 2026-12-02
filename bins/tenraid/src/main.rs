@@ -5,6 +5,7 @@ mod metrics;
 mod overlay_endpoint;
 mod paths;
 mod peers;
+mod process_memory;
 mod run;
 mod start;
 mod status;

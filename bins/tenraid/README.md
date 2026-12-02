@@ -146,6 +146,23 @@ and include pool sizes when the engine lock is available.
 | `tenrai_node_p2p_queued_cuts`, `tenrai_node_p2p_queued_blocks` | gauge | Peer work not applied yet |
 | `tenrai_node_cut_step_seconds{step}` | histogram | `lock_wait`, `copy`, `build`, `certify`, `prepare`, `install` for the development validator, `replay` and `install` for a following node |
 
+With the metrics listener enabled, the node samples memory once a minute and
+estimates RocksDB table-reader memory every five minutes. Scrapes reuse the
+latest samples. The sample age and collection duration are exposed in seconds.
+
+| Metric | Meaning |
+| --- | --- |
+| `tenrai_node_process_rss_bytes`, `tenrai_node_process_anonymous_rss_bytes`, `tenrai_node_process_anonymous_huge_pages_bytes` | Linux resident memory from `smaps_rollup` |
+| `tenrai_node_glibc_allocated_bytes`, `tenrai_node_glibc_arena_used_bytes`, `tenrai_node_glibc_mapped_bytes`, `tenrai_node_glibc_arena_free_bytes` | Allocator accounting from `mallinfo2` where available |
+| `tenrai_node_rocksdb_memtable_bytes{column_family}`, `tenrai_node_rocksdb_table_reader_bytes{column_family}` | Memtables and estimated table-reader memory per column family |
+| `tenrai_node_rocksdb_block_cache_bytes`, `tenrai_node_decoded_state_cache_bytes` | Shared block-cache usage and the size charged to the decoded state cache |
+| `tenrai_node_state_history_floor`, `tenrai_node_state_release_cursor`, `tenrai_node_state_release_deferred_writes_total` | State retention and background expiry progress |
+
+Use the `column_family` label to identify growing memtables. Active and unflushed
+memtables are included in the total; pinned block-cache bytes are included in
+shared cache usage. Process and allocator metrics overlap with RocksDB memory.
+Values are omitted when their source is unavailable.
+
 ## P2P
 
 Public networks start the P2P listener by default. Mainnet also dials its

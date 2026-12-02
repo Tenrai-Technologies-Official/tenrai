@@ -55,6 +55,10 @@ fn probes(id: &Hash384, bits: usize) -> impl Iterator<Item = usize> + '_ {
 }
 
 impl PendingReleases {
+    pub(in crate::rocks) fn height_count(&self) -> usize {
+        self.counts.len()
+    }
+
     pub(super) fn insert(&mut self, height: u64, ids: &[Hash384]) {
         if ids.is_empty() {
             return;

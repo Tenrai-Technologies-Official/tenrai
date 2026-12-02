@@ -80,3 +80,4 @@ pub(crate) use storage_mode::StorageCapability;
 pub use storage_mode::{StorageConfig, StorageConfigError, StorageMode, StorageStatus};
 pub use tenrai_auth::api_envelope::{ResponseEnvelope, ResponseSigner, node_identity};
 pub use tenrai_traidag::{EpochRules, Network as TraiDagNetwork};
+pub use tenrai_traidag_storage::{ColumnMemory, StorageMemory};

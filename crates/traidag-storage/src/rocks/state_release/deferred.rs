@@ -155,6 +155,10 @@ impl Log {
 }
 
 impl Deferred {
+    pub(super) fn completed_writes(&self) -> u64 {
+        self.parts.load(Ordering::Relaxed)
+    }
+
     pub(super) fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }

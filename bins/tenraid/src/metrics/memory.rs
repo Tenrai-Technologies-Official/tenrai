@@ -1,0 +1,259 @@
+use super::NodeMetrics;
+use crate::process_memory::{self, ProcessMemory};
+use std::{
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+use tenrai_metrics::{Exposition, Kind};
+use tenrai_node::{ColumnMemory, StorageMemory};
+use tokio::time::{MissedTickBehavior, interval};
+
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+const READERS_INTERVAL: Duration = Duration::from_secs(300);
+
+struct TableReaders {
+    at: Instant,
+    columns: Vec<(&'static str, u64)>,
+}
+
+pub(super) struct Sample {
+    at: Instant,
+    duration: Duration,
+    process: ProcessMemory,
+    storage: Option<StorageMemory>,
+    readers: Option<Arc<TableReaders>>,
+}
+
+pub(super) async fn collect(metrics: Weak<NodeMetrics>) {
+    let mut timer = interval(SAMPLE_INTERVAL);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut readers: Option<Arc<TableReaders>> = None;
+    let mut next_readers = None;
+    loop {
+        let tick = timer.tick().await;
+        let Some(metrics) = metrics.upgrade() else {
+            return;
+        };
+        let refresh_readers = next_readers.is_none_or(|next| tick >= next);
+        let chain = metrics.chain.clone();
+        let Ok((at, duration, process, storage)) = tokio::task::spawn_blocking(move || {
+            let at = Instant::now();
+            let process = process_memory::sample();
+            let storage = chain.sample_memory(refresh_readers).ok();
+            (at, at.elapsed(), process, storage)
+        })
+        .await
+        else {
+            continue;
+        };
+        if refresh_readers && let Some(storage) = &storage {
+            let columns: Vec<_> = storage
+                .columns
+                .iter()
+                .filter_map(|column| Some((column.name, column.table_reader_bytes?)))
+                .collect();
+            if !columns.is_empty() {
+                readers = Some(Arc::new(TableReaders { at, columns }));
+                next_readers = Some(tick + READERS_INTERVAL);
+            }
+        }
+        let Ok(mut current) = metrics.memory.write() else {
+            return;
+        };
+        *current = Some(Arc::new(Sample {
+            at,
+            duration,
+            process,
+            storage,
+            readers: readers.clone(),
+        }));
+    }
+}
+
+impl Sample {
+    pub(super) fn render(&self, out: &mut Exposition) {
+        out.gauge(
+            "tenrai_node_memory_sample_age_seconds",
+            "Seconds since collection of the current memory sample began",
+            self.at.elapsed().as_secs_f64(),
+        )
+        .gauge(
+            "tenrai_node_memory_sample_duration_seconds",
+            "Seconds spent collecting the current memory sample",
+            self.duration.as_secs_f64(),
+        );
+        self.render_process(out);
+        if let Some(storage) = &self.storage {
+            render_storage(out, storage);
+        }
+        if let Some(readers) = &self.readers {
+            out.gauge(
+                "tenrai_node_rocksdb_table_reader_sample_age_seconds",
+                "Seconds since collection of the table reader sample began",
+                readers.at.elapsed().as_secs_f64(),
+            )
+            .family(
+                "tenrai_node_rocksdb_table_reader_bytes",
+                Kind::Gauge,
+                "Estimated RocksDB memory held by table readers",
+            );
+            for (name, bytes) in &readers.columns {
+                out.sample(
+                    "tenrai_node_rocksdb_table_reader_bytes",
+                    &[("column_family", name)],
+                    *bytes,
+                );
+            }
+        }
+    }
+
+    fn render_process(&self, out: &mut Exposition) {
+        for (name, help, value) in [
+            (
+                "tenrai_node_process_rss_bytes",
+                "Resident memory of the node process",
+                self.process.rss_bytes,
+            ),
+            (
+                "tenrai_node_process_anonymous_rss_bytes",
+                "Anonymous resident memory of the node process",
+                self.process.anonymous_rss_bytes,
+            ),
+            (
+                "tenrai_node_process_anonymous_huge_pages_bytes",
+                "Resident anonymous transparent huge pages",
+                self.process.anonymous_huge_pages_bytes,
+            ),
+        ] {
+            if let Some(value) = value {
+                out.gauge(name, help, value);
+            }
+        }
+        if let Some(glibc) = &self.process.glibc {
+            out.gauge(
+                "tenrai_node_glibc_allocated_bytes",
+                "Bytes glibc reports in use in arenas and direct mappings",
+                glibc.allocated_bytes,
+            )
+            .gauge(
+                "tenrai_node_glibc_arena_used_bytes",
+                "Bytes glibc reports in use in arenas",
+                glibc.arena_used_bytes,
+            )
+            .gauge(
+                "tenrai_node_glibc_mapped_bytes",
+                "Bytes glibc reports in direct mappings",
+                glibc.mapped_bytes,
+            )
+            .gauge(
+                "tenrai_node_glibc_arena_free_bytes",
+                "Free bytes within glibc arenas",
+                glibc.arena_free_bytes,
+            );
+        }
+    }
+}
+
+fn render_storage(out: &mut Exposition, storage: &StorageMemory) {
+    let columns = &storage.columns;
+    column_gauge(
+        out,
+        columns,
+        "tenrai_node_rocksdb_memtable_bytes",
+        "RocksDB memory held by all memtables",
+        |column| column.memtable_bytes,
+    );
+    column_gauge(
+        out,
+        columns,
+        "tenrai_node_rocksdb_unflushed_memtable_bytes",
+        "RocksDB memory held by active and unflushed immutable memtables",
+        |column| column.unflushed_memtable_bytes,
+    );
+    column_gauge(
+        out,
+        columns,
+        "tenrai_node_rocksdb_active_memtable_bytes",
+        "RocksDB memory held by the active memtable",
+        |column| column.active_memtable_bytes,
+    );
+    column_gauge(
+        out,
+        columns,
+        "tenrai_node_rocksdb_immutable_memtables",
+        "Immutable memtables awaiting a flush",
+        |column| column.immutable_memtables,
+    );
+    let release = &storage.state_release;
+    for (name, help, value) in [
+        (
+            "tenrai_node_rocksdb_block_cache_bytes",
+            "Bytes held by the shared RocksDB block cache",
+            storage.block_cache_bytes,
+        ),
+        (
+            "tenrai_node_rocksdb_block_cache_pinned_bytes",
+            "Pinned bytes within the shared RocksDB block cache",
+            storage.block_cache_pinned_bytes,
+        ),
+        (
+            "tenrai_node_rocksdb_block_cache_capacity_bytes",
+            "Configured capacity of the shared RocksDB block cache",
+            storage.block_cache_capacity_bytes,
+        ),
+        (
+            "tenrai_node_rocksdb_running_flushes",
+            "RocksDB flush jobs currently running",
+            storage.running_flushes,
+        ),
+        (
+            "tenrai_node_rocksdb_running_compactions",
+            "RocksDB compaction jobs currently running",
+            storage.running_compactions,
+        ),
+        (
+            "tenrai_node_decoded_state_cache_bytes",
+            "Bytes charged to the decoded state cache",
+            storage.decoded_state_cache_bytes,
+        ),
+        (
+            "tenrai_node_state_history_floor",
+            "Oldest retained finalized state height",
+            release.history_floor,
+        ),
+        (
+            "tenrai_node_state_release_cursor",
+            "State release cursor when available from the database cache",
+            release.cursor,
+        ),
+        (
+            "tenrai_node_state_release_pending_heights",
+            "Heights tracked in the in-memory state release index",
+            release.pending_heights.map(|height| height as u64),
+        ),
+    ] {
+        if let Some(value) = value {
+            out.gauge(name, help, value);
+        }
+    }
+    out.counter(
+        "tenrai_node_state_release_deferred_writes_total",
+        "State release writes completed by the background worker",
+        release.deferred_writes,
+    );
+}
+
+fn column_gauge(
+    out: &mut Exposition,
+    columns: &[ColumnMemory],
+    name: &str,
+    help: &str,
+    value: impl Fn(&ColumnMemory) -> Option<u64>,
+) {
+    out.family(name, Kind::Gauge, help);
+    for column in columns {
+        if let Some(value) = value(column) {
+            out.sample(name, &[("column_family", column.name)], value);
+        }
+    }
+}

@@ -204,6 +204,13 @@ impl ChainStore {
         &self.store
     }
 
+    pub fn sample_memory(
+        &self,
+        include_table_readers: bool,
+    ) -> Result<crate::StorageMemory, tenrai_traidag_storage::StoreError> {
+        self.store.sample_memory(include_table_readers)
+    }
+
     /// Path to the active RocksDB store.
     pub fn database_path(&self) -> &Path {
         &self.database_path

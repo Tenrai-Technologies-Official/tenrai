@@ -199,10 +199,12 @@ impl NodeCache {
     pub(crate) fn cached_bytes(&self) -> usize {
         self.generations
             .lock()
-            .map(|generations| {
-                generations.current.bytes + generations.previous.bytes + generations.shallow.bytes
-            })
+            .map(|generations| generations.bytes())
             .unwrap_or(0)
+    }
+
+    pub(super) fn try_cached_bytes(&self) -> Option<usize> {
+        Some(self.generations.try_lock().ok()?.bytes())
     }
 
     #[cfg(test)]
@@ -215,6 +217,10 @@ impl NodeCache {
 }
 
 impl Generations {
+    fn bytes(&self) -> usize {
+        self.current.bytes + self.previous.bytes + self.shallow.bytes
+    }
+
     fn new(entry_overhead: usize, shallow_limit: usize) -> Self {
         Self {
             current: Generation::default(),

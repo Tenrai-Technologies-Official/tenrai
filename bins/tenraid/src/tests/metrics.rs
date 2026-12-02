@@ -57,7 +57,17 @@ async fn a_development_node_serves_metrics_that_follow_its_cuts() {
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let text = scrape(address).await;
+    let text = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let text = scrape(address).await;
+            if text.contains("tenrai_node_rocksdb_block_cache_capacity_bytes ") {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("memory sampler did not publish");
     let samples = tenrai_metrics::validate(&text).unwrap();
     assert!(samples > 40, "{samples}");
     for line in [
@@ -74,5 +84,24 @@ async fn a_development_node_serves_metrics_that_follow_its_cuts() {
             text.lines().any(|candidate| candidate == line),
             "missing {line}\n{text}"
         );
+    }
+    let duration = text
+        .lines()
+        .find(|line| line.starts_with("tenrai_node_memory_sample_duration_seconds "))
+        .unwrap();
+    assert!(scrape(address).await.lines().any(|line| line == duration));
+    for metric in [
+        "tenrai_node_rocksdb_memtable_bytes",
+        "tenrai_node_rocksdb_unflushed_memtable_bytes",
+        "tenrai_node_rocksdb_active_memtable_bytes",
+        "tenrai_node_rocksdb_table_reader_bytes",
+        "tenrai_node_rocksdb_immutable_memtables",
+    ] {
+        let column = format!("{metric}{{column_family=\"");
+        let samples = text
+            .lines()
+            .filter(|line| line.starts_with(&column))
+            .count();
+        assert!(samples >= 50, "{metric} has {samples} column families");
     }
 }
