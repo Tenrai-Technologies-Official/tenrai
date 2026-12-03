@@ -678,7 +678,29 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     assert!(session.pending.is_empty());
     assert!(session.promoted.is_empty());
     let output = log.text();
-    candidate_event(&output, left_local, "Block candidate found");
+    let header = hex::decode(&head.header).unwrap();
+    let fingerprint = tenrai_primitives::sha384_domain_hash(
+        b"TRAI_MINER_TEMPLATE_TRACE_V1",
+        &[&header[..header.len() - 64]],
+    );
+    let template_field = format!("template_fingerprint={fingerprint}");
+    assert_ne!(active.serial, next.serial);
+    for (block_id, job) in [
+        (left_local, &active),
+        (block_ids[0], &active),
+        (block_ids[1], &next),
+    ] {
+        let found = candidate_event(&output, block_id, "Block candidate found");
+        assert!(found.contains(&format!("job_id={}", job.id)), "{found}");
+        assert!(
+            found.contains(&format!("job_serial={}", job.serial)),
+            "{found}"
+        );
+        assert!(
+            found.contains("single_block=true") && found.contains(&template_field),
+            "{found}"
+        );
+    }
     assert_eq!(output.matches(&left_local.to_hex()).count(), 1);
     assert_eq!(
         output
@@ -688,7 +710,6 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     );
     for (index, block_id) in block_ids.into_iter().enumerate() {
         let request = format!("request_id={}", first + index as u64);
-        candidate_event(&output, block_id, "Block candidate found");
         let sent = candidate_event(&output, block_id, "Stratum block candidate submitted");
         let reply = candidate_event(&output, block_id, "Stratum block candidate acknowledged");
         assert!(sent.contains(&request), "{sent}");

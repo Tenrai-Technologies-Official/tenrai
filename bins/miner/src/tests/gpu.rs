@@ -4,6 +4,42 @@ use tenrai_mining::TenQMode;
 use tenrai_traidag::Network;
 
 #[test]
+fn gpu_timing_windows_distinguish_job_wait_and_backend_search() {
+    let started = Instant::now();
+    let mut timings = GpuTimings::new(started);
+    timings.sample.job_wait += Duration::from_millis(410);
+    timings.record_search(Duration::from_millis(15), 512, true);
+    timings.record_search(Duration::from_millis(30), 512, true);
+    timings.record_search(Duration::from_millis(10), 512, false);
+
+    assert!(
+        timings
+            .completed_window(started + Duration::from_millis(999))
+            .is_none()
+    );
+    let (elapsed, sample) = timings
+        .completed_window(started + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(elapsed, Duration::from_secs(1));
+    assert_eq!(sample.job_wait, Duration::from_millis(410));
+    assert_eq!(sample.search, Duration::from_millis(55));
+    assert_eq!(sample.max_search, Duration::from_millis(30));
+    assert_eq!(sample.hashes, 1024);
+    assert_eq!(sample.searches, 3);
+    assert_eq!(sample.failed_searches, 1);
+
+    timings.sample.job_wait += Duration::from_secs(1);
+    let (_, sample) = timings
+        .completed_window(started + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(sample.job_wait, Duration::from_secs(1));
+    assert_eq!(sample.search, Duration::ZERO);
+    assert_eq!(sample.hashes, 0);
+    assert_eq!(sample.searches, 0);
+    assert_eq!(sample.failed_searches, 0);
+}
+
+#[test]
 fn gpu_duty_cycle_sets_the_period_between_batches() {
     let batch = Duration::from_millis(200);
     assert_eq!(batch_period(batch, 100), batch);

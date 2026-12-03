@@ -181,6 +181,70 @@ fn boxed<B: Backend + 'static>(backend: B) -> Box<dyn Backend> {
     Box::new(backend)
 }
 
+#[derive(Default)]
+struct GpuTimingSample {
+    job_wait: Duration,
+    search: Duration,
+    max_search: Duration,
+    hashes: u64,
+    searches: u64,
+    failed_searches: u64,
+}
+
+struct GpuTimings {
+    started: Instant,
+    sample: GpuTimingSample,
+}
+
+impl GpuTimings {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            sample: GpuTimingSample::default(),
+        }
+    }
+
+    fn record_search(&mut self, elapsed: Duration, batch: u32, success: bool) {
+        self.sample.search += elapsed;
+        self.sample.max_search = self.sample.max_search.max(elapsed);
+        self.sample.searches += 1;
+        if success {
+            self.sample.hashes += u64::from(batch);
+        } else {
+            self.sample.failed_searches += 1;
+        }
+    }
+
+    fn completed_window(&mut self, now: Instant) -> Option<(Duration, GpuTimingSample)> {
+        let elapsed = now.duration_since(self.started);
+        if elapsed < Duration::from_secs(1) {
+            return None;
+        }
+        self.started = now;
+        Some((elapsed, std::mem::take(&mut self.sample)))
+    }
+
+    fn trace(&mut self, now: Instant, device: usize, duty_cycle: u8, job: Option<&Job>) {
+        if let Some((elapsed, sample)) = self.completed_window(now) {
+            tracing::debug!(
+                target: BLOCK_TRACE_TARGET,
+                device,
+                duty_cycle,
+                job_id = job.map(|job| job.id.as_str()),
+                job_serial = job.map(|job| job.serial),
+                window_us = elapsed.as_micros(),
+                job_wait_us = sample.job_wait.as_micros(),
+                search_us = sample.search.as_micros(),
+                max_search_us = sample.max_search.as_micros(),
+                hashes = sample.hashes,
+                searches = sample.searches,
+                failed_searches = sample.failed_searches,
+                "GPU mining timings"
+            );
+        }
+    }
+}
+
 fn mine(
     mut backend: Box<dyn Backend>,
     gpu: &Gpu,
@@ -211,6 +275,8 @@ fn mine(
     let mut cursor = Cursor::default();
     let mut loaded_epoch = None;
     let mut wrong = 0;
+    let mut timings = tracing::enabled!(target: BLOCK_TRACE_TARGET, tracing::Level::DEBUG)
+        .then(|| GpuTimings::new(Instant::now()));
     while !work.stopped() {
         let job = match cursor.job(work) {
             Some(job) if !device.paused() => job,
@@ -219,7 +285,13 @@ fn mine(
                 continue;
             }
             None => {
+                let wait_started = timings.as_ref().map(|_| Instant::now());
                 work.wait_for_job(Duration::from_millis(100));
+                if let (Some(timings), Some(wait_started)) = (&mut timings, wait_started) {
+                    let now = Instant::now();
+                    timings.sample.job_wait += now.duration_since(wait_started);
+                    timings.trace(now, unit, duty_cycle, None);
+                }
                 continue;
             }
         };
@@ -250,21 +322,28 @@ fn mine(
         let batch = tuner.batch();
         let started = Instant::now();
         let start = cursor.take(u64::from(batch));
-        let found =
-            match backend.search(&job.preimage_for(nonce_unit, 0), &job.target, start, batch) {
-                Ok(found) => found,
-                Err(error) if batch > min_batch && memory_pressure(&error) => {
-                    memory_max = (batch / 2).max(min_batch);
-                    backend.release_attempts();
-                    tracing::info!(
-                        "GPU{} reduced its batch from {batch} to {memory_max}: {error:#}",
-                        gpu.index
-                    );
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-        let active = (duty_cycle < 100).then(|| started.elapsed());
+        let preimage = job.preimage_for(nonce_unit, 0);
+        let search_started = timings.as_ref().map(|_| Instant::now());
+        let search = backend.search(&preimage, &job.target, start, batch);
+        let active = (search.is_ok() && duty_cycle < 100).then(|| started.elapsed());
+        if let (Some(timings), Some(search_started)) = (&mut timings, search_started) {
+            let now = Instant::now();
+            timings.record_search(now.duration_since(search_started), batch, search.is_ok());
+            timings.trace(now, unit, duty_cycle, Some(&job));
+        }
+        let found = match search {
+            Ok(found) => found,
+            Err(error) if batch > min_batch && memory_pressure(&error) => {
+                memory_max = (batch / 2).max(min_batch);
+                backend.release_attempts();
+                tracing::info!(
+                    "GPU{} reduced its batch from {batch} to {memory_max}: {error:#}",
+                    gpu.index
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         device.add_hashes(u64::from(batch));
         if tracing::enabled!(target: BLOCK_TRACE_TARGET, tracing::Level::DEBUG) {
             for (counter, value) in &found {

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use tenrai_mining::{NONCE_OFFSET, POW_PREIMAGE_BYTES, TenQContext, TenQContextError, nonce};
-use tenrai_primitives::Hash384;
+use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_traidag::{TENQ_POW_DOMAIN, WORK_HEADER_BYTES, WorkHeader};
 use tokio::sync::mpsc;
 
@@ -177,7 +177,20 @@ impl Job {
             .try_into()
             .expect("fixed work header");
         if let Some(block_id) = candidate_block_id(header, self.nonce(unit, counter)) {
-            tracing::debug!(target: BLOCK_TRACE_TARGET, %block_id, device, "Block candidate found");
+            let template_fingerprint = sha384_domain_hash(
+                b"TRAI_MINER_TEMPLATE_TRACE_V1",
+                &[&self.preimage[TENQ_POW_DOMAIN.len()..NONCE_OFFSET]],
+            );
+            tracing::debug!(
+                target: BLOCK_TRACE_TARGET,
+                %block_id,
+                device,
+                job_id = %self.id,
+                job_serial = self.serial,
+                single_block = self.single_block,
+                %template_fingerprint,
+                "Block candidate found"
+            );
         }
     }
 
