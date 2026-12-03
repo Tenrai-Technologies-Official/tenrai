@@ -651,9 +651,10 @@ impl CutEngine {
         let prospective = prepared.head.height().saturating_add(1);
         let mut expired = self.pool.expire_unregistered_at(prospective);
         let past_window = expired.len();
-        if let Ok(daa) = self.daa_state() {
-            expired.extend(self.pool.expire_saturated(prospective, &daa));
-        }
+        expired.extend(
+            self.pool
+                .expire_saturated(prospective, &prepared.work_anchor.successor_daa),
+        );
         let full_anchor = expired.len() - past_window;
         let full_pool = gave_way.len();
         expired.extend(gave_way);

@@ -357,8 +357,8 @@ const LOCAL_VALUE_MASK_PROOF_KEY: &[u8] = b"owner";
 
 // Hold the same store lock through validation and the atomic write.
 mod install_lock_capability {
-    use super::TraiDagStore;
-    use std::sync::{Arc, MutexGuard};
+    use super::{FinalizedStateStoreError, TraiDagStore};
+    use std::sync::{Arc, MutexGuard, TryLockError};
 
     pub(crate) struct StoreInstallLockGuard<'store> {
         store: &'store TraiDagStore,
@@ -373,6 +373,19 @@ mod install_lock_capability {
 
     pub(super) fn acquire(store: &TraiDagStore) -> Result<StoreInstallLockGuard<'_>, ()> {
         let guard = store.install_lock.as_ref().lock().map_err(|_| ())?;
+        Ok(StoreInstallLockGuard {
+            store,
+            _guard: guard,
+        })
+    }
+
+    pub(super) fn try_acquire(
+        store: &TraiDagStore,
+    ) -> Result<StoreInstallLockGuard<'_>, FinalizedStateStoreError> {
+        let guard = store.install_lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => FinalizedStateStoreError::Busy,
+            TryLockError::Poisoned(_) => FinalizedStateStoreError::LockPoisoned,
+        })?;
         Ok(StoreInstallLockGuard {
             store,
             _guard: guard,

@@ -340,6 +340,7 @@ impl CutEngine {
         &mut self,
         work_ref: Hash384,
         registration_height: u64,
+        nonblocking: bool,
     ) -> Result<bool, CutEngineError> {
         if self.anchor_states.contains_key(&work_ref) {
             return Ok(true);
@@ -347,11 +348,13 @@ impl CutEngine {
 
         let rules = self.chain.rules();
         let genesis = self.chain.genesis();
-        let Some((historical, descriptor)) = self
-            .chain
-            .store()
-            .finalized_anchor_by_work_ref(genesis, rules, work_ref)?
-        else {
+        let store = self.chain.store();
+        let anchor = if nonblocking {
+            store.try_finalized_anchor_by_work_ref(genesis, rules, work_ref)?
+        } else {
+            store.finalized_anchor_by_work_ref(genesis, rules, work_ref)?
+        };
+        let Some((historical, descriptor)) = anchor else {
             return Ok(false);
         };
         self.pool
@@ -374,7 +377,16 @@ impl CutEngine {
         registration_height: u64,
         header: &tenrai_traidag::WorkHeader,
     ) -> Result<(), CutEngineError> {
-        let _ = self.restore_anchor_by_work_ref(header.work_ref(), registration_height)?;
+        self.restore_anchor_by_work_ref(header.work_ref(), registration_height, false)?;
+        Ok(())
+    }
+
+    pub(super) fn try_ensure_anchor_for_raw_work(
+        &mut self,
+        registration_height: u64,
+        header: &tenrai_traidag::WorkHeader,
+    ) -> Result<(), CutEngineError> {
+        self.restore_anchor_by_work_ref(header.work_ref(), registration_height, true)?;
         Ok(())
     }
 

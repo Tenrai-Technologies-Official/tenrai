@@ -275,7 +275,7 @@ impl CutEngine {
         &self,
         header: &WorkHeader,
     ) -> Result<Option<(TenQCache, TenQAnchor)>, CutEngineError> {
-        let head = self.chain().finalized_head()?;
+        let head = self.chain().try_finalized_head()?;
         let height = head.height().checked_add(1).ok_or(FollowError::Height)?;
         self.pool().preflight_live_header(height, header)?;
         Ok(self.pool().pow_check(header, height))

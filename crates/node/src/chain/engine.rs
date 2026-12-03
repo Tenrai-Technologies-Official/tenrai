@@ -327,6 +327,7 @@ fn work_settle_time(profile: ConsensusProfile) -> Duration {
 struct PreparedWorkAnchor {
     descriptor: tenrai_traidag::FinalizedAnchorDescriptor,
     locator: FinalizedStateLocator,
+    successor_daa: tenrai_traidag::DaaControllerState,
     upgrade: Option<(ConsensusProfile, TransactionFit)>,
 }
 

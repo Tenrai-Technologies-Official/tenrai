@@ -35,6 +35,32 @@ impl TraiDagStore {
             .install_lock
             .lock()
             .map_err(|_| FinalizedAnchorStoreError::LockPoisoned)?;
+        self.finalized_anchor_by_work_ref_locked(genesis, rules, work_ref)
+    }
+
+    /// Resolves the same retained anchor without waiting for an install to finish.
+    pub fn try_finalized_anchor_by_work_ref(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        work_ref: Hash384,
+    ) -> Result<
+        Option<(ResolvedFinalizedState, FinalizedAnchorDescriptor)>,
+        FinalizedAnchorStoreError,
+    > {
+        let _guard = super::super::install_lock_capability::try_acquire(self)?;
+        self.finalized_anchor_by_work_ref_locked(genesis, rules, work_ref)
+    }
+
+    fn finalized_anchor_by_work_ref_locked(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        work_ref: Hash384,
+    ) -> Result<
+        Option<(ResolvedFinalizedState, FinalizedAnchorDescriptor)>,
+        FinalizedAnchorStoreError,
+    > {
         self.require_finalized_state_context(genesis, rules)?;
         let current = self
             .read_finalized_head_record()
@@ -287,6 +313,16 @@ impl TraiDagStore {
         let guard = self
             .acquire_install_lock()
             .map_err(|_| FinalizedStateStoreError::LockPoisoned)?;
+        self.finalized_state_locked(&guard, genesis, rules)
+    }
+
+    /// Loads the verified current state if the install lock is available.
+    pub fn try_finalized_state(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+    ) -> Result<FinalizedStateView<'_>, FinalizedStateStoreError> {
+        let guard = super::super::install_lock_capability::try_acquire(self)?;
         self.finalized_state_locked(&guard, genesis, rules)
     }
 

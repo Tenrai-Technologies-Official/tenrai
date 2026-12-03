@@ -136,11 +136,34 @@ fn a_prepared_anchor_publishes_the_next_upgrade_limits_without_reloading_the_hea
     let mut node = CutEngine::new(ChainStore::open(&path, &manifest).unwrap(), seats()).unwrap();
     prepare_signer(&node);
     advance_with_receipt(&mut node);
+    let predecessor = node.chain().finalized_head().unwrap();
+    let predecessor_daa = {
+        let chain = node.chain();
+        chain
+            .store()
+            .finalized_state(chain.genesis(), chain.rules())
+            .unwrap()
+            .daa_record()
+            .unwrap()
+    };
     let prepared = node.build_candidate().unwrap();
     let expected_head = *prepared.head();
     let expected_anchor = prepared.work_anchor.descriptor;
+    let prepared_daa = prepared.work_anchor.successor_daa;
+    assert!(matches!(
+        node.prepare_work_anchor(&prepared.certified, predecessor_daa),
+        Err(CutEngineError::Anchor(
+            tenrai_traidag::FinalizedAnchorDerivationError::DaaRoot
+        ))
+    ));
+    assert_eq!(node.chain().finalized_head().unwrap(), predecessor);
     let (profile, fit) = prepared.work_anchor.upgrade.unwrap();
     assert_eq!(profile, node.chain().rules().at(3));
+    assert_eq!(prepared_daa.next_finalized_height(), 3);
+    assert_eq!(
+        prepared_daa.controller_segment_id(),
+        profile.controller_segment_id()
+    );
     let execution = profile.execution_rules();
     assert_eq!(
         fit,
@@ -164,6 +187,7 @@ fn a_prepared_anchor_publishes_the_next_upgrade_limits_without_reloading_the_hea
             .finalized_state(chain.genesis(), chain.rules())
             .unwrap();
         assert_value_conserved(&view);
+        assert_eq!(prepared_daa, view.successor_daa().unwrap());
         assert_eq!(
             derive_finalized_anchor(chain.rules(), view.resolved(), view.daa_record().unwrap())
                 .unwrap(),

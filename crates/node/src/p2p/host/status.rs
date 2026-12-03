@@ -274,12 +274,7 @@ impl NodeHost {
                 crate::chain::work_pool::WorkPoolError::Full,
             ));
         }
-        if let Some((cache, anchor)) =
-            self.read_by(deadline, |engine| engine.live_work_precheck(&header))??
-        {
-            cache
-                .verify(&header, anchor)
-                .map_err(crate::chain::work_pool::WorkPoolError::TenQ)?;
+        if self.precheck_live_work(&header, deadline)? {
             progress.validation = CandidateValidation::WorkVerified;
         }
         let announcement = RawWorkPayload {
@@ -287,9 +282,7 @@ impl NodeHost {
             body: body.clone(),
         };
         for attempt in 0..2 {
-            let prepared = self.write_by(deadline, |engine| {
-                engine.prepare_live_work(header.clone(), body.clone())
-            })??;
+            let prepared = self.prepare_live_work_by(&header, &body, deadline)?;
             progress.window_end = Some(prepared.registration_end());
             progress.validation = progress.validation.max(CandidateValidation::WorkVerified);
             let authorized = self.authorize_live_work(prepared)?;
@@ -306,6 +299,66 @@ impl NodeHost {
             return self.finish_live_work(announcement, result);
         }
         unreachable!("the bounded admission retry always returns")
+    }
+
+    #[track_caller]
+    fn precheck_live_work(
+        &self,
+        header: &WorkHeader,
+        deadline: Instant,
+    ) -> Result<bool, HostError> {
+        while Instant::now() < deadline {
+            let check = self.read_by(deadline, |engine| engine.live_work_precheck(header))?;
+            match check {
+                Ok(Some((cache, anchor))) => {
+                    cache
+                        .verify(header, anchor)
+                        .map_err(crate::chain::work_pool::WorkPoolError::TenQ)?;
+                    return Ok(true);
+                }
+                Ok(None) => return Ok(false),
+                Err(CutEngineError::Chain(ChainStoreError::FinalizedState(
+                    FinalizedStateStoreError::Busy,
+                ))) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(LOCK_POLL));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(HostError::Busy)
+    }
+
+    #[track_caller]
+    pub(super) fn prepare_live_work_by(
+        &self,
+        header: &WorkHeader,
+        body: &WorkBody,
+        deadline: Instant,
+    ) -> Result<PreparedRawWorkAdmission, HostError> {
+        use tenrai_traidag_storage::FinalizedAnchorStoreError;
+
+        while Instant::now() < deadline {
+            let prepared = self.write_by(deadline, |engine| {
+                if Instant::now() >= deadline {
+                    return Err(HostError::Busy);
+                }
+                Ok(engine.try_prepare_live_work(header.clone(), body.clone()))
+            })??;
+            match prepared {
+                Err(
+                    CutEngineError::FinalizedState(FinalizedStateStoreError::Busy)
+                    | CutEngineError::FinalizedAnchor(FinalizedAnchorStoreError::State(
+                        FinalizedStateStoreError::Busy,
+                    )),
+                ) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(LOCK_POLL));
+                }
+                result => return result.map_err(HostError::from),
+            }
+        }
+        Err(HostError::Busy)
     }
 
     pub(crate) fn try_submit_live_work(&self, work: LiveWork) -> LiveWorkAdmission {
@@ -369,29 +422,18 @@ impl NodeHost {
             return LiveWorkAdmission::Rejected(error);
         }
         let soon = || Instant::now() + LIVE_WORK_ENGINE_WAIT;
-        match self.read_by(soon(), |engine| engine.live_work_precheck(&raw.header)) {
-            Ok(Ok(Some((cache, anchor)))) => {
-                if let Err(error) = cache.verify(&raw.header, anchor) {
-                    return LiveWorkAdmission::Rejected(
-                        crate::chain::work_pool::WorkPoolError::TenQ(error).into(),
-                    );
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => return LiveWorkAdmission::Rejected(error.into()),
+        match self.precheck_live_work(&raw.header, soon()) {
+            Ok(_) => {}
             Err(HostError::Busy) => return LiveWorkAdmission::Busy(raw.into()),
             Err(error) => return LiveWorkAdmission::Rejected(error),
         }
-        let prepared = match self.write_by(soon(), |engine| {
-            engine.prepare_live_work(raw.header.clone(), raw.body.clone())
-        }) {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(crate::chain::engine::CutEngineError::Pool(
+        let prepared = match self.prepare_live_work_by(&raw.header, &raw.body, soon()) {
+            Ok(prepared) => prepared,
+            Err(HostError::Engine(CutEngineError::Pool(
                 crate::chain::work_pool::WorkPoolError::Anchor(
                     tenrai_traidag::AnchorIndexError::UnknownWorkReference,
                 ),
             ))) => return LiveWorkAdmission::Early(raw.into()),
-            Ok(Err(error)) => return LiveWorkAdmission::Rejected(error.into()),
             Err(HostError::Busy) => return LiveWorkAdmission::Busy(raw.into()),
             Err(error) => return LiveWorkAdmission::Rejected(error),
         };

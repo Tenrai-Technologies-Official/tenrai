@@ -69,6 +69,14 @@ impl CutEngine {
             .chain
             .store()
             .finalized_state(self.chain.genesis(), self.chain.rules())?;
+        Self::checked_evidence_state(current, phase, block_id)
+    }
+
+    fn checked_evidence_state(
+        current: tenrai_traidag_storage::FinalizedStateView<'_>,
+        phase: RawWorkAdmissionPhase,
+        block_id: Hash384,
+    ) -> Result<tenrai_traidag::ResolvedFinalizedState, CutEngineError> {
         if matches!(phase, RawWorkAdmissionPhase::Availability)
             && BlockStatus::from_root(current.state().block_status_root())
                 .record(&current.state_nodes(), block_id)?
@@ -118,6 +126,28 @@ impl CutEngine {
             header,
             body,
         )
+    }
+
+    pub(crate) fn try_prepare_live_work(
+        &mut self,
+        header: tenrai_traidag::WorkHeader,
+        body: tenrai_traidag::WorkBody,
+    ) -> Result<PreparedRawWorkAdmission, CutEngineError> {
+        let current = self
+            .chain
+            .store()
+            .try_finalized_state(self.chain.genesis(), self.chain.rules())?;
+        let head = current.head();
+        let height = head
+            .height()
+            .checked_add(1)
+            .ok_or(crate::chain::follow::FollowError::Height)?;
+        self.pool().preflight_live_header(height, &header)?;
+
+        let phase = RawWorkAdmissionPhase::Availability;
+        let evidence_state = Self::checked_evidence_state(current, phase, header.block_id())?;
+        self.try_ensure_anchor_for_raw_work(height, &header)?;
+        self.prepare_checked_raw_work(head, phase, height, header, body, evidence_state)
     }
 
     pub(in crate::chain) fn prepare_live_header_at(
@@ -547,6 +577,7 @@ impl CutEngine {
             tenrai_traidag::ResolvedFinalizedState::new(rules, head, certified.candidate().state())
                 .map_err(FinalizedStateStoreError::from)?;
         let descriptor = derive_finalized_anchor(rules, state, daa)?;
+        let successor_daa = tenrai_traidag::entering_daa(rules, state, daa)?;
         let locator = FinalizedStateLocator::new(head.height(), head.cut_id(), head.state_root());
         let upgrade = rules
             .upgrade_at(descriptor.finalized_height().saturating_add(1))
@@ -560,6 +591,7 @@ impl CutEngine {
         Ok(PreparedWorkAnchor {
             descriptor,
             locator,
+            successor_daa,
             upgrade,
         })
     }

@@ -244,6 +244,116 @@ fn mined_work_the_node_already_holds_is_known() {
 }
 
 #[test]
+fn mining_releases_the_engine_while_the_store_is_busy() {
+    use crate::p2p::{compact_work::LiveWork, host::LiveWorkAdmission};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let path = directory("mined-work-retention-busy");
+    let mut source = engine(&path);
+    source.advance().unwrap();
+    let block_id = mine_to(&mut source, 2, [7; 40], 0);
+    let work = source.pool().get(block_id).unwrap();
+    let (header, body) = (work.header.clone(), work.body.clone());
+    source.pool_mut().release([block_id]);
+    let engine = Arc::new(EngineLock::new(source));
+    let host = NodeHost::new(Arc::clone(&engine));
+    let store = host.chain_store().unwrap().store().clone();
+    let contender = host.clone();
+    let (done, completion) = mpsc::channel();
+
+    let worker = store.with_install_lock_for_test(|| {
+        let header = header.clone();
+        let body = body.clone();
+        let worker = std::thread::spawn(move || {
+            let result = contender.submit_mined_work(
+                header.clone(),
+                body.clone(),
+                Instant::now() + Duration::from_millis(100),
+            );
+            let relay = contender.try_submit_live_raw(RawWorkPayload { header, body });
+            done.send((result, relay)).unwrap();
+        });
+        let early = completion.recv_timeout(Duration::from_secs(2));
+        let engine_available = engine.try_write().is_ok();
+        (worker, early, engine_available)
+    });
+    let (worker, early, engine_available) = worker;
+    worker.join().unwrap();
+
+    assert!(matches!(
+        early,
+        Ok((Err(HostError::Busy), LiveWorkAdmission::Busy(LiveWork::Full(retry))))
+            if retry.header.block_id() == block_id
+    ));
+    assert!(engine_available);
+    assert_eq!(
+        host.submit_mined_work(header, body, Instant::now() + Duration::from_secs(5))
+            .unwrap(),
+        Acceptance::Accepted,
+    );
+
+    drop(host);
+    drop(engine);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn mining_preparation_yields_the_writer_when_an_install_holds_storage() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let path = directory("mined-work-prepare-busy");
+    let mut source = engine(&path);
+    source.advance().unwrap();
+    let block_id = mine_to(&mut source, 2, [7; 40], 0);
+    let work = source.pool().get(block_id).unwrap();
+    let (header, body) = (work.header.clone(), work.body.clone());
+    source.pool_mut().release([block_id]);
+    let engine = Arc::new(EngineLock::new(source));
+    let host = NodeHost::new(Arc::clone(&engine));
+    let store = host.chain_store().unwrap().store().clone();
+    let contender = host.clone();
+    let (done, completion) = mpsc::channel();
+
+    let (worker, early, engine_available) = store.with_install_lock_for_test(|| {
+        let header = header.clone();
+        let body = body.clone();
+        let worker = std::thread::spawn(move || {
+            let result = contender.prepare_live_work_by(
+                &header,
+                &body,
+                Instant::now() + Duration::from_millis(100),
+            );
+            done.send(matches!(result, Err(HostError::Busy))).unwrap();
+        });
+        let early = completion.recv_timeout(Duration::from_secs(2));
+        let engine_available = engine.try_write().is_ok();
+        (worker, early, engine_available)
+    });
+    worker.join().unwrap();
+
+    assert!(matches!(early, Ok(true)));
+    assert!(engine_available);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        host.submit_mined_work(header.clone(), body.clone(), deadline)
+            .unwrap(),
+        Acceptance::Accepted,
+    );
+    assert_eq!(
+        host.submit_mined_work(header, body, deadline).unwrap(),
+        Acceptance::Known,
+    );
+
+    drop(host);
+    drop(engine);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn mined_work_leaves_half_of_the_pool_to_other_nodes() {
     let path = directory("mined-work-half-pool");
     let mut source = engine(&path);
