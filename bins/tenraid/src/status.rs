@@ -77,9 +77,12 @@ impl Monitor {
         let progress = match (self.sync.take(), behind(sample)) {
             (None, Some(best)) => {
                 lines.push(match self.previous {
-                    None => Line::Info(format!("syncing from height {} to {best}", sample.height)),
-                    Some(_) => Line::Warn(format!(
-                        "fell behind the network: height {}, best peer at {best}",
+                    None => Line::Info(format!(
+                        "syncing from height {} to verified cut {best}",
+                        sample.height
+                    )),
+                    Some(_) => Line::Info(format!(
+                        "syncing again from height {} to verified cut {best}",
                         sample.height
                     )),
                 });
@@ -98,7 +101,7 @@ impl Monitor {
             (Some(sync), None) if connected(sample) => {
                 let elapsed = sync.elapsed + elapsed;
                 lines.push(Line::Info(format!(
-                    "caught up with the network at height {}, {} in {}",
+                    "applied verified cuts through height {}, {} in {}",
                     sample.height,
                     count(sample.height.saturating_sub(sync.from), "cut"),
                     duration(elapsed.as_secs())
@@ -285,15 +288,15 @@ pub(crate) fn line(sample: Sample, progress: Option<Progress>) -> String {
     let mut parts = vec![match (behind(sample), progress) {
         (Some(best), Some(progress)) => {
             let mut head = format!(
-                "syncing: height {} of {best}, {}% done",
+                "syncing to verified cut {best}, height {}, {}% of verified range",
                 sample.height, progress.percent
             );
             if let Some(seconds) = progress.seconds_left {
-                head.push_str(&format!(", about {} left", duration(seconds)));
+                head.push_str(&format!(", about {} to this cut", duration(seconds)));
             }
             head
         }
-        (Some(best), None) => format!("syncing: height {} of {best}", sample.height),
+        (Some(best), None) => format!("syncing to verified cut {best}, height {}", sample.height),
         (None, _) => format!("height {}", sample.height),
     }];
     parts.push(format!(

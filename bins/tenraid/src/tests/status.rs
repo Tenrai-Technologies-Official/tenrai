@@ -97,14 +97,14 @@ fn syncing_shows_progress_time_left_download_rate_and_queues() {
     let lines = monitor.observe(syncing(1_000, 5_000, 0), TICK);
     assert_eq!(
         lines[0],
-        Line::Info("syncing from height 1000 to 5000".into())
+        Line::Info("syncing from height 1000 to verified cut 5000".into())
     );
 
     let lines = monitor.observe(syncing(2_000, 5_000, 84_000_000), TICK);
     assert_eq!(
         lines,
         [Line::Info(
-            "syncing: height 2000 of 5000, 25% done, about 30 s left, 1000 new cuts and 500 blocks in the last 10s, downloading at 8.4 MB/s, 12 cuts and 340 blocks queued, 2 transactions waiting, 3 peers (1 outbound)"
+            "syncing to verified cut 5000, height 2000, 25% of verified range, about 30 s to this cut, 1000 new cuts and 500 blocks in the last 10s, downloading at 8.4 MB/s, 12 cuts and 340 blocks queued, 2 transactions waiting, 3 peers (1 outbound)"
                 .into()
         )]
     );
@@ -116,26 +116,26 @@ fn the_estimate_accounts_for_peers_that_keep_growing() {
     monitor.observe(syncing(1_000, 5_000, 0), TICK);
     let lines = monitor.observe(syncing(1_200, 5_100, 0), TICK);
     assert!(
-        matches!(&lines[0], Line::Info(text) if text.contains("about 7 min left")),
+        matches!(&lines[0], Line::Info(text) if text.contains("about 7 min to this cut")),
         "{lines:?}"
     );
 }
 
 #[test]
-fn catching_up_and_falling_behind_are_reported() {
+fn sync_progress_is_scoped_to_verified_cuts() {
     let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
     monitor.observe(syncing(10, 90, 0), TICK);
     monitor.observe(syncing(50, 90, 0), TICK);
     let lines = monitor.observe(at(90, peers(2, true, Some(90))), TICK);
     assert_eq!(
         lines[0],
-        Line::Info("caught up with the network at height 90, 80 cuts in 20 s".into())
+        Line::Info("applied verified cuts through height 90, 80 cuts in 20 s".into())
     );
 
     let lines = monitor.observe(syncing(91, 120, 0), TICK);
     assert_eq!(
         lines[0],
-        Line::Warn("fell behind the network: height 91, best peer at 120".into())
+        Line::Info("syncing again from height 91 to verified cut 120".into())
     );
 }
 
