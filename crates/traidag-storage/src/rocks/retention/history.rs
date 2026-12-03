@@ -139,7 +139,13 @@ impl TraiDagStore {
         if self.backfill_work_execution_index(genesis, limits.pruning)? {
             return Ok(Pending);
         }
+        if !admitted() {
+            return Ok(Deferred);
+        }
         let queued = self.queued_work(genesis, rules)?;
+        if !admitted() {
+            return Ok(Deferred);
+        }
         // A stale head yields a lower safe floor and retains more history.
         let named = self.heights_named_lately(genesis, rules)?;
         let mut kept = self.heights_kept_for_good(limits.kept_height)?;

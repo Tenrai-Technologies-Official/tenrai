@@ -308,6 +308,12 @@ impl ChainStore {
         Ok(self.store.finalized_head(self.genesis, self.rules)?)
     }
 
+    pub(crate) fn finalized_head_for_finality(&self) -> Result<FinalizedHead, ChainStoreError> {
+        Ok(self
+            .store
+            .finalized_head_for_finality(self.genesis, self.rules)?)
+    }
+
     /// Returns an anchor derived from this store's already verified finalized state.
     pub fn verified_snapshot_anchor(&self) -> Result<VerifiedSnapshotAnchor, ChainStoreError> {
         let state = self.store.finalized_state(self.genesis, self.rules)?;

@@ -6,7 +6,8 @@ use super::{
 };
 use crate::{
     ArchiveVerificationCheckpoint, CommitBudget, CommitBudgetLimits, CommitBudgetUsage,
-    CommitClass, FinalizedStateLocator, RawCertifiedCutRecord, RocksEpochSnapshotResolver,
+    CommitClass, FinalizedStateLocator, FinalizedStateStoreError, RawCertifiedCutRecord,
+    RocksEpochSnapshotResolver,
 };
 use rocksdb::WriteBatch;
 use std::{cmp::Ordering, collections::BTreeMap};
@@ -175,6 +176,16 @@ impl<'a> PreparedInstall<'a> {
 }
 
 impl TraiDagStore {
+    /// Gives a waiting validator head read priority at maintenance boundaries.
+    pub fn finalized_head_for_finality(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+    ) -> Result<FinalizedHead, FinalizedStateStoreError> {
+        let _priority = CutCount::enter(&self.cuts_in_store);
+        self.finalized_head(genesis, rules)
+    }
+
     /// Durably installs one already-validated certified cut in a synchronous batch.
     pub(crate) fn install_certified_cut(
         &self,

@@ -431,7 +431,23 @@ impl FinalityActor {
         if self.engine.is_poisoned() {
             return Err(FinalityError::LockPoisoned);
         }
-        let head = self.chain.finalized_head().map_err(CutEngineError::from)?;
+        let started =
+            tracing::enabled!(target: "tenrai_node::finality_timing", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+        let head = self
+            .chain
+            .finalized_head_for_finality()
+            .map_err(CutEngineError::from)?;
+        if let Some(elapsed) = started.map(|start| start.elapsed())
+            && elapsed >= std::time::Duration::from_millis(100)
+        {
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height = head.height(),
+                elapsed_ms = elapsed.as_millis(),
+                "finality checked head read was slow"
+            );
+        }
         if self.engine.is_poisoned() {
             return Err(FinalityError::LockPoisoned);
         }

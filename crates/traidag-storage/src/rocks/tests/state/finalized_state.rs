@@ -123,6 +123,49 @@ fn nonblocking_finalized_head_yields_to_an_install() {
 }
 
 #[test]
+fn waiting_finality_head_read_defers_history_retirement() {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let path = test_directory("state-access-priority-head");
+    let (store, genesis, profile, _) = prepared_store(&path);
+    let expected = store.finalized_head(genesis, profile.into()).unwrap();
+    thread::scope(|scope| {
+        let held = store.install_lock.lock().unwrap();
+        let (done, completion) = mpsc::channel();
+        let store = &store;
+        scope.spawn(move || {
+            let result = store.finalized_head_for_finality(genesis, profile.into());
+            done.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !store.cut_store_busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(store.cut_store_busy());
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(store.try_history_retirement_lock().unwrap().is_none());
+        drop(held);
+        assert_eq!(
+            completion
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert!(store.try_history_retirement_lock().unwrap().is_some());
+    });
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn nonblocking_finalized_head_rejects_a_tampered_current_state() {
     let path = test_directory("state-access-head-tampered-state");
     {

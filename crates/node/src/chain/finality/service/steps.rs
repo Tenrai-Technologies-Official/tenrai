@@ -281,6 +281,14 @@ impl Drop for StopService {
 /// Every message waiting for this service waits as long as one step of it takes.
 pub(super) fn note_slow_step(step: &'static str, started: Instant) {
     let elapsed = started.elapsed();
+    if elapsed >= Duration::from_millis(100) {
+        tracing::debug!(
+            target: "tenrai_node::finality_timing",
+            step,
+            millis = elapsed.as_millis(),
+            "finality service step took long"
+        );
+    }
     if elapsed >= SLOW_STEP {
         tracing::debug!(
             step,

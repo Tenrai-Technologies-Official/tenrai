@@ -348,18 +348,22 @@ impl FinalityActor {
         if self.round().locked_value() != previous_lock {
             self.persist_view_recovery()?;
         }
-        if body.view() > 0 || body.value_digest() == nil_value() {
-            tracing::debug!(
-                target: "tenrai_node::finality_timing",
-                height = body.height(),
-                view = body.view(),
-                signer = signer_index,
-                phase = ?body.phase(),
-                value = %body.value_digest(),
-                nil = body.value_digest() == nil_value(),
-                millis = started.elapsed().as_millis(),
-                "finality vote recorded"
-            );
+        if tracing::enabled!(target: "tenrai_node::finality_timing", tracing::Level::DEBUG) {
+            let millis = started.elapsed().as_millis();
+            let nil = body.value_digest() == nil_value();
+            if body.view() > 0 || nil || millis >= 100 {
+                tracing::debug!(
+                    target: "tenrai_node::finality_timing",
+                    height = body.height(),
+                    view = body.view(),
+                    signer = signer_index,
+                    phase = ?body.phase(),
+                    value = %body.value_digest(),
+                    nil,
+                    millis,
+                    "finality vote recorded"
+                );
+            }
         }
         tracing::debug!(
             phase = ?body.phase(),
