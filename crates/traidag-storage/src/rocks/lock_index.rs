@@ -1,6 +1,6 @@
 use super::{StoreError, TraiDagStore, schema};
-use rocksdb::{Direction, IteratorMode, WriteBatch};
-use std::collections::BTreeMap;
+use rocksdb::{Direction, IteratorMode, ReadOptions, WriteBatch};
+use std::{collections::BTreeMap, sync::TryLockError};
 use tenrai_primitives::{Hash384, SPEND_LOCK_BYTES, SpendLock};
 use tenrai_traidag::{OutPoint, UtxoRecord, UtxoRecordError, UtxoSource};
 use thiserror::Error;
@@ -15,6 +15,7 @@ pub use history_ranges::LockHistoryRangesPage;
 const HEAD_KEY: &[u8] = b"lock-index/head";
 /// The first height whose changes the by-height entries hold in full.
 const CHANGES_FROM_KEY: &[u8] = b"lock-index/changes-from";
+const RETIRE_FROM_KEY: &[u8] = b"lock-index/retire-from";
 const BALANCE_PREFIX: &[u8] = b"lock-index/balance/";
 const META_RANGE_END: &[u8] = b"lock-index0";
 const OUTPOINT_BYTES: usize = 48 + 4;
@@ -27,6 +28,7 @@ const BY_HEIGHT_KEY_BYTES: usize = 1 + 8 + 1 + OUTPOINT_BYTES;
 const HEAD_BYTES: usize = 8 + 48 + 48;
 const BALANCE_BYTES: usize = 16 + 8;
 const RANGE_END: [u8; 128] = [0xff; 128];
+const EMPTY_RETIREMENT_STEP: u64 = 256;
 
 pub const MAX_LOCK_INDEX_PAGE: usize = 1_024;
 
@@ -105,6 +107,12 @@ pub enum LockIndexError {
     Rocks(#[from] rocksdb::Error),
 }
 
+struct LockHistoryRetirement {
+    batch: WriteBatch,
+    retired: usize,
+    query_floor: u64,
+}
+
 impl TraiDagStore {
     pub fn lock_index_head(&self) -> Result<Option<LockIndexHead>, LockIndexError> {
         self.db
@@ -119,6 +127,10 @@ impl TraiDagStore {
         head: LockIndexHead,
         update: &LockIndexUpdate,
     ) -> Result<(), LockIndexError> {
+        let _index = self
+            .lock_index_mutation
+            .lock()
+            .map_err(|_| StoreError::Corrupt)?;
         let current = self.lock_index_head()?;
         if current.map(|current| current.height.saturating_add(1)) != Some(head.height) {
             return Err(LockIndexError::NotContiguous {
@@ -183,36 +195,124 @@ impl TraiDagStore {
         below: u64,
         maximum: usize,
     ) -> Result<usize, LockIndexError> {
+        Ok(self
+            .retire_lock_history(below, maximum, false)?
+            .unwrap_or_default())
+    }
+
+    pub(super) fn try_retire_lock_history_below(
+        &self,
+        below: u64,
+        maximum: usize,
+    ) -> Result<Option<usize>, LockIndexError> {
+        self.retire_lock_history(below, maximum, true)
+    }
+
+    fn retire_lock_history(
+        &self,
+        below: u64,
+        maximum: usize,
+        background: bool,
+    ) -> Result<Option<usize>, LockIndexError> {
         if maximum == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        let _install = self.install_lock.lock().map_err(|_| StoreError::Corrupt)?;
+        let _index = if background {
+            match self.lock_index_mutation.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Poisoned(_)) => return Err(StoreError::Corrupt.into()),
+            }
+        } else {
+            self.lock_index_mutation
+                .lock()
+                .map_err(|_| StoreError::Corrupt)?
+        };
+        let Some(mut plan) = self.prepare_lock_history_retirement(below, maximum)? else {
+            return Ok(Some(0));
+        };
+        let _install = if background {
+            let Some(guard) = self
+                .try_history_retirement_lock()
+                .map_err(|_| StoreError::Corrupt)?
+            else {
+                return Ok(None);
+            };
+            guard
+        } else {
+            self.install_lock.lock().map_err(|_| StoreError::Corrupt)?
+        };
+        if plan.retired > 0 {
+            self.stage_compact_history_floor(&mut plan.batch, plan.query_floor)?;
+        }
+        self.write_sync(plan.batch)?;
+        Ok(Some(plan.retired))
+    }
+
+    fn prepare_lock_history_retirement(
+        &self,
+        below: u64,
+        maximum: usize,
+    ) -> Result<Option<LockHistoryRetirement>, LockIndexError> {
+        // A seed without a published head can still insert earlier keys.
+        let Some(head) = self.lock_index_head()? else {
+            return Ok(None);
+        };
+        let below = below.min(head.height.saturating_add(1));
+        let end = history_height_bound(below);
+        let meta = self.cf(schema::CF_INDEX_META)?;
+        let cursor = self.db.get_cf(&meta, RETIRE_FROM_KEY)?;
+        if cursor
+            .as_ref()
+            .is_some_and(|key| key.len() != BY_HEIGHT_KEY_BYTES || key.first() != Some(&BY_HEIGHT))
+        {
+            return Err(LockIndexError::Malformed);
+        }
+        let start = cursor.as_deref().unwrap_or(&[BY_HEIGHT]);
+        if below == 0 || start >= end.as_slice() {
+            return Ok(None);
+        }
+
         let column = self.cf(schema::CF_LOCK_HISTORY)?;
-        let start = [BY_HEIGHT];
+        let mut options = ReadOptions::default();
+        options.fill_cache(false);
+        options.set_iterate_upper_bound(end.to_vec());
         let mut batch = WriteBatch::default();
         let mut retired = 0_usize;
         let mut query_floor = 0;
+        let mut last = None;
         for entry in self
             .db
-            .iterator_cf(&column, IteratorMode::From(&start, Direction::Forward))
+            .iterator_cf_opt(
+                &column,
+                options,
+                IteratorMode::From(start, Direction::Forward),
+            )
+            .take(maximum)
         {
             let (key, value) = entry?;
-            let Some(height) = key.get(1..9).filter(|_| key.first() == Some(&BY_HEIGHT)) else {
-                break;
-            };
-            let height = decode_height(height)?;
-            if height >= below || retired == maximum {
-                break;
-            }
             let (kind, outpoint) = decode_by_height_key(&key)?;
+            let height = decode_height(&key[1..9])?;
             let (lock, event_height) = decode_by_height_value(&key, &value)?;
             batch.delete_cf(&column, event_key(lock, event_height, kind, outpoint));
             batch.delete_cf(&column, &key);
             retired += 1;
             query_floor = query_floor.max(height.saturating_add(1));
+            last = Some(key);
         }
+        if retired == 0
+            && let Some(cursor) = &cursor
+            && below.saturating_sub(decode_height(&cursor[1..9])?) < EMPTY_RETIREMENT_STEP
+        {
+            return Ok(None);
+        }
+        let next = if retired == maximum {
+            next_history_key(last.ok_or(LockIndexError::Malformed)?)?
+        } else {
+            end.to_vec().into_boxed_slice()
+        };
+        batch.put_cf(&meta, RETIRE_FROM_KEY, next);
         if retired > 0 {
-            let meta = self.cf(schema::CF_INDEX_META)?;
             let previous = self
                 .db
                 .get_cf(&meta, CHANGES_FROM_KEY)?
@@ -220,14 +320,12 @@ impl TraiDagStore {
                 .transpose()?
                 .unwrap_or(0);
             batch.put_cf(&meta, CHANGES_FROM_KEY, below.max(previous).to_be_bytes());
-            if query_floor > 0 {
-                self.stage_compact_history_floor(&mut batch, query_floor)?;
-            }
-            self.write_sync(batch)?;
-        } else if !batch.is_empty() {
-            self.write_sync(batch)?;
         }
-        Ok(retired)
+        Ok(Some(LockHistoryRetirement {
+            batch,
+            retired,
+            query_floor,
+        }))
     }
 
     /// Writes part of the UTXO set a new index starts from; the last chunk sets the head.
@@ -237,6 +335,10 @@ impl TraiDagStore {
         records: &[UtxoRecord],
         last_chunk: bool,
     ) -> Result<(), LockIndexError> {
+        let _index = self
+            .lock_index_mutation
+            .lock()
+            .map_err(|_| StoreError::Corrupt)?;
         if let Some(current) = self.lock_index_head()? {
             return Err(LockIndexError::NotContiguous {
                 current: Some(current.height),
@@ -268,6 +370,10 @@ impl TraiDagStore {
     }
 
     pub fn reset_lock_index(&self) -> Result<(), LockIndexError> {
+        let _index = self
+            .lock_index_mutation
+            .lock()
+            .map_err(|_| StoreError::Corrupt)?;
         let mut batch = WriteBatch::default();
         let everything = (&[0_u8][..], &RANGE_END[..]);
         batch.delete_range_cf(
@@ -602,6 +708,24 @@ fn by_height_key(height: u64, kind: LockEventKind, outpoint: OutPoint) -> Vec<u8
     key
 }
 
+fn history_height_bound(height: u64) -> [u8; BY_HEIGHT_KEY_BYTES] {
+    let mut key = [0; BY_HEIGHT_KEY_BYTES];
+    key[0] = BY_HEIGHT;
+    key[1..9].copy_from_slice(&height.to_be_bytes());
+    key
+}
+
+fn next_history_key(mut key: Box<[u8]>) -> Result<Box<[u8]>, LockIndexError> {
+    for byte in key.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            return Ok(key);
+        }
+    }
+    Err(LockIndexError::Malformed)
+}
+
 /// The lock and the height of its event, which for a created output is the height it carries.
 fn decode_by_height_key(key: &[u8]) -> Result<(LockEventKind, OutPoint), LockIndexError> {
     if key.len() != BY_HEIGHT_KEY_BYTES || key[0] != BY_HEIGHT {
@@ -637,6 +761,10 @@ fn decode_balance(bytes: &[u8]) -> Result<LockBalance, LockIndexError> {
         utxos: u64::from_be_bytes(bytes[16..].try_into().expect("checked length")),
     })
 }
+
+#[cfg(test)]
+#[path = "tests/state/lock_index/retirement.rs"]
+mod retirement_tests;
 
 fn encode_head(head: LockIndexHead) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEAD_BYTES);

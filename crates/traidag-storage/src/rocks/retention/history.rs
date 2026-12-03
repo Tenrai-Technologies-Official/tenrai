@@ -285,10 +285,13 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(Deferred);
         }
-        if timing.measure(HistoryPhase::LockHistory, || {
-            self.retire_lock_history_below(next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)
-        })? == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
-        {
+        let Some(retired) = timing.measure(HistoryPhase::LockHistory, || {
+            self.try_retire_lock_history_below(next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)
+        })?
+        else {
+            return Ok(Deferred);
+        };
+        if retired == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
             return Ok(Pending);
         }
 
