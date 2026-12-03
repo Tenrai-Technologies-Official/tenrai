@@ -183,7 +183,10 @@ impl TraiDagStore {
         rules: RuleSchedule,
     ) -> Result<FinalizedHead, FinalizedStateStoreError> {
         let _priority = CutCount::enter(&self.cuts_in_store);
-        self.finalized_head(genesis, rules)
+        let started =
+            tracing::enabled!(target: "tenrai_node::finality_timing", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
+        self.finalized_head_with_timing(genesis, rules, started)
     }
 
     /// Durably installs one already-validated certified cut in a synchronous batch.

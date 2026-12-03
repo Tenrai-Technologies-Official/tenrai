@@ -529,11 +529,37 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
     ) -> Result<FinalizedHead, FinalizedStateStoreError> {
-        let _guard = self
+        self.finalized_head_with_timing(genesis, rules, None)
+    }
+
+    pub(in crate::rocks) fn finalized_head_with_timing(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        started: Option<std::time::Instant>,
+    ) -> Result<FinalizedHead, FinalizedStateStoreError> {
+        let guard = self
             .install_lock
             .lock()
             .map_err(|_| FinalizedStateStoreError::LockPoisoned)?;
-        self.checked_head_locked(genesis, rules)
+        let acquired = started.map(|_| std::time::Instant::now());
+        let head = self.checked_head_locked(genesis, rules);
+        let finished = acquired.map(|_| std::time::Instant::now());
+        drop(guard);
+        if let (Some(started), Some(acquired), Some(finished), Ok(head)) =
+            (started, acquired, finished, &head)
+            && finished.duration_since(started) >= std::time::Duration::from_millis(100)
+        {
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height = head.height(),
+                elapsed_ms = finished.duration_since(started).as_millis(),
+                install_wait_ms = acquired.duration_since(started).as_millis(),
+                validate_ms = finished.duration_since(acquired).as_millis(),
+                "finality checked head read was slow"
+            );
+        }
+        head
     }
 
     /// Reads the durable head without waiting behind a snapshot install.

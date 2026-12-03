@@ -6,7 +6,9 @@ use super::{
     AvailabilityHistoryRetirementError, BodyPruningStoreError, BootstrapInstallError,
     CutSummaryRetirementError, FinalizedStateStoreError, FinalizedTransactionLocationStoreError,
     HistoryError, LockIndexError, RetentionLimits, RetentionStoreError, StoreError, TraiDagStore,
-    retention::{HISTORY_RETIREMENT_CURSOR_KEY, HISTORY_RETIREMENT_HELD_KEY},
+    retention::{
+        HISTORY_RETIREMENT_CURSOR_KEY, HISTORY_RETIREMENT_HELD_KEY, SLOW_COMPACT_RETIREMENT,
+    },
     schema,
     snapshot_bridge_builder::bridge_source_height,
     transaction_location::MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
@@ -84,6 +86,70 @@ pub(super) enum HistoryRetirementProgress {
     Deferred,
 }
 
+enum HistoryPhase {
+    Backfill,
+    QueuedWork,
+    RetainedHeights,
+    HeldCuts,
+    HeightIndex,
+    PrivateFunding,
+    TransactionLocations,
+    LockHistory,
+    Tsp2Metadata,
+    CutBatch,
+}
+
+struct HistoryRetirementTiming {
+    started: Option<Instant>,
+    phases: [Duration; 10],
+}
+
+impl HistoryRetirementTiming {
+    fn new() -> Self {
+        let enabled = tracing::enabled!(target: "tenrai_traidag_storage::rocks::retention::compact_timing", tracing::Level::DEBUG);
+        Self {
+            started: enabled.then(Instant::now),
+            phases: [Duration::ZERO; 10],
+        }
+    }
+
+    fn measure<T>(&mut self, phase: HistoryPhase, run: impl FnOnce() -> T) -> T {
+        let started = self.started.map(|_| Instant::now());
+        let result = run();
+        if let Some(started) = started {
+            self.phases[phase as usize] = started.elapsed();
+        }
+        result
+    }
+}
+
+impl Drop for HistoryRetirementTiming {
+    fn drop(&mut self) {
+        let Some(elapsed) = self.started.map(|started| started.elapsed()) else {
+            return;
+        };
+        if elapsed < SLOW_COMPACT_RETIREMENT {
+            return;
+        }
+        let millis = |phase: HistoryPhase| self.phases[phase as usize].as_millis();
+        tracing::debug!(
+            target: "tenrai_traidag_storage::rocks::retention::compact_timing",
+            elapsed_ms = elapsed.as_millis(),
+            backfill_ms = millis(HistoryPhase::Backfill),
+            queued_work_ms = millis(HistoryPhase::QueuedWork),
+            retained_heights_ms = millis(HistoryPhase::RetainedHeights),
+            held_cuts_ms = millis(HistoryPhase::HeldCuts),
+            height_index_ms = millis(HistoryPhase::HeightIndex),
+            private_funding_ms = millis(HistoryPhase::PrivateFunding),
+            transaction_locations_ms = millis(HistoryPhase::TransactionLocations),
+            lock_history_ms = millis(HistoryPhase::LockHistory),
+            tsp2_metadata_ms = millis(HistoryPhase::Tsp2Metadata),
+            cut_batch_ms = millis(HistoryPhase::CutBatch),
+            "finalized history retirement phases were slow"
+        );
+    }
+}
+
 /// Historical records referenced by the finalized head or the latest exportable epoch end.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::rocks) struct NamedHeights {
@@ -133,23 +199,31 @@ impl TraiDagStore {
     ) -> Result<HistoryRetirementProgress, HistoryRetirementError> {
         use HistoryRetirementProgress::{Complete, Deferred, Pending};
 
+        let mut timing = HistoryRetirementTiming::new();
         if !admitted() {
             return Ok(Deferred);
         }
-        if self.backfill_work_execution_index(genesis, limits.pruning)? {
+        if timing.measure(HistoryPhase::Backfill, || {
+            self.backfill_work_execution_index(genesis, limits.pruning)
+        })? {
             return Ok(Pending);
         }
         if !admitted() {
             return Ok(Deferred);
         }
-        let queued = self.queued_work(genesis, rules)?;
+        let queued = timing.measure(HistoryPhase::QueuedWork, || {
+            self.queued_work(genesis, rules)
+        })?;
         if !admitted() {
             return Ok(Deferred);
         }
         // A stale head yields a lower safe floor and retains more history.
-        let named = self.heights_named_lately(genesis, rules)?;
-        let mut kept = self.heights_kept_for_good(limits.kept_height)?;
-        kept.extend(&named.origins);
+        let (named, kept) = timing.measure(HistoryPhase::RetainedHeights, || {
+            let named = self.heights_named_lately(genesis, rules)?;
+            let mut kept = self.heights_kept_for_good(limits.kept_height)?;
+            kept.extend(&named.origins);
+            Ok::<_, HistoryRetirementError>((named, kept))
+        })?;
         if !admitted() {
             return Ok(Deferred);
         }
@@ -163,17 +237,25 @@ impl TraiDagStore {
             if self.read_body_pruning_cursor()?.is_some() {
                 return Ok(Pending);
             }
-            self.retire_cuts_no_longer_named(genesis, rules, &kept, &queued)?;
-            let keep_from = self
-                .lowest_history_to_keep(named.lowest_read())?
-                .min(self.compact_retention_target(genesis)?);
-            let cursor = self.read_history_retirement_cursor()?;
-            if cursor >= keep_from {
+            timing.measure(HistoryPhase::HeldCuts, || {
+                self.retire_cuts_no_longer_named(genesis, rules, &kept, &queued)
+            })?;
+            let plan = timing.measure(HistoryPhase::HeightIndex, || {
+                let keep_from = self
+                    .lowest_history_to_keep(named.lowest_read())?
+                    .min(self.compact_retention_target(genesis)?);
+                let cursor = self.read_history_retirement_cursor()?;
+                if cursor >= keep_from {
+                    return Ok(None);
+                }
+                let heights =
+                    self.retiring_heights(cursor, keep_from, limits.pruning.maximum_cut_records())?;
+                Ok::<_, HistoryRetirementError>(Some((heights, keep_from)))
+            })?;
+            let Some(plan) = plan else {
                 return Ok(Complete);
-            }
-            let heights =
-                self.retiring_heights(cursor, keep_from, limits.pruning.maximum_cut_records())?;
-            (heights, keep_from)
+            };
+            plan
         };
         let next = heights
             .last()
@@ -182,29 +264,30 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(Deferred);
         }
-        if self.retire_private_funding_before(
-            rules,
-            next,
-            MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
-        )? == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
+        if timing.measure(HistoryPhase::PrivateFunding, || {
+            self.retire_private_funding_before(rules, next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)
+        })? == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
         {
             return Ok(Pending);
         }
         if !admitted() {
             return Ok(Deferred);
         }
-        let locations = self.prune_finalized_transaction_locations_before(
-            next,
-            MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
-        )?;
+        let locations = timing.measure(HistoryPhase::TransactionLocations, || {
+            self.prune_finalized_transaction_locations_before(
+                next,
+                MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
+            )
+        })?;
         if locations.pruned_records() == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
             return Ok(Pending);
         }
         if !admitted() {
             return Ok(Deferred);
         }
-        if self.retire_lock_history_below(next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)?
-            == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
+        if timing.measure(HistoryPhase::LockHistory, || {
+            self.retire_lock_history_below(next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)
+        })? == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
         {
             return Ok(Pending);
         }
@@ -212,8 +295,9 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(Deferred);
         }
-        if self.retire_tsp2_metadata_below(next, limits.pruning.maximum_cut_records())?
-            == limits.pruning.maximum_cut_records()
+        if timing.measure(HistoryPhase::Tsp2Metadata, || {
+            self.retire_tsp2_metadata_below(next, limits.pruning.maximum_cut_records())
+        })? == limits.pruning.maximum_cut_records()
         {
             return Ok(Pending);
         }
@@ -257,6 +341,7 @@ impl TraiDagStore {
         self.write_sync(batch)?;
         let elapsed = started.elapsed();
         drop(guard);
+        timing.phases[HistoryPhase::CutBatch as usize] = elapsed;
         if elapsed >= Duration::from_millis(250) {
             tracing::warn!(
                 next,
