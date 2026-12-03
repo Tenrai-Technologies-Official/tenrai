@@ -136,6 +136,126 @@ fn retirement_predecessor(
     }
 }
 
+pub(in crate::chain) fn preserve_replacement_journal(
+    data_dir: &Path,
+    successor: RecoveredSlot,
+    chain: &crate::chain::bootstrap::ChainStore,
+) -> Result<(), SnapshotSlotError> {
+    let genesis = chain.genesis();
+    let Some(path) = replacement_journal_path(data_dir, genesis, successor)? else {
+        return Ok(());
+    };
+    let mask_key = crate::p2p::persistence_mask::load_or_create_persistence_mask_key(data_dir)?;
+    chain
+        .store()
+        .transfer_validator_recovery_state(&path, mask_key.copy_bytes(), genesis, chain.rules())
+        .map_err(|error| match error {
+            tenrai_traidag_storage::StoreError::ValidatorRecoveryHead => {
+                SnapshotSlotError::ValidatorJournalPreservationRequired
+            }
+            other => SnapshotSlotError::ValidatorJournalInspection(other),
+        })?;
+    Ok(())
+}
+
+pub(in crate::chain) fn replacement_journal_head(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    successor: RecoveredSlot,
+) -> Result<Option<tenrai_traidag::DecodedFinalizedHeadRecord>, SnapshotSlotError> {
+    replacement_journal_path(data_dir, genesis, successor)?
+        .map(|path| {
+            TraiDagStore::validator_recovery_head(&path, genesis)
+                .map_err(SnapshotSlotError::ValidatorJournalInspection)
+        })
+        .transpose()
+}
+
+fn replacement_journal_path(
+    data_dir: &Path,
+    genesis: GenesisDescriptor,
+    successor: RecoveredSlot,
+) -> Result<Option<PathBuf>, SnapshotSlotError> {
+    let path = match read_store_retirement(data_dir, genesis)? {
+        Some(record) if record.successor == successor => {
+            if record.phase == StoreRetirementPhase::Active {
+                if read_active_slot(data_dir)? != Some(successor) {
+                    return Err(SnapshotSlotError::RetirementTargetMismatch);
+                }
+                return Ok(None);
+            }
+            recovery_predecessor_path(data_dir, record.predecessor, record.phase)?
+        }
+        _ => match retirement_predecessor(data_dir, genesis, successor)? {
+            Some(predecessor) => {
+                recovery_predecessor_path(data_dir, predecessor, StoreRetirementPhase::Prepared)?
+            }
+            None => None,
+        },
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    TraiDagStore::holds_validator_recovery_state(&path)
+        .map(|holds| holds.then_some(path))
+        .map_err(SnapshotSlotError::ValidatorJournalInspection)
+}
+
+fn require_no_validator_state(
+    data_dir: &Path,
+    predecessor: StoreRetirementPredecessor,
+    phase: StoreRetirementPhase,
+) -> Result<(), SnapshotSlotError> {
+    let Some(path) = recovery_predecessor_path(data_dir, predecessor, phase)? else {
+        return Ok(());
+    };
+    if TraiDagStore::holds_validator_recovery_state(&path)
+        .map_err(SnapshotSlotError::ValidatorJournalInspection)?
+    {
+        return Err(SnapshotSlotError::ValidatorJournalPreservationRequired);
+    }
+    Ok(())
+}
+
+fn recovery_predecessor_path(
+    data_dir: &Path,
+    predecessor: StoreRetirementPredecessor,
+    phase: StoreRetirementPhase,
+) -> Result<Option<PathBuf>, SnapshotSlotError> {
+    let path = match predecessor {
+        StoreRetirementPredecessor::Main => {
+            data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY)
+        }
+        StoreRetirementPredecessor::Recovered(id) => {
+            require_directory(&slots_root(data_dir))?;
+            RecoveredSlot::database_path_for_id(data_dir, id)
+        }
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(Some(path)),
+        Ok(_) => Err(SnapshotSlotError::ResetTargetType),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && phase == StoreRetirementPhase::Active =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(in crate::chain) fn active_snapshot_has_validator_state(
+    data_dir: &Path,
+) -> Result<bool, SnapshotSlotError> {
+    let Some(slot) = read_active_slot(data_dir)? else {
+        return Ok(false);
+    };
+    require_directory(&slots_root(data_dir))?;
+    let path = slot.database_path(data_dir);
+    require_directory(&path)?;
+    TraiDagStore::holds_validator_recovery_state(&path)
+        .map_err(SnapshotSlotError::ValidatorJournalInspection)
+}
+
 /// Record the active store before publishing a verified successor.
 ///
 /// A prepared record cannot delete anything. It only survives a selector switch that completes
@@ -171,7 +291,7 @@ pub(in crate::chain) fn prepare_store_retirement(
     )
 }
 
-/// Marks a prepared retirement as deletion-safe only after the successor selector is visible.
+/// Authorizes cleanup once the successor is selected and its journal checked by the caller.
 pub(in crate::chain) fn activate_store_retirement(
     data_dir: &Path,
     genesis: GenesisDescriptor,
@@ -190,7 +310,9 @@ pub(in crate::chain) fn activate_store_retirement(
     if record.successor != successor {
         return match record.phase {
             StoreRetirementPhase::Prepared => Ok(()),
-            StoreRetirementPhase::Active => Err(SnapshotSlotError::RetirementTargetMismatch),
+            StoreRetirementPhase::LegacyActive | StoreRetirementPhase::Active => {
+                Err(SnapshotSlotError::RetirementTargetMismatch)
+            }
         };
     }
     let selected =
@@ -200,7 +322,7 @@ pub(in crate::chain) fn activate_store_retirement(
     }
     require_directory(&slots_root(data_dir))?;
     require_directory(&successor.database_path(data_dir))?;
-    if record.phase == StoreRetirementPhase::Prepared {
+    if record.phase != StoreRetirementPhase::Active {
         write_store_retirement(data_dir, genesis, record.activate())?;
     }
     Ok(())
@@ -227,16 +349,21 @@ pub(in crate::chain) fn finish_store_retirement(
     if record.successor != successor {
         return match record.phase {
             StoreRetirementPhase::Prepared => Ok(StoreRetirementStatus::None),
-            StoreRetirementPhase::Active => Err(SnapshotSlotError::RetirementTargetMismatch),
+            StoreRetirementPhase::LegacyActive | StoreRetirementPhase::Active => {
+                Err(SnapshotSlotError::RetirementTargetMismatch)
+            }
         };
     }
-
-    activate_store_retirement(data_dir, genesis, rules, successor)?;
-    let record = read_store_retirement(data_dir, genesis)?
-        .ok_or(SnapshotSlotError::RetirementTargetMismatch)?;
     if record.phase != StoreRetirementPhase::Active {
+        return Err(SnapshotSlotError::ValidatorJournalPreservationRequired);
+    }
+    if read_active_slot(data_dir)? != Some(successor) {
         return Err(SnapshotSlotError::RetirementTargetMismatch);
     }
+    require_directory(&slots_root(data_dir))?;
+    require_directory(&successor.database_path(data_dir))?;
+    // A previous directory sync may have failed after publishing the marker.
+    sync_directory(data_dir)?;
 
     let delete = match record.predecessor {
         StoreRetirementPredecessor::Main => remove_optional_owned_directory(
@@ -369,6 +496,22 @@ pub(in crate::chain) fn activate_history_store(
             || slot.recovery_head_record() != anchor_head_record)
     {
         return Err(SnapshotSlotError::HistoryActivation);
+    }
+    if active_snapshot_has_validator_state(data_dir)? {
+        return Err(SnapshotSlotError::ValidatorJournalPreservationRequired);
+    }
+    if selected.is_none() && exists(&slots_root(data_dir))? {
+        // A restart may have happened after the selector was removed.
+        for entry in fs::read_dir(slots_root(data_dir))? {
+            let entry = entry?;
+            let id = slot_id_from_directory_name(&entry.file_name())
+                .ok_or(SnapshotSlotError::SlotContents)?;
+            require_no_validator_state(
+                data_dir,
+                StoreRetirementPredecessor::Recovered(id),
+                StoreRetirementPhase::Active,
+            )?;
+        }
     }
     let main_store = data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY);
     match (exists(history)?, exists(&main_store)?) {

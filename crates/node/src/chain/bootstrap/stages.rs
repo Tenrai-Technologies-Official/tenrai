@@ -145,6 +145,7 @@ impl ChainStoreSession {
             data_directory_lock,
         )?;
         if let Some(slot) = recovered_slot {
+            snapshot_slot::preserve_replacement_journal(&data_dir, slot, &chain)?;
             snapshot_slot::activate_store_retirement(&data_dir, genesis_descriptor, rules, slot)?;
             snapshot_slot::finish_recovery_activation(
                 &data_dir,
@@ -539,7 +540,16 @@ impl ChainStoreSession {
         preserve_active_store: bool,
     ) -> Result<StagedSnapshotRecovery, ChainStoreError> {
         let (genesis, rules) = (self.genesis.descriptor(), self.rules);
-        let journal = match if preserve_active_store {
+        let signer_head =
+            match snapshot_slot::replacement_journal_head(&self.data_dir, genesis, slot) {
+                Ok(head) => head,
+                Err(error) => {
+                    drop(chain);
+                    reservation.cleanup()?;
+                    return Err(error.into());
+                }
+            };
+        let mut journal = match if preserve_active_store {
             snapshot_slot::new_preserved_recovery_journal(
                 slot.id(),
                 genesis,
@@ -562,6 +572,23 @@ impl ChainStoreSession {
                 return Err(error.into());
             }
         };
+        if let Some(head) = signer_head {
+            let anchor = chain.finalized_head()?;
+            let permitted_span = rules.at(head.height()).epoch_rules().cuts_per_epoch();
+            if head
+                .height()
+                .checked_sub(anchor.height())
+                .is_none_or(|span| span > permitted_span)
+                || (head.height() == anchor.height() && head.encode() != anchor.encode())
+            {
+                drop(chain);
+                reservation.cleanup()?;
+                return Err(SnapshotSlotError::ValidatorJournalPreservationRequired.into());
+            }
+            journal = journal
+                .catching_up(RecoveryTarget::new(head.height(), head.cut_id()))
+                .map_err(|_| ChainStoreError::SnapshotRecoveryTargetMismatch)?;
+        }
         if let Err(error) =
             snapshot_slot::write_recovery_journal(&self.data_dir, genesis, rules, journal)
         {

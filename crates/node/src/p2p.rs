@@ -176,6 +176,9 @@ mod prefill;
 mod saturated;
 
 #[cfg(test)]
+pub(crate) use saturated::copy_tree as copy_test_store;
+
+#[cfg(test)]
 #[path = "p2p/tests/load/saturated_run.rs"]
 mod saturated_run;
 

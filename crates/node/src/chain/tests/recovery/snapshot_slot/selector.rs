@@ -188,6 +188,7 @@ fn retirement_removes_the_exact_previous_slot() {
     prepare_store_retirement(&data_dir, genesis, rules, successor).unwrap();
     let mut successor_reservation = reservation(&data_dir, successor.id);
     successor_reservation.activate(successor).unwrap();
+    activate_store_retirement(&data_dir, genesis, rules, successor).unwrap();
     assert_eq!(
         finish_store_retirement(&data_dir, genesis, rules, successor).unwrap(),
         StoreRetirementStatus::Retired
@@ -223,6 +224,12 @@ fn prepared_retirement_promotes_after_an_interrupted_selector_switch() {
         StoreRetirementPhase::Prepared
     );
 
+    assert!(matches!(
+        finish_store_retirement(&data_dir, genesis, rules, successor),
+        Err(SnapshotSlotError::ValidatorJournalPreservationRequired)
+    ));
+    assert!(main_store.exists());
+    activate_store_retirement(&data_dir, genesis, rules, successor).unwrap();
     assert_eq!(
         finish_store_retirement(&data_dir, genesis, rules, successor).unwrap(),
         StoreRetirementStatus::Retired
@@ -261,6 +268,42 @@ fn retirement_retry_clears_a_record_after_the_predecessor_was_already_removed() 
     );
     assert!(read_store_retirement(&data_dir, genesis).unwrap().is_none());
     assert!(successor.database_path(&data_dir).is_dir());
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn legacy_active_retirement_cannot_authorize_deletion() {
+    let data_dir = directory();
+    fs::create_dir_all(&data_dir).unwrap();
+    let (rules, genesis_state) = crate::chain::engine::tests::manifest().build().unwrap();
+    let genesis = genesis_state.descriptor();
+    let predecessor = data_dir.join(super::super::super::bootstrap::CHAIN_DATABASE_DIRECTORY);
+    fs::create_dir_all(&predecessor).unwrap();
+    fs::write(predecessor.join("retained"), b"predecessor").unwrap();
+    let successor = recovered_slot(genesis, [9; SLOT_ID_BYTES], 3, 8);
+    fs::create_dir_all(successor.database_path(&data_dir)).unwrap();
+    reservation(&data_dir, successor.id)
+        .activate(successor)
+        .unwrap();
+    let legacy = StoreRetirementRecord {
+        phase: StoreRetirementPhase::LegacyActive,
+        ..StoreRetirementRecord::prepared(StoreRetirementPredecessor::Main, successor)
+    };
+    fs::write(store_retirement_path(&data_dir), legacy.encode()).unwrap();
+
+    assert!(matches!(
+        replacement_journal_head(&data_dir, genesis, successor),
+        Err(SnapshotSlotError::ValidatorJournalInspection(_))
+    ));
+    assert!(matches!(
+        finish_store_retirement(&data_dir, genesis, rules, successor),
+        Err(SnapshotSlotError::ValidatorJournalPreservationRequired)
+    ));
+    assert!(predecessor.join("retained").exists());
+    assert_eq!(
+        read_store_retirement(&data_dir, genesis).unwrap(),
+        Some(legacy)
+    );
     let _ = fs::remove_dir_all(data_dir);
 }
 

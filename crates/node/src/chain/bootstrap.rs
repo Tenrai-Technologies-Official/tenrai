@@ -251,7 +251,9 @@ impl StagedSnapshotRecovery {
 
     pub(crate) fn activate_at_snapshot(self) -> Result<ChainStore, ChainStoreError> {
         let (chain, mut activation) = self.into_parts();
-        activation.begin_catch_up(RecoveryTarget::from_head(chain.finalized_head()?))?;
+        if activation.journal.phase() == RecoveryPhase::Restoring {
+            activation.begin_catch_up(RecoveryTarget::from_head(chain.finalized_head()?))?;
+        }
         activation.activate_for_chain(&chain)?;
         Ok(chain)
     }
@@ -299,6 +301,22 @@ impl SnapshotRecoveryActivation {
             .ok_or(ChainStoreError::SnapshotRecoveryTargetMismatch)
     }
 
+    pub(crate) fn maximum_tail_span(
+        &self,
+        target: RecoveryTarget,
+        ordinary_span: u64,
+    ) -> Result<u64, ChainStoreError> {
+        let signer_head =
+            snapshot_slot::replacement_journal_head(&self.data_dir, self.genesis, self.slot)?;
+        if let Some(head) = signer_head {
+            if target != RecoveryTarget::new(head.height(), head.cut_id()) {
+                return Err(ChainStoreError::SnapshotRecoveryTargetMismatch);
+            }
+            return Ok(self.rules.at(head.height()).epoch_rules().cuts_per_epoch());
+        }
+        Ok(ordinary_span)
+    }
+
     pub(crate) fn anchor_target(&self) -> Result<RecoveryTarget, ChainStoreError> {
         FinalizedHead::decode_record(&self.journal.anchor_head_record())
             .map(|record| RecoveryTarget::new(record.height(), record.cut_id()))
@@ -315,6 +333,7 @@ impl SnapshotRecoveryActivation {
         {
             return Err(ChainStoreError::SnapshotRecoveryTargetMismatch);
         }
+        snapshot_slot::preserve_replacement_journal(&self.data_dir, self.slot, chain)?;
         if self.journal.preserved_activation_authorized() {
             return matches!(
                 self.journal.phase(),
@@ -357,6 +376,7 @@ impl SnapshotRecoveryActivation {
         {
             return Err(ChainStoreError::SnapshotRecoveryTargetMismatch);
         }
+        snapshot_slot::preserve_replacement_journal(&self.data_dir, self.slot, chain)?;
         let mut journal = self.journal;
         if journal.phase() == RecoveryPhase::CatchingUp {
             journal = journal

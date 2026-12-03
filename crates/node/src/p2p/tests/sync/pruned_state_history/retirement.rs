@@ -92,6 +92,16 @@ pub(super) fn grow_loaded(
     coins: &mut Vec<Coin>,
     to: u64,
 ) {
+    grow_loaded_with_follower(node, owner, coins, to, None);
+}
+
+pub(super) fn grow_loaded_with_follower(
+    node: &mut CutEngine,
+    owner: &MlDsa65KeygenSeed,
+    coins: &mut Vec<Coin>,
+    to: u64,
+    mut follower: Option<&mut CutEngine>,
+) {
     while node.chain().finalized_head().unwrap().height() < to {
         for coin in coins.iter_mut() {
             if !coin.spendable && holds(node, coin.outpoint) {
@@ -119,7 +129,13 @@ pub(super) fn grow_loaded(
         for block in payments.chunks(PAYMENTS_PER_BLOCK) {
             mine(node, block.to_vec());
         }
-        node.advance().unwrap();
+        let cut = node.advance_detailed().unwrap();
+        if let Some(follower) = follower.as_deref_mut() {
+            assert_eq!(
+                follower.apply_certified_cut(cut.payload).unwrap().head,
+                cut.head
+            );
+        }
     }
 }
 

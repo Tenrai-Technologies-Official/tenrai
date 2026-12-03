@@ -100,6 +100,8 @@ mod transaction_location;
 mod tsp2_rows;
 #[path = "validator/journal/mod.rs"]
 mod validator_journal;
+#[path = "validator/recovery.rs"]
+mod validator_recovery;
 #[path = "validator/voted_work.rs"]
 mod voted_work;
 

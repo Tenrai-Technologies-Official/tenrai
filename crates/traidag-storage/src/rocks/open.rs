@@ -56,6 +56,10 @@ pub enum StoreError {
     FinalizedHeadGenesisMismatch,
     #[error("stored current finalized head does not match the descriptor chain ID")]
     FinalizedHeadChainId,
+    #[error("validator journal recovery requires the same finalized head in both stores")]
+    ValidatorRecoveryHead,
+    #[error("validator journal record differs in the replacement store")]
+    ValidatorRecoveryConflict,
     #[error("archive verification checkpoint is invalid: {0}")]
     ArchiveCheckpoint(#[from] ArchiveVerificationCheckpointError),
     #[error("storage directory cannot be read: {0}")]
@@ -293,7 +297,7 @@ impl TraiDagStore {
         Ok(Self::from_open_database(db, identity, masked_values))
     }
 
-    fn from_open_database(
+    pub(super) fn from_open_database(
         db: Arc<DB>,
         identity: StoreIdentity,
         masked_values: Option<Arc<LocalMaskedValues>>,
@@ -381,7 +385,10 @@ impl TraiDagStore {
         ))
     }
 
-    fn load_masked_values(db: &DB, mask_key: [u8; 32]) -> Result<LocalMaskedValues, StoreError> {
+    pub(super) fn load_masked_values(
+        db: &DB,
+        mask_key: [u8; 32],
+    ) -> Result<LocalMaskedValues, StoreError> {
         if !Self::local_value_mask_metadata_present_in(db)? {
             return Err(StoreError::LocalMaskResetRequired);
         }

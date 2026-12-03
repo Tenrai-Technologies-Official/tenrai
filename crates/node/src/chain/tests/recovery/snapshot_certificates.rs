@@ -3,7 +3,7 @@
 //! certificate, which must be a quorum of the committee that finalized the cut.
 
 use crate::StorageConfig;
-use crate::chain::bootstrap::ChainStore;
+use crate::chain::bootstrap::{ChainStore, ChainStoreError, SnapshotSlotError};
 use crate::chain::engine::CutEngine;
 use crate::chain::engine::tests::{directory, manifest, seats};
 use crate::chain::snapshot_fixture::{forge_cut_certificates, stage_snapshot};
@@ -55,5 +55,126 @@ fn a_continuation_cut_with_a_forged_certificate_never_stages() {
     assert!(honest.is_ok(), "the unchanged package stages");
     drop(honest);
     drop(source);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_valid_snapshot_cannot_replace_the_local_validator_journal() {
+    let root = directory("snapshot-validator-journal");
+    let source = source(&root.join("source"));
+    let manifest = manifest();
+    let (_, genesis) = manifest.build().unwrap();
+    let signer = seats().remove(0).seed.public_key();
+    let target = root.join("target");
+    let local = ChainStore::open(&target, &manifest).unwrap();
+    local
+        .prepare_genesis_validator_signer_continuity(signer.as_bytes())
+        .unwrap();
+    let local_head = local.finalized_head().unwrap();
+    let local_path = local.database_path().to_path_buf();
+    drop(local);
+
+    let staged = stage_snapshot(
+        &source,
+        genesis.clone(),
+        &target,
+        &root.join("package"),
+        StorageConfig::default(),
+        |continuation| continuation,
+    );
+    assert!(matches!(
+        staged,
+        Err(ChainStoreError::SnapshotSlot(
+            SnapshotSlotError::ValidatorJournalPreservationRequired
+        ))
+    ));
+    let local = ChainStore::open(&target, &manifest).unwrap();
+    assert_eq!(local.database_path(), local_path);
+    assert_eq!(local.finalized_head().unwrap(), local_head);
+    assert!(
+        local
+            .store()
+            .has_validator_signer_continuity(signer.as_bytes())
+            .unwrap()
+    );
+    drop(local);
+
+    let ordinary_target = root.join("ordinary-target");
+    let ordinary = ChainStore::open(&ordinary_target, &manifest).unwrap();
+    let ordinary_path = ordinary.database_path().to_path_buf();
+    drop(ordinary);
+    let replaced = stage_snapshot(
+        &source,
+        genesis,
+        &ordinary_target,
+        &root.join("ordinary-package"),
+        StorageConfig::default(),
+        |continuation| continuation,
+    )
+    .unwrap()
+    .activate_at_snapshot()
+    .unwrap();
+    assert_eq!(
+        replaced.finalized_head().unwrap(),
+        source.chain().finalized_head().unwrap()
+    );
+    assert!(!ordinary_path.exists());
+    drop(replaced);
+    drop(source);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn checked_history_keeps_the_selected_validator_store_and_its_journal() {
+    let root = directory("checked-history-validator-journal");
+    let source = source(&root.join("source"));
+    let manifest = manifest();
+    let (rules, genesis) = manifest.build().unwrap();
+    let signer = seats().remove(0).seed.public_key();
+    let target = root.join("target");
+    let snapshot = stage_snapshot(
+        &source,
+        genesis.clone(),
+        &target,
+        &root.join("package"),
+        StorageConfig::default(),
+        |continuation| continuation,
+    )
+    .unwrap()
+    .activate_at_snapshot()
+    .unwrap();
+    snapshot
+        .store()
+        .require_validator_signer_continuity(signer.as_bytes(), true)
+        .unwrap();
+    let head = snapshot.finalized_head().unwrap();
+    let snapshot_path = snapshot.database_path().to_path_buf();
+    let history = snapshot
+        .open_history_store(&target, &genesis, [1; 16])
+        .unwrap();
+    let history_path = history.database_path().to_path_buf();
+    drop((history, snapshot));
+
+    assert!(matches!(
+        crate::chain::snapshot_slot::activate_history_store(
+            &target,
+            genesis.descriptor(),
+            rules,
+            head.encode(),
+            &history_path,
+        ),
+        Err(SnapshotSlotError::ValidatorJournalPreservationRequired)
+    ));
+    assert!(history_path.is_dir());
+    let reopened = ChainStore::open(&target, &manifest).unwrap();
+    assert_eq!(reopened.database_path(), snapshot_path);
+    assert_eq!(reopened.finalized_head().unwrap(), head);
+    assert!(
+        reopened
+            .store()
+            .has_validator_signer_continuity(signer.as_bytes())
+            .unwrap()
+    );
+    drop((reopened, source));
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -541,3 +541,65 @@ fn mainnet_anchor_is_checked_before_genesis_state_resolution() {
         "an untrusted mainnet genesis must not open storage"
     );
 }
+
+#[test]
+fn restart_finishes_verified_retirement_after_partial_predecessor_cleanup() {
+    use crate::{
+        chain::{engine::CutEngine, engine::tests::seats, snapshot_fixture::stage_snapshot},
+        p2p::copy_test_store,
+    };
+
+    let root = directory("validator-retirement-restart");
+    let target = root.join("target");
+    let source_path = root.join("source");
+    let manifest = manifest();
+    let (rules, genesis) = manifest.build().unwrap();
+    let descriptor = genesis.descriptor();
+    let signer = seats().remove(0).seed.public_key();
+    let mut predecessor = test_engine(&target);
+    for _ in 0..4 {
+        predecessor.advance().unwrap();
+    }
+    let old_store = predecessor.chain().database_path().to_path_buf();
+    let expected_head = predecessor.chain().finalized_head().unwrap();
+    drop(predecessor);
+    copy_test_store(&target, &source_path);
+
+    let source = CutEngine::new(
+        ChainStore::open(&source_path, &manifest).unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
+    let (chain, mut activation) = stage_snapshot(
+        &source,
+        genesis,
+        &target,
+        &root.join("package"),
+        StorageConfig::default(),
+        |continuation| continuation,
+    )
+    .unwrap()
+    .into_parts();
+    let slot = activation.slot;
+    let successor = chain.database_path().to_path_buf();
+    snapshot_slot::preserve_replacement_journal(&target, slot, &chain).unwrap();
+    snapshot_slot::prepare_store_retirement(&target, descriptor, rules, slot).unwrap();
+    activation.reservation.activate(slot).unwrap();
+    snapshot_slot::activate_store_retirement(&target, descriptor, rules, slot).unwrap();
+    snapshot_slot::clear_recovery_journal(&target, descriptor, rules).unwrap();
+    drop((chain, activation, source));
+
+    std::fs::remove_file(old_store.join("CURRENT")).unwrap();
+    let reopened = ChainStore::open(&target, &manifest).unwrap();
+    assert_eq!(reopened.finalized_head().unwrap(), expected_head);
+    assert_eq!(reopened.database_path(), successor);
+    assert!(
+        reopened
+            .store()
+            .has_validator_signer_continuity(signer.as_bytes())
+            .unwrap()
+    );
+    assert!(!old_store.exists());
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -20,10 +20,11 @@ const SLOT_KEY_TARGET_BYTES: usize = 8;
 const SLOT_KEY_KIND_OFFSET: usize = SLOT_KEY_TARGET_BYTES;
 const SLOT_KEY_BYTES: usize = 8 + 1 + 4 + 48 + 2 + 48 + 48 + 8 + 48 + 48 + 48 + 8 + 1;
 const AVAILABILITY_VOTE_SLOT_KEY_KIND: u8 = b'V';
-const AVAILABILITY_SIGNER_SAFETY_LAYOUT_META_KEY: &[u8] = b"availability_signer_safety_key_layout";
+pub(super) const AVAILABILITY_SIGNER_SAFETY_LAYOUT_META_KEY: &[u8] =
+    b"availability_signer_safety_key_layout";
 // V2 adds closed-view tombstones. V1 readers must not ignore them and recreate retired slots.
 const AVAILABILITY_SIGNER_SAFETY_LAYOUT_VERSION: &[u8] = &[2];
-const VIEW_FLOOR_KEY_PREFIX: &[u8] = b"TRAI_AVAILABILITY_VIEW_FLOOR_V1";
+pub(super) const VIEW_FLOOR_KEY_PREFIX: &[u8] = b"TRAI_AVAILABILITY_VIEW_FLOOR_V1";
 const VIEW_FLOOR_VERSION: u8 = 1;
 
 /// Maximum records removed by one availability signer-safety retention pass.

@@ -153,14 +153,16 @@ pub(crate) async fn recover_staged_tail(
     let snapshot_anchor = activation.anchor_target()?;
     let chain_id = node.chain_id()?;
     let mut unusable = HashSet::with_capacity(peers.len());
-    let target = match activation.target() {
+    let (target, maximum_span) = match activation.target() {
         Ok(target) => {
-            validate_prefix_target(snapshot_anchor, target)?;
+            let maximum_span = activation.maximum_tail_span(target, MAX_CERTIFIED_PREFIX_CUTS)?;
+            validate_prefix_target(snapshot_anchor, target, maximum_span)?;
             replay_fixed_target(
                 client,
                 peers,
                 node,
                 snapshot_anchor,
+                maximum_span,
                 FrozenTail {
                     chain_id,
                     anchor_height: node.head()?.height(),
@@ -169,11 +171,15 @@ pub(crate) async fn recover_staged_tail(
                 &mut unusable,
             )
             .await?;
-            target
+            (target, maximum_span)
         }
         Err(ChainStoreError::SnapshotRecoveryTargetMismatch) => {
             let local_head = node.head()?;
-            validate_prefix_target(snapshot_anchor, RecoveryTarget::from_head(local_head))?;
+            validate_prefix_target(
+                snapshot_anchor,
+                RecoveryTarget::from_head(local_head),
+                MAX_CERTIFIED_PREFIX_CUTS,
+            )?;
             let target = if RecoveryTarget::from_head(local_head) == snapshot_anchor {
                 let head = install_certified_prefix(
                     client,
@@ -189,12 +195,12 @@ pub(crate) async fn recover_staged_tail(
                 RecoveryTarget::from_head(local_head)
             };
             activation.begin_catch_up(target)?;
-            target
+            (target, MAX_CERTIFIED_PREFIX_CUTS)
         }
         Err(error) => return Err(error.into()),
     };
 
-    validate_prefix_target(snapshot_anchor, target)?;
+    validate_prefix_target(snapshot_anchor, target, maximum_span)?;
     Ok(target)
 }
 
@@ -307,11 +313,16 @@ async fn replay_fixed_target(
     peers: &[PeerId],
     node: &NodeHost,
     snapshot_anchor: RecoveryTarget,
+    maximum_span: u64,
     frozen: FrozenTail,
     unusable: &mut HashSet<PeerId>,
 ) -> Result<(), StagedTailRecoveryError> {
     let mut head = node.head()?;
-    validate_prefix_target(snapshot_anchor, RecoveryTarget::from_head(head))?;
+    validate_prefix_target(
+        snapshot_anchor,
+        RecoveryTarget::from_head(head),
+        maximum_span,
+    )?;
     if head.height() > frozen.target.height() {
         return Err(StagedTailRecoveryError::LocalHeadBeyondTarget);
     }
@@ -327,8 +338,8 @@ async fn replay_fixed_target(
             .height()
             .checked_sub(head.height())
             .ok_or(StagedTailRecoveryError::LocalHeadBeyondTarget)?;
-        let maximum =
-            u16::try_from(remaining).map_err(|_| StagedTailRecoveryError::TargetBeyondPrefix)?;
+        let maximum = u16::try_from(remaining.min(MAX_CERTIFIED_PREFIX_CUTS))
+            .map_err(|_| StagedTailRecoveryError::TargetBeyondPrefix)?;
         let request_tail = FrozenTail {
             anchor_height: head.height(),
             ..frozen
@@ -480,6 +491,7 @@ fn busy_retry_delay(round: usize) -> Option<Duration> {
 fn validate_prefix_target(
     anchor: RecoveryTarget,
     target: RecoveryTarget,
+    maximum_span: u64,
 ) -> Result<(), StagedTailRecoveryError> {
     if target.height() < anchor.height()
         || (target.height() == anchor.height() && target.cut_id() != anchor.cut_id())
@@ -490,7 +502,7 @@ fn validate_prefix_target(
         .height()
         .checked_sub(anchor.height())
         .ok_or(StagedTailRecoveryError::TargetMismatch)?;
-    (span <= MAX_CERTIFIED_PREFIX_CUTS)
+    (span <= maximum_span)
         .then_some(())
         .ok_or(StagedTailRecoveryError::TargetBeyondPrefix)
 }
@@ -536,8 +548,9 @@ fn is_complete_target_batch(
         return false;
     }
     cuts.last().is_some_and(|cut| {
-        cut.candidate.commitment().height() == target.height()
-            && cut.candidate.id() == target.cut_id()
+        let height = cut.candidate.commitment().height();
+        height < target.height()
+            || (height == target.height() && cut.candidate.id() == target.cut_id())
     })
 }
 

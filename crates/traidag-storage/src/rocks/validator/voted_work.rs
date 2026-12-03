@@ -16,8 +16,8 @@ const VOTED_PRIVATE_KEY_BYTES: usize = 8 + Tsp2ItemId::BYTES;
 const MAX_VOTED_PRIVATE_BYTES: u64 = 64 * 1024 * 1024;
 /// Sorts after every key, so a range up to it covers all of them.
 const PAST_EVERY_KEY: [u8; VOTED_WORK_KEY_BYTES + 1] = [u8::MAX; VOTED_WORK_KEY_BYTES + 1];
-const USAGE_PREFIX: &[u8] = b"availability-voted-work-usage/v1/";
-const CLOSED_THROUGH_KEY: &[u8] = b"availability-voted-work-closed-through/v1";
+pub(super) const USAGE_PREFIX: &[u8] = b"availability-voted-work-usage/v1/";
+pub(super) const CLOSED_THROUGH_KEY: &[u8] = b"availability-voted-work-closed-through/v1";
 /// Local custody policy, not a consensus admission limit. One current maximum
 /// Testnet100 proposal is under 14 MiB; this holds at least eighteen such batches.
 const MAX_VOTED_WORK_RECORDS: u64 = 65_536;

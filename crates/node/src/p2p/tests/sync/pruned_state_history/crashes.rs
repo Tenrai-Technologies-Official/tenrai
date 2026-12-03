@@ -412,12 +412,19 @@ fn a_crash_while_a_held_state_is_replaced_leaves_it_or_the_whole_new_one() {
         spendable: true,
     }];
     let mut node = engine(&path, &fixture, storage);
-    node.advance().unwrap();
-    grow_loaded(&mut node, &fixture.owner, &mut coins, HELD_AT);
+    let mut follower = CutEngine::new(open(&held, &fixture), Vec::new()).unwrap();
+    follower
+        .apply_certified_cut(node.advance_detailed().unwrap().payload)
+        .unwrap();
+    grow_loaded_with_follower(
+        &mut node,
+        &fixture.owner,
+        &mut coins,
+        HELD_AT,
+        Some(&mut follower),
+    );
     let held_head = node.chain().finalized_head().unwrap();
-    drop(node);
-    copy_tree(&path, &held);
-    let mut node = engine(&path, &fixture, storage);
+    drop(follower);
     grow_loaded(&mut node, &fixture.owner, &mut coins, SNAPSHOT_AT);
     drop(node);
     let chain = open(&path, &fixture);

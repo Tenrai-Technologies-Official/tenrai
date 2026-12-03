@@ -12,7 +12,7 @@ use tenrai_platform::{
 };
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_traidag::{FINALIZED_HEAD_RECORD_BYTES, FinalizedHead, GenesisDescriptor, RuleSchedule};
-use tenrai_traidag_storage::RecoveredSnapshotMarker;
+use tenrai_traidag_storage::{RecoveredSnapshotMarker, TraiDagStore};
 use thiserror::Error;
 
 mod preserved;
@@ -75,7 +75,8 @@ enum StoreRetirementPredecessor {
 #[repr(u8)]
 enum StoreRetirementPhase {
     Prepared = 1,
-    Active = 2,
+    LegacyActive = 2,
+    Active = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,6 +130,10 @@ pub enum SnapshotSlotError {
     RetirementTargetMismatch,
     #[error("a previous store retirement is still pending")]
     RetirementInProgress,
+    #[error("snapshot recovery requires preserving the predecessor's local validator journals")]
+    ValidatorJournalPreservationRequired,
+    #[error("the predecessor's validator journals could not be checked: {0}")]
+    ValidatorJournalInspection(#[source] tenrai_traidag_storage::StoreError),
     #[error("peer snapshot recovery is incomplete; resume recovery or reset the chain database")]
     RecoveryInProgress,
     #[error(
@@ -328,7 +333,8 @@ impl StoreRetirementPhase {
     fn decode(value: u8) -> Result<Self, SnapshotSlotError> {
         match value {
             1 => Ok(Self::Prepared),
-            2 => Ok(Self::Active),
+            2 => Ok(Self::LegacyActive),
+            3 => Ok(Self::Active),
             _ => Err(SnapshotSlotError::RetirementMalformed),
         }
     }
@@ -447,10 +453,9 @@ impl StoreRetirementRecord {
         match (self.phase, next.phase) {
             (StoreRetirementPhase::Prepared, StoreRetirementPhase::Prepared)
             | (StoreRetirementPhase::Prepared, StoreRetirementPhase::Active)
+            | (StoreRetirementPhase::LegacyActive, StoreRetirementPhase::Active)
             | (StoreRetirementPhase::Active, StoreRetirementPhase::Active) => Ok(()),
-            (StoreRetirementPhase::Active, StoreRetirementPhase::Prepared) => {
-                Err(SnapshotSlotError::RetirementMalformed)
-            }
+            _ => Err(SnapshotSlotError::RetirementMalformed),
         }
     }
 }

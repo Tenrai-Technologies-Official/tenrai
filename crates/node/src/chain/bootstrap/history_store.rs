@@ -142,7 +142,9 @@ impl ChainStoreSession {
         match journal.phase() {
             HistoryCheckPhase::Replaying | HistoryCheckPhase::Failed => return Ok(false),
             HistoryCheckPhase::Verified => {
-                if !self.history_store_is_ready(journal, storage_config)? {
+                if snapshot_slot::active_snapshot_has_validator_state(&self.data_dir)?
+                    || !self.history_store_is_ready(journal, storage_config)?
+                {
                     return Ok(false);
                 }
                 history_journal::write(&self.data_dir, journal.activating()?)?;
