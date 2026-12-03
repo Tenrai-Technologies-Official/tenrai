@@ -8,9 +8,12 @@ use crate::{
             seats,
         },
     },
-    p2p::consensus::ConsensusMessage,
+    p2p::{consensus::ConsensusMessage, host::NodeHost},
 };
-use std::sync::Arc;
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 use tenrai_auth::ML_DSA65_SIGNING_RANDOMNESS_BYTES;
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
@@ -18,6 +21,7 @@ use tenrai_traidag::{
     ProposalBody, ProposalEnvelope, ProposalEnvelopeLimits, ProposalEnvelopeParts, RoundAction,
     RoundError, Vote, VoteBody, VotePhase, nil_value,
 };
+use tenrai_traidag_storage::VoteIntentSlot;
 
 fn actor(engine: CutEngine) -> FinalityActor {
     let config = FinalityConfig::for_rules(engine.chain().rules()).unwrap();
@@ -251,7 +255,7 @@ fn a_proposer_admits_its_own_build_without_running_the_cut_again() {
     let mut actor = actor(engine);
     let runs = proposal_runs();
 
-    actor.try_propose().unwrap();
+    assert!(actor.try_propose().unwrap().is_some());
     assert!(actor.round().has_proposal_at(0));
     assert_eq!(actor.prepared.len(), 1);
     assert_eq!(proposal_runs(), runs);
@@ -263,6 +267,100 @@ fn a_proposer_admits_its_own_build_without_running_the_cut_again() {
     assert_eq!(proposal_runs(), runs);
 
     drop(actor);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn a_durable_proposal_reaches_the_overlay_before_its_local_prevote() {
+    let path = directory("proposal-before-prevote");
+    let mut engine = test_engine(&path);
+    mine_for_the_next_cut(&mut engine);
+    let mut actor = actor(engine);
+    let node = NodeHost::new(Arc::clone(&actor.engine));
+    let chain = actor.chain().unwrap();
+    let mut outbox = node.take_consensus_outbox().unwrap();
+    actor.early_proposal_host = Some(node.clone());
+
+    let timeout = Duration::from_secs(10);
+    let (arrived, waiting) = mpsc::sync_channel(0);
+    let (resume, permit) = mpsc::sync_channel::<()>(0);
+    actor.before_local_prevote = Some(Box::new(move || {
+        if arrived.send(()).is_ok() {
+            let _ = permit.recv();
+        }
+    }));
+    let worker = std::thread::spawn(move || {
+        let progress = actor.drive_with_finality(false);
+        (actor, progress)
+    });
+
+    let held = waiting.recv_timeout(timeout);
+    let published = outbox.try_recv().map(|message| message.into_inner());
+    let outbox_exhausted = matches!(
+        outbox.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    let logged_records_pending = chain.store().has_logged_records();
+    let journal_and_vote = published.as_ref().ok().and_then(|message| {
+        let ConsensusMessage::Proposal(proposal) = message else {
+            return None;
+        };
+        let body = proposal.proposal().body();
+        let same_bytes = message.encode().is_ok_and(|bytes| {
+            chain
+                .store()
+                .validator_outbound_for_height_all(body.height())
+                .is_ok_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.message().payload() == bytes.as_slice())
+                })
+        });
+        let slot = VoteIntentSlot::new(
+            body.protocol_version(),
+            body.validator_set_id(),
+            body.height(),
+            body.view(),
+            VotePhase::Prevote,
+        );
+        let prevote_is_absent = chain
+            .store()
+            .vote_intent(proposal.proposal().proposer_index(), slot)
+            .is_ok_and(|intent| intent.is_none());
+        Some((body, same_bytes, prevote_is_absent))
+    });
+    drop(waiting);
+    drop(resume);
+    let (mut actor, progress) = worker.join().unwrap();
+
+    held.unwrap();
+    assert!(matches!(progress.unwrap(), FinalityProgress::Pending));
+    assert!(outbox_exhausted);
+    let (proposal, same_bytes, prevote_is_absent) =
+        journal_and_vote.expect("proposal missing from the overlay before local prevote");
+    assert!(!logged_records_pending);
+    assert!(same_bytes);
+    assert!(prevote_is_absent);
+
+    actor.flush_outbound(&node).unwrap();
+    assert!(matches!(
+        outbox.try_recv().unwrap().into_inner(),
+        ConsensusMessage::Vote(vote)
+            if vote.body().phase() == VotePhase::Prevote
+                && vote.body().height() == proposal.height()
+                && vote.body().view() == proposal.view()
+                && vote.body().value_digest() == proposal.candidate_id()
+    ));
+    while let Ok(message) = outbox.try_recv() {
+        assert!(!matches!(
+            message.into_inner(),
+            ConsensusMessage::Proposal(_)
+        ));
+    }
+
+    drop(actor);
+    drop(node);
+    drop(chain);
     let _ = std::fs::remove_dir_all(path);
 }
 

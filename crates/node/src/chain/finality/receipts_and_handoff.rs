@@ -233,7 +233,7 @@ impl FinalityActor {
             return Ok(FinalityProgress::Pending);
         }
 
-        self.try_propose()?;
+        let mut local_proposal = self.try_propose()?;
         loop {
             if let Some(certificate) = self.round().pending_finality_certificate()? {
                 return if permit_finality {
@@ -250,6 +250,19 @@ impl FinalityActor {
             {
                 None => return Ok(FinalityProgress::Pending),
                 Some(RoundAction::SignVote { signer_index, body }) => {
+                    if let Some(proposal) = local_proposal.take()
+                        && signer_index == self.seat.signer_index
+                        && body.phase() == VotePhase::Prevote
+                        && body.chain_id() == proposal.chain_id()
+                        && body.protocol_version() == proposal.protocol_version()
+                        && body.validator_set_id() == proposal.validator_set_id()
+                        && body.height() == proposal.height()
+                        && body.view() == proposal.view()
+                        && body.value_digest() == proposal.candidate_id()
+                        && let Some(node) = self.early_proposal_host.clone()
+                    {
+                        self.flush_outbound(&node)?;
+                    }
                     self.sign_vote(signer_index, body)?;
                 }
                 Some(RoundAction::Finalize(certificate)) => {

@@ -289,6 +289,9 @@ pub(crate) struct FinalityActor {
     /// A fully verified quorum certificate independently proves this same-round view.
     certified_future_view: Option<u64>,
     pending_outbound: VecDeque<ConsensusMessage>,
+    early_proposal_host: Option<NodeHost>,
+    #[cfg(test)]
+    before_local_prevote: Option<Box<dyn FnOnce() + Send>>,
     outbound_ids: BTreeSet<Hash384>,
     /// Double signatures of other validators, until the service hands them to the node.
     equivocations: Vec<EquivocationEvidence>,
@@ -365,6 +368,9 @@ impl FinalityActor {
             protected_values: Vec::new(),
             protected_values_context: None,
             pending_outbound: VecDeque::new(),
+            early_proposal_host: None,
+            #[cfg(test)]
+            before_local_prevote: None,
             outbound_ids: BTreeSet::new(),
             equivocations: Vec::new(),
             finalized_signers: None,

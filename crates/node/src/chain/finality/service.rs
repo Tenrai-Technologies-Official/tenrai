@@ -420,6 +420,7 @@ pub fn attach_finality_service(
     ));
     let mut actor = FinalityActor::new(engine, seat, config)?;
     actor.attach_private_holders(node.holdings());
+    actor.early_proposal_host = Some(node.clone());
     let inbox = node
         .take_consensus_inbox()
         .ok_or(FinalityError::InboxUnavailable)?;

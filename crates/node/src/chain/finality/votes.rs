@@ -55,7 +55,7 @@ impl FinalityActor {
         Ok(certificate.body().value_digest() != nil_value() && !round.has_proposal_at(view))
     }
 
-    pub(super) fn try_propose(&mut self) -> Result<(), FinalityError> {
+    pub(super) fn try_propose(&mut self) -> Result<Option<ProposalBody>, FinalityError> {
         self.reconcile_head()?;
         let (context, view, valid) = {
             let round = self.round();
@@ -64,7 +64,7 @@ impl FinalityActor {
                 || round.has_proposal_at(view)
                 || round.has_precommit_evidence_at(view)?
             {
-                return Ok(());
+                return Ok(None);
             }
             (round.context(), view, round.valid_value())
         };
@@ -88,13 +88,13 @@ impl FinalityActor {
             built,
         ) = if let Some(valid) = valid {
             let Some(prepared) = self.prepared.get(&valid.value_digest()) else {
-                return Ok(());
+                return Ok(None);
             };
             if prepared.candidate().id() != valid.value_digest() {
-                return Ok(());
+                return Ok(None);
             }
             let Some(polc) = self.round().valid_polc()? else {
-                return Ok(());
+                return Ok(None);
             };
             (
                 prepared.candidate(),
@@ -109,7 +109,7 @@ impl FinalityActor {
             )
         } else {
             let Some(receipt) = self.availability_receipt.clone() else {
-                return Ok(());
+                return Ok(None);
             };
             let handoff = self.authorized_handoff.clone();
             let transition = match handoff {
@@ -148,14 +148,14 @@ impl FinalityActor {
                 )
             }) {
                 Ok(build) => build,
-                Err(FinalityError::Engine(CutEngineError::HandoffRequired)) => return Ok(()),
+                Err(FinalityError::Engine(CutEngineError::HandoffRequired)) => return Ok(None),
                 Err(FinalityError::Engine(CutEngineError::HeadMoved)) => {
                     self.rebase()?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(error) => {
                     self.defer_local_proposal_build_failure(error, context.height(), view)?;
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             (
@@ -201,7 +201,7 @@ impl FinalityActor {
             .proposal_intent(self.seat.signer_index, slot)?
             .is_some_and(|intent| intent != body)
         {
-            return Ok(());
+            return Ok(None);
         }
         self.persist_view_recovery()?;
         chain
@@ -274,7 +274,13 @@ impl FinalityActor {
             cpu = super::super::engine::cpu_millis_since(cpu_started),
             "finality proposal signed"
         );
-        Ok(())
+        Ok(self
+            .round
+            .as_ref()
+            .filter(|round| {
+                round.context() == context && round.view() == view && round.has_proposal_at(view)
+            })
+            .map(|_| body))
     }
 
     pub(super) fn sign_vote(
@@ -284,6 +290,13 @@ impl FinalityActor {
     ) -> Result<(), FinalityError> {
         if signer_index != self.seat.signer_index {
             return Err(FinalityError::OutboundMalformed);
+        }
+
+        #[cfg(test)]
+        if body.phase() == VotePhase::Prevote
+            && let Some(before) = self.before_local_prevote.take()
+        {
+            before();
         }
 
         let started = std::time::Instant::now();
