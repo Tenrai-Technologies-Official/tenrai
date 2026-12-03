@@ -467,6 +467,17 @@ async fn fragmented_inputs_defer_only_the_original_unsigned_request() {
     assert_eq!(inspected["state"], "empty");
     assert_eq!(inspected["signed_artifacts"], 0);
     assert!(fake.shared.submitted.lock().unwrap().is_empty());
+
+    assert_eq!(status["compound_for_payout"], true);
+    let mut compound = json!({"payout_amount": "8.5", "fee": "minimum"});
+    let missing_limit = call(port, &token, "compound", compound.clone()).await;
+    assert_eq!(missing_limit["error"]["code"], -32602, "{missing_limit}");
+    compound["max_open_transactions"] = json!(1);
+    let first = result(port, &token, "compound", compound.clone()).await;
+    assert_eq!(first["transactions"].as_array().unwrap().len(), 1);
+    let pending = result(port, &token, "compound", compound).await;
+    assert_eq!(pending["transactions"], json!([]));
+    assert_eq!(fake.shared.submitted.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

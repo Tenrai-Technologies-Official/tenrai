@@ -1,4 +1,4 @@
-use super::{Outgoing, complete, explain, fee_policy};
+use super::{Outgoing, Step, complete, explain, fee_policy, sweep_outgoing};
 use crate::{
     Submit,
     output::{self, Doc, Format, trai},
@@ -22,6 +22,90 @@ pub(crate) fn compound_needed(error: &anyhow::Error) -> bool {
         error.downcast_ref::<SpendError>(),
         Some(SpendError::CompoundNeeded)
     )
+}
+
+pub(crate) async fn payout_compound_steps(
+    session: &Session,
+    rules: &tenrai_wallet::Rules,
+    sending: u128,
+    fee: &str,
+    max_open: usize,
+) -> Result<Vec<Step>> {
+    if session.pending_executable_compounds() > 0 {
+        return Ok(Vec::new());
+    }
+    let remaining = max_open.min(MAX_COMPOUND_TRANSFERS_PER_RUN);
+    if session.available()? < sending {
+        return Ok(Vec::new());
+    }
+    let reservations = session.spending_reservations();
+    let mut coins = session
+        .account
+        .largest_holdings(512, None, &reservations)?
+        .into_iter()
+        .map(|holding| holding.coin)
+        .collect::<Vec<_>>();
+    if coins.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let policy = fee_policy(session, rules, fee).await?;
+    let registered = session.registered_spend_locks(&coins).await;
+    let network = session.network();
+    let crowded = session.account.crowded();
+    let change = session.change_target()?.lock;
+    let readable = !crowded.contains(&Address::new(change).to_text(network));
+    let destination = |lock| {
+        if readable && crowded.contains(&Address::new(lock).to_text(network)) {
+            change
+        } else {
+            lock
+        }
+    };
+    let steps = match plan_merge_limited(
+        rules,
+        &coins,
+        sending,
+        policy,
+        rules.finalized_height,
+        &registered,
+        remaining,
+        destination,
+    ) {
+        Err(SpendError::Insufficient { .. }) => {
+            keep_largest_for_wave(&mut coins, rules.input_limit(0), remaining);
+            tenrai_wallet::compound_with_registered_locks_limited(
+                rules,
+                &coins,
+                change,
+                policy,
+                rules.finalized_height,
+                &registered,
+                remaining,
+                2,
+            )
+            .map_err(|error| explain(error, session))?
+            .plans
+            .into_iter()
+            .map(|plan| (change, plan))
+            .collect()
+        }
+        result => result.map_err(|error| explain(error, session))?.steps,
+    };
+    sweep_outgoing(steps, network, "compound", true, None)
+}
+
+fn keep_largest_for_wave(
+    coins: &mut Vec<tenrai_wallet::Coin>,
+    input_limit: usize,
+    capacity: usize,
+) {
+    coins.sort_unstable_by(|left, right| {
+        right
+            .amount
+            .cmp(&left.amount)
+            .then(left.outpoint.cmp(&right.outpoint))
+    });
+    coins.truncate(input_limit.saturating_mul(capacity));
 }
 
 /// Compounds what `sending` needs merged, each address into outputs of its own, and waits until cuts

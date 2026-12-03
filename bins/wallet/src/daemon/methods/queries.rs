@@ -631,6 +631,21 @@ pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Do
             "max_open_transactions must be greater than zero",
         ));
     }
+    let payout_amount = params
+        .payout_amount
+        .as_deref()
+        .map(|amount| {
+            parse_trai_amount(amount.trim())
+                .ok()
+                .filter(|atoms| *atoms > 0)
+                .ok_or_else(|| Fault::invalid("payout_amount must be a positive TRAI amount"))
+        })
+        .transpose()?;
+    if payout_amount.is_some() && params.max_open_transactions.is_none() {
+        return Err(Fault::invalid(
+            "payout_amount requires max_open_transactions",
+        ));
+    }
     let documents = spend(
         state,
         None,
@@ -638,6 +653,10 @@ pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Do
         None,
         params.dry_run,
         async move |session, rules| {
+            if let (Some(amount), Some(limit)) = (payout_amount, params.max_open_transactions) {
+                return transfer::payout_compound_steps(session, rules, amount, &params.fee, limit)
+                    .await;
+            }
             transfer::sweep_steps(
                 session,
                 rules,

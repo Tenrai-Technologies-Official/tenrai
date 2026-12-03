@@ -8,7 +8,7 @@ pub(crate) use public_intent::PublicIntent;
 pub(crate) use recovery::{RequestExpiredUnused, earlier, earlier_export};
 pub(crate) use verified_prepare::{prepare_verified, prepare_verified_steps};
 
-pub(crate) use merge::{compound_first, compound_needed};
+pub(crate) use merge::{compound_first, compound_needed, payout_compound_steps};
 
 pub(crate) use complete::{
     OutcomeUnknown, PaymentOptions, burn, complete, export_signed, release, reserve, send,
@@ -681,6 +681,16 @@ pub(crate) async fn sweep_steps(
             "NOTE: more outputs remain than one run reads; run {kind} again once these are final."
         ));
     }
+    sweep_outgoing(plans, session.network(), kind, own, request)
+}
+
+fn sweep_outgoing(
+    plans: Vec<(SpendLock, Plan)>,
+    network: AddressNetwork,
+    kind: &'static str,
+    own: bool,
+    request: Option<String>,
+) -> Result<Vec<Step>> {
     let steps = plans.len();
     plans
         .into_iter()
@@ -702,7 +712,7 @@ pub(crate) async fn sweep_steps(
                 signers: OperationSigners::none(),
                 details: vec![
                     ("step", format!("{} of {steps}", step + 1)),
-                    ("to", Address::new(destination).to_text(session.network())),
+                    ("to", Address::new(destination).to_text(network)),
                     ("amount", trai(moved)),
                 ],
                 request: request.clone(),

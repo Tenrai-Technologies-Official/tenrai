@@ -245,7 +245,7 @@ impl Rules {
             .ok_or(SpendError::Arithmetic)
     }
 
-    fn input_limit(&self, authorities: u32) -> usize {
+    pub fn input_limit(&self, authorities: u32) -> usize {
         let witnesses = self.limits.max_witnesses.saturating_sub(authorities);
         usize::try_from(self.limits.max_inputs.min(witnesses)).unwrap_or(usize::MAX)
     }
