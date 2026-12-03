@@ -56,7 +56,9 @@ fn session<'a>(
         pool_address: None,
         notice: None,
         authorized: false,
-        standby_support: StandbySupport::Disabled,
+        empty_burst: ExtensionSupport::Disabled,
+        burst_offered_for_job: false,
+        standby_support: ExtensionSupport::Disabled,
         standby_window: 1,
         standby_batch: false,
         batch: None,
@@ -66,7 +68,7 @@ fn session<'a>(
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
-        next_id: ENABLE_STANDBY_ID + 1,
+        next_id: ENABLE_EMPTY_BURST_ID + 1,
         job_at: None,
         idle_since: None,
     }
@@ -149,6 +151,7 @@ fn recent(single_block: bool) -> Recent {
         height: 0,
         received: Instant::now(),
         single_block,
+        burst_remaining: None,
         status: JobStatus::Active,
         notice: None,
     }
@@ -283,7 +286,7 @@ async fn stratum_reconnects_after_a_peer_closes_the_socket() {
 }
 
 #[tokio::test]
-async fn standby_requires_v1_advertisement_and_authorization() {
+async fn extensions_require_v1_advertisement_and_authorization() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_util::codec::{Framed, LinesCodec};
 
@@ -306,6 +309,7 @@ async fn standby_requires_v1_advertisement_and_authorization() {
             unreachable!();
         };
         result["standby_v1"] = json!(true);
+        result["empty_burst_v1"] = json!(true);
         peer.send(ServerMessage::reply(json!(SUBSCRIBE_ID), result).to_line())
             .await
             .unwrap();
@@ -321,6 +325,11 @@ async fn standby_requires_v1_advertisement_and_authorization() {
         assert_eq!(
             enable,
             json!({"id": ENABLE_STANDBY_ID, "method": "mining.enable_standby", "params": []})
+        );
+        let enable: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            enable,
+            json!({"id": ENABLE_EMPTY_BURST_ID, "method": "mining.enable_empty_burst", "params": []})
         );
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -353,7 +362,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
     assert!(first.single_block);
     session.cache_standby(standby_notice());
     assert!(session.standby.is_empty());
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
 
     let mut wrong = standby_notice();
     wrong.job.target = "11".repeat(32);
@@ -387,7 +396,7 @@ async fn a_standby_is_mined_after_the_original_submission_and_revoked_on_rejecti
         .unwrap();
     let submitted: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
     let replacement = work.current().unwrap();
-    assert_eq!(submitted["id"], ENABLE_STANDBY_ID + 1);
+    assert_eq!(submitted["id"], ENABLE_EMPTY_BURST_ID + 1);
     assert_eq!(submitted["params"][1], first.id);
     assert!(first.consumed());
     assert_eq!(replacement.id, "cd".repeat(48));
@@ -419,7 +428,7 @@ async fn confirming_a_promoted_job_keeps_its_generation_and_does_not_rearm_it() 
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session
         .handle(ServerMessage::Notify(single_notice()))
         .await
@@ -440,7 +449,7 @@ async fn confirming_a_promoted_job_keeps_its_generation_and_does_not_rearm_it() 
     assert!(
         session
             .handle(ServerMessage::reply(
-                json!(ENABLE_STANDBY_ID + 1),
+                json!(ENABLE_EMPTY_BURST_ID + 1),
                 json!(true)
             ))
             .await
@@ -476,7 +485,7 @@ async fn a_standby_arriving_after_the_submission_starts_before_the_receipt() {
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session
         .handle(ServerMessage::Notify(single_notice()))
         .await
@@ -499,7 +508,7 @@ async fn a_standby_arriving_after_the_submission_starts_before_the_receipt() {
     assert!(
         session
             .handle(ServerMessage::reply(
-                json!(ENABLE_STANDBY_ID + 1),
+                json!(ENABLE_EMPTY_BURST_ID + 1),
                 json!(true)
             ))
             .await
@@ -519,7 +528,7 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session.standby_window = 2;
     session
         .handle(ServerMessage::Notify(single_notice()))
@@ -560,7 +569,7 @@ async fn prepared_jobs_continue_before_receipts_and_ignore_older_confirmations()
             .is_err()
     );
 
-    let first_submission = ENABLE_STANDBY_ID + 1;
+    let first_submission = ENABLE_EMPTY_BURST_ID + 1;
     session
         .handle(ServerMessage::reply(json!(first_submission), json!(true)))
         .await
@@ -616,7 +625,7 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         .await
         .unwrap();
     assert!(session.standby_batch);
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     let head = single_notice();
     session
         .handle(ServerMessage::Notify(head.clone()))
@@ -649,7 +658,7 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         .unwrap();
     let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
     assert_eq!(frame["method"], "mining.submit_batch");
-    let first = ENABLE_STANDBY_ID + 1;
+    let first = ENABLE_EMPTY_BURST_ID + 1;
     assert_eq!(frame["id"], first);
     assert_eq!(frame["params"][0][0], first);
     assert_eq!(frame["params"][0][1], head.job_id);
@@ -731,7 +740,7 @@ async fn a_single_submit_does_not_prevent_batching_confirmed_successors() {
     session.handle(subscribed()).await.unwrap();
     session.standby_window = 6;
     session.standby_batch = true;
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     let head = single_notice();
     session
         .handle(ServerMessage::Notify(head.clone()))
@@ -804,7 +813,7 @@ async fn a_confirmed_block_waits_for_the_submit_limit_instead_of_losing_its_job(
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     let initial = single_notice();
     session
         .handle(ServerMessage::Notify(initial.clone()))
@@ -886,7 +895,7 @@ async fn a_new_job_discards_held_finds_even_after_the_predecessor_was_accepted()
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session
         .handle(ServerMessage::Notify(single_notice()))
         .await
@@ -957,7 +966,7 @@ async fn a_failed_block_write_does_not_start_standby_work() {
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.handle(subscribed()).await.unwrap();
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session
         .handle(ServerMessage::Notify(single_notice()))
         .await
@@ -1460,7 +1469,7 @@ fn pending_shares_do_not_block_submitting_a_block() {
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
     session.standby_batch = true;
-    session.standby_support = StandbySupport::Enabled;
+    session.standby_support = ExtensionSupport::Enabled;
     session.recent.push_back(recent(false));
     let first = session.next_id;
     for _ in 0..MAX_PENDING_WITH_SHARES {
@@ -1526,6 +1535,92 @@ fn a_single_block_job_keeps_its_later_finds() {
         session.submit(later()).is_some(),
         "an empty job keeps finding blocks"
     );
+}
+
+#[test]
+fn empty_burst_permits_two_block_submissions_for_the_current_job() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.recent.push_back(Recent {
+        burst_remaining: Some(1),
+        ..recent(true)
+    });
+    let second = Solution {
+        nonce: [1; 32],
+        ..find(true)
+    };
+    assert!(session.submit(find(true)).is_some());
+    assert!(session.submit(second).is_some());
+    assert!(session.submit(find(true)).is_none());
+}
+
+#[tokio::test]
+async fn empty_burst_is_only_mined_on_an_empty_payload_commitment() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+
+    let mut mixed = single_notice();
+    assert!(session.handle_notice(mixed.clone(), true).await.is_ok());
+    assert_eq!(session.recent.back().unwrap().burst_remaining, None);
+    let mixed_header = WorkHeader::from_bytes(&hex::decode(mixed.header).unwrap()).unwrap();
+
+    let empty_header = WorkHeader::new(
+        mixed_header.chain_id(),
+        mixed_header.work_ref(),
+        mixed_header.parents_root(),
+        collection_root(PAYLOAD_COLLECTION_DOMAIN, &[]).unwrap(),
+        mixed_header.payload_length(),
+        mixed_header.payload_mass(),
+        mixed_header.reward_lock(),
+        mixed_header.nonce(),
+        mixed_header.extranonce(),
+    )
+    .unwrap();
+    mixed.job_id = "cd".repeat(48);
+    mixed.header = hex::encode(empty_header.encode());
+    session.handle_notice(mixed, true).await.unwrap();
+    let job = work.current().unwrap();
+    assert_eq!(session.recent.back().unwrap().burst_remaining, Some(1));
+    assert!(session.submit(job.solution(0, 0, 1, [0; 32])).is_some());
+    assert!(!job.consumed());
+    assert!(session.submit(job.solution(0, 0, 2, [0; 32])).is_some());
+    assert!(job.consumed());
+}
+
+#[test]
+fn replacement_revokes_unused_empty_burst_capacity() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.recent.push_back(Recent {
+        burst_remaining: Some(1),
+        ..recent(true)
+    });
+    assert!(session.submit(find(true)).is_some());
+    work.publish(None);
+    assert!(session.submit(find(true)).is_none());
+}
+
+#[test]
+fn a_v1_burst_notice_requires_a_single_block_job_and_quota_two() {
+    use super::super::wire::parse_v1;
+
+    let mut line: Value =
+        serde_json::from_str(&ServerMessage::Notify(single_notice()).to_line()).unwrap();
+    for quota in [json!(2), json!(1), json!(3), json!("2"), Value::Null] {
+        line["params"]["block_quota"] = quota.clone();
+        let event = parse_v1(&line.to_string()).unwrap();
+        assert_eq!(matches!(event, Event::EmptyBurst(_)), quota == json!(2));
+    }
+    line["params"]["single_block"] = json!(false);
+    line["params"]["block_quota"] = json!(2);
+    assert!(matches!(
+        parse_v1(&line.to_string()).unwrap(),
+        Event::Standard(ClientEvent::Message(ServerMessage::Notify(_)))
+    ));
 }
 
 #[tokio::test]

@@ -37,7 +37,7 @@ fn payee() -> SpendLock {
 }
 
 /// A node whose mempool holds one payment of 700 atoms to `payee()`.
-fn pooled(label: &str) -> (NodeHost, Hash384, std::path::PathBuf) {
+pub(super) fn pooled(label: &str) -> (NodeHost, Hash384, std::path::PathBuf) {
     let path = directory(label);
     let mut node = engine(&path);
     node.advance().unwrap();

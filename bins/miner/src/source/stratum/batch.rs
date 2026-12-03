@@ -1,6 +1,6 @@
 use super::{
-    JOB_MAX_AGE, JobStatus, MAX_STANDBY_WINDOW, SUBMITS_PER_SECOND, Session, Solution,
-    StandbySupport, Wire,
+    ExtensionSupport, JOB_MAX_AGE, JobStatus, MAX_STANDBY_WINDOW, SUBMITS_PER_SECOND, Session,
+    Solution, Wire,
 };
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ pub(super) struct BatchCollection {
 impl Session<'_> {
     pub(super) fn start_batch(&mut self, solution: &Solution) {
         if !self.standby_batch
-            || self.standby_support != StandbySupport::Enabled
+            || self.standby_support != ExtensionSupport::Enabled
             || self.batch.is_some()
             || !self.promoted.is_empty()
             || !self.held.is_empty()
@@ -28,6 +28,7 @@ impl Session<'_> {
             job.serial == solution.serial
                 && job.id == solution.job_id
                 && job.single_block
+                && job.burst_remaining.is_none()
                 && job.status == JobStatus::Active
         }) else {
             return;
@@ -59,7 +60,7 @@ impl Session<'_> {
 
     pub(super) fn resume_batch(&mut self, head: u64) -> bool {
         if !self.standby_batch
-            || self.standby_support != StandbySupport::Enabled
+            || self.standby_support != ExtensionSupport::Enabled
             || self.batch_prefix(head, 2).len() != 2
         {
             return false;

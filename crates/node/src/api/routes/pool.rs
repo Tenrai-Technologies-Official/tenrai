@@ -46,6 +46,16 @@ pub(crate) struct TemplateRequest {
     payout: String,
     #[serde(default = "default_template_transactions")]
     max_transactions: usize,
+    #[serde(default)]
+    report_mempool_empty: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TemplateResponse {
+    #[serde(flatten)]
+    template: crate::chain::mining::WorkTemplate,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mempool_empty: bool,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +163,7 @@ pub(crate) async fn network_mining(
 pub(crate) async fn mining_template(
     State(state): State<ApiState>,
     Json(request): Json<TemplateRequest>,
-) -> Result<Json<crate::chain::mining::WorkTemplate>, Failure> {
+) -> Result<Json<TemplateResponse>, Failure> {
     state
         .node
         .require_optional_ingress()
@@ -168,6 +178,7 @@ pub(crate) async fn mining_template(
         return Err(Failure::unavailable(refusal));
     }
     let _permit = state.admit(RpcLane::Mining).await?;
+    let report_empty = request.report_mempool_empty && request.max_transactions > 0;
     state
         .with_engine_within(MINING_ENGINE_WAIT, |engine| {
             let network = engine.chain().rules().network();
@@ -175,7 +186,12 @@ pub(crate) async fn mining_template(
                 .map_err(|_| Failure::invalid("the payout address is not valid on this network"))?;
             engine
                 .work_template(payout.lock(), request.max_transactions)
-                .map(Json)
+                .map(|template| {
+                    Json(TemplateResponse {
+                        template,
+                        mempool_empty: report_empty && engine.mempool().is_empty(),
+                    })
+                })
                 .map_err(|error| match error {
                     crate::chain::mining::MiningError::PayoutLock => Failure::invalid(
                         "mining payouts require a direct or threshold ML-DSA-65 address",

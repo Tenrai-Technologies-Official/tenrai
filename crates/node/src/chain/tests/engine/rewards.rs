@@ -18,8 +18,8 @@ fn several_blocks_from_one_miner_each_get_their_own_reward() {
     let mut engine = engine(&path);
     engine.advance().unwrap();
 
-    let first = mine_to(&mut engine, 2, [7; 40], 0);
-    let second = mine_to(&mut engine, 2, [7; 40], 1);
+    let (first, first_nonce) = mine_from(&mut engine, 2, [7; 40], 0, 0);
+    let (second, _) = mine_from(&mut engine, 2, [7; 40], 0, first_nonce + 1);
     let third = mine_to(&mut engine, 2, [7; 40], 2);
     assert_eq!(engine.pool().len(), 3, "three distinct blocks");
     assert_ne!(first, second);

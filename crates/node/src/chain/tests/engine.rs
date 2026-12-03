@@ -193,13 +193,22 @@ pub(crate) fn mine(engine: &mut CutEngine, registration_height: u64) -> Hash384 
     mine_to(engine, registration_height, [7; 40], 0)
 }
 
-/// Skips the first `skip` valid nonces, so one anchor can yield several distinct blocks.
 pub(crate) fn mine_to(
     engine: &mut CutEngine,
     registration_height: u64,
     reward: [u8; 40],
-    skip: u32,
+    extranonce: u32,
 ) -> Hash384 {
+    mine_from(engine, registration_height, reward, extranonce, 0).0
+}
+
+fn mine_from(
+    engine: &mut CutEngine,
+    registration_height: u64,
+    reward: [u8; 40],
+    extranonce: u32,
+    first_nonce: u32,
+) -> (Hash384, u32) {
     let rules = engine
         .chain()
         .rules()
@@ -215,7 +224,7 @@ pub(crate) fn mine_to(
     let payload_length = u32::try_from(body.encode().len()).unwrap();
     let payload_mass = rules.work_mass().payload_mass(&body).unwrap();
 
-    for nonce in 0_u32..4_096 {
+    for nonce in first_nonce..first_nonce + 4_096 {
         let mut nonce_bytes = [0_u8; 32];
         nonce_bytes[..4].copy_from_slice(&nonce.to_be_bytes());
         let header = WorkHeader::new(
@@ -229,7 +238,7 @@ pub(crate) fn mine_to(
             nonce_bytes,
             tag_extranonce(
                 TEST_MINER_TAG,
-                skip.to_be_bytes().repeat(8).try_into().unwrap(),
+                extranonce.to_be_bytes().repeat(8).try_into().unwrap(),
             )
             .unwrap(),
         )
@@ -239,7 +248,7 @@ pub(crate) fn mine_to(
             .pool_mut()
             .admit_raw_at(registration_height, header, body.clone())
         {
-            Ok(_) => return block_id,
+            Ok(_) => return (block_id, nonce),
             Err(WorkPoolError::Registration(_)) => continue,
             Err(error) => panic!("work admission failed: {error}"),
         }

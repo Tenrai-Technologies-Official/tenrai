@@ -18,6 +18,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) enum Event {
     Standard(ClientEvent),
     Standby(StandbyNotice),
+    EmptyBurst(JobNotice),
 }
 
 #[derive(Deserialize)]
@@ -34,12 +35,25 @@ struct StandbyFrame {
     params: StandbyNotice,
 }
 
-fn parse_v1(line: &str) -> Result<Event> {
+pub(super) fn parse_v1(line: &str) -> Result<Event> {
     let message = ServerMessage::parse(line)?;
     if matches!(&message, ServerMessage::Other(method) if method == "mining.standby")
         && let Ok(frame) = serde_json::from_str::<StandbyFrame>(line)
     {
         return Ok(Event::Standby(frame.params));
+    }
+    if let ServerMessage::Notify(notice) = message {
+        if notice.single_block
+            && serde_json::from_str::<Value>(line)?
+                .pointer("/params/block_quota")
+                .and_then(Value::as_u64)
+                == Some(2)
+        {
+            return Ok(Event::EmptyBurst(notice));
+        }
+        return Ok(Event::Standard(ClientEvent::Message(
+            ServerMessage::Notify(notice),
+        )));
     }
     Ok(Event::Standard(ClientEvent::Message(message)))
 }
@@ -90,6 +104,11 @@ where
             json!([])
         };
         self.extension(id, "mining.enable_standby", params).await
+    }
+
+    pub(super) async fn enable_empty_burst(&mut self, id: u64) -> Result<()> {
+        self.extension(id, "mining.enable_empty_burst", json!([]))
+            .await
     }
 
     pub(super) async fn submit_batch(&mut self, submissions: Vec<ClientMessage>) -> Result<()> {

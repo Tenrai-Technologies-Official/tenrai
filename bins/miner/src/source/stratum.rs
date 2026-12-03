@@ -33,8 +33,8 @@ use tenrai_primitives::{
     params::mining::{JOB_MAX_AGE, SESSION_JOBS, WAIT_REMINDER},
 };
 use tenrai_traidag::{
-    Network, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WORK_HEADER_BYTES, WorkHeader,
-    require_mainnet_chain_anchor,
+    Network, PAYLOAD_COLLECTION_DOMAIN, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WORK_HEADER_BYTES,
+    WorkHeader, collection_root, require_mainnet_chain_anchor,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -57,6 +57,7 @@ const TCP_KEEPALIVE_PROBES: u32 = 3;
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const ENABLE_STANDBY_ID: u64 = 3;
+const ENABLE_EMPTY_BURST_ID: u64 = 4;
 const MAX_STANDBY_WINDOW: usize = 6;
 const MAX_STANDBY_FINDS: usize = 64;
 const MAX_PENDING: usize = 1_024;
@@ -80,8 +81,8 @@ struct Recent {
     serial: u64,
     height: u64,
     received: Instant,
-    /// The server retires this job after its first block.
     single_block: bool,
+    burst_remaining: Option<u8>,
     status: JobStatus,
     notice: Option<JobNotice>,
 }
@@ -110,7 +111,7 @@ enum JobStatus {
 }
 
 #[derive(PartialEq, Eq)]
-enum StandbySupport {
+enum ExtensionSupport {
     Disabled,
     Offered,
     Requested,
@@ -148,7 +149,9 @@ struct Session<'a> {
     pool_address: Option<String>,
     notice: Option<JobNotice>,
     authorized: bool,
-    standby_support: StandbySupport,
+    empty_burst: ExtensionSupport,
+    burst_offered_for_job: bool,
+    standby_support: ExtensionSupport,
     standby_window: usize,
     standby_batch: bool,
     batch: Option<BatchCollection>,
@@ -325,7 +328,9 @@ async fn connect(
         pool_address: None,
         notice: None,
         authorized: false,
-        standby_support: StandbySupport::Disabled,
+        empty_burst: ExtensionSupport::Disabled,
+        burst_offered_for_job: false,
+        standby_support: ExtensionSupport::Disabled,
         standby_window: 1,
         standby_batch: false,
         batch: None,
@@ -335,7 +340,7 @@ async fn connect(
         recent: VecDeque::new(),
         pending: BTreeMap::new(),
         sent: VecDeque::new(),
-        next_id: ENABLE_STANDBY_ID + 1,
+        next_id: ENABLE_EMPTY_BURST_ID + 1,
         job_at: None,
         idle_since: None,
     };
@@ -463,11 +468,22 @@ impl Session<'_> {
                                 return Ok(());
                             }
                             self.flush_confirmed(&mut wire, true).await?;
-                            if self.authorized && self.standby_support == StandbySupport::Offered {
+                            if self.authorized && self.standby_support == ExtensionSupport::Offered {
                                 self.standby_batch &= !once;
                                 wire.enable_standby(ENABLE_STANDBY_ID, self.standby_window, self.standby_batch).await?;
-                                self.standby_support = StandbySupport::Requested;
+                                self.standby_support = ExtensionSupport::Requested;
                             }
+                            if !once && self.authorized && self.empty_burst == ExtensionSupport::Offered {
+                                wire.enable_empty_burst(ENABLE_EMPTY_BURST_ID).await?;
+                                self.empty_burst = ExtensionSupport::Requested;
+                            }
+                        }
+                        Event::EmptyBurst(notice) => {
+                            if self.batch.is_some() {
+                                self.flush_batch(&mut wire, false).await?;
+                            }
+                            self.handle_notice(notice, self.empty_burst == ExtensionSupport::Enabled).await?;
+                            self.flush_confirmed(&mut wire, true).await?;
                         }
                         Event::Standard(ClientEvent::Reconnect { host, port }) => {
                             return Err(Reconnect { host, port }.into());
@@ -508,6 +524,9 @@ impl Session<'_> {
                     bail!("{} banned this rig: {message}", self.pool.url)
                 }
                 (Some(SUBSCRIBE_ID), Ok(result)) => {
+                    let burst_offered = self.prefix.is_none()
+                        && self.pool.protocol == Protocol::V1
+                        && result.get("empty_burst_v1") == Some(&Value::Bool(true));
                     let standby_offered = self.prefix.is_none()
                         && self.pool.protocol == Protocol::V1
                         && result.get("standby_v1") == Some(&Value::Bool(true));
@@ -566,10 +585,13 @@ impl Session<'_> {
                     self.pool_address = result.pool_address;
                     self.chain_id = Some(chain_id);
                     self.prefix = Some(prefix);
+                    if burst_offered {
+                        self.empty_burst = ExtensionSupport::Offered;
+                    }
                     if standby_offered {
                         self.standby_window = standby_window;
                         self.standby_batch = standby_batch;
-                        self.standby_support = StandbySupport::Offered;
+                        self.standby_support = ExtensionSupport::Offered;
                     }
                     let protocol = self.pool.protocol.name();
                     self.shared.stats.link(|link| {
@@ -596,12 +618,21 @@ impl Session<'_> {
                 (Some(SUBSCRIBE_ID | AUTHORIZE_ID), Err((_, message))) => {
                     bail!("refused: {message}")
                 }
-                (Some(ENABLE_STANDBY_ID), outcome) => {
-                    if self.standby_support == StandbySupport::Requested {
-                        self.standby_support = if outcome == Ok(Value::Bool(true)) {
-                            StandbySupport::Enabled
+                (Some(ENABLE_EMPTY_BURST_ID), outcome) => {
+                    if self.empty_burst == ExtensionSupport::Requested {
+                        self.empty_burst = if outcome == Ok(Value::Bool(true)) {
+                            ExtensionSupport::Enabled
                         } else {
-                            StandbySupport::Disabled
+                            ExtensionSupport::Disabled
+                        };
+                    }
+                }
+                (Some(ENABLE_STANDBY_ID), outcome) => {
+                    if self.standby_support == ExtensionSupport::Requested {
+                        self.standby_support = if outcome == Ok(Value::Bool(true)) {
+                            ExtensionSupport::Enabled
+                        } else {
+                            ExtensionSupport::Disabled
                         };
                     }
                 }
@@ -615,28 +646,29 @@ impl Session<'_> {
                     format_difficulty(&difficulty_of(&target))
                 );
             }
-            ServerMessage::Notify(notice) => {
-                if self.standby_support == StandbySupport::Enabled
-                    && let Some(job) = self.recent.iter().rev().find(|job| {
-                        job.notice.as_ref() == Some(&notice)
-                            && (matches!(
-                                job.status,
-                                JobStatus::QueuedBlock | JobStatus::Submitted(_)
-                            ) || self.shared.work.is_current_serial(job.serial))
-                    })
-                {
-                    self.promoted.retain(|pending| pending.serial != job.serial);
-                    return Ok(false);
-                }
-                self.revoke_standby();
-                self.notice = Some(notice);
-                self.publish().await?;
-            }
+            ServerMessage::Notify(notice) => self.handle_notice(notice, false).await?,
             ServerMessage::Other(method) => {
                 tracing::debug!("{} sent {method}, which this miner ignores", self.pool.url);
             }
         }
         Ok(false)
+    }
+
+    async fn handle_notice(&mut self, notice: JobNotice, burst: bool) -> Result<()> {
+        if let Some(job) = self.recent.iter().rev().find(|job| {
+            job.notice.as_ref() == Some(&notice)
+                && (job.burst_remaining.is_some()
+                    || self.standby_support == ExtensionSupport::Enabled
+                        && (matches!(job.status, JobStatus::QueuedBlock | JobStatus::Submitted(_))
+                            || self.shared.work.is_current_serial(job.serial)))
+        }) {
+            self.promoted.retain(|pending| pending.serial != job.serial);
+            return Ok(());
+        }
+        self.revoke_standby();
+        self.burst_offered_for_job = burst;
+        self.notice = Some(notice);
+        self.publish().await
     }
 
     fn settle(&mut self, id: u64, outcome: Result<Value, (i64, String)>) -> bool {
@@ -782,11 +814,20 @@ impl Session<'_> {
             prefix,
             tenq,
         );
-        self.install_job(notice, job, Instant::now());
+        let burst = std::mem::take(&mut self.burst_offered_for_job)
+            && header.payload_root()
+                == collection_root(PAYLOAD_COLLECTION_DOMAIN, &[]).expect("empty payload root");
+        self.install_job(notice, job, Instant::now(), burst);
         Ok(())
     }
 
-    fn install_job(&mut self, notice: JobNotice, mut job: Job, received: Instant) -> u64 {
+    fn install_job(
+        &mut self,
+        notice: JobNotice,
+        mut job: Job,
+        received: Instant,
+        burst: bool,
+    ) -> u64 {
         tracing::debug!(
             "job {} at height {}, share difficulty {}",
             short(&job.id),
@@ -814,6 +855,7 @@ impl Session<'_> {
             height: notice.registration_height - 1,
             received,
             single_block: notice.single_block,
+            burst_remaining: burst.then_some(1),
             status: JobStatus::Active,
             notice: Some(notice.clone()),
         });
@@ -861,7 +903,7 @@ impl Session<'_> {
             batchable,
         }: StandbyNotice,
     ) {
-        if self.standby_support != StandbySupport::Enabled
+        if self.standby_support != ExtensionSupport::Enabled
             || self.standby.len() >= self.standby_window
             || self.job_at.is_none_or(|at| at.elapsed() >= JOB_MAX_AGE)
         {
@@ -1091,7 +1133,7 @@ impl Session<'_> {
             self.standby.clear();
             return;
         }
-        let serial = self.install_job(standby.notice, standby.work, standby.received);
+        let serial = self.install_job(standby.notice, standby.work, standby.received, false);
         self.promoted.push_back(PromotedJob {
             predecessor,
             serial,
@@ -1114,16 +1156,20 @@ impl Session<'_> {
         self.prune_sent(now);
         let job = self
             .recent
-            .iter()
+            .iter_mut()
             .find(|job| job.id == solution.job_id && job.serial == solution.serial)?;
-        if job.status != JobStatus::Active {
+        if job.status != JobStatus::Active
+            || (job.burst_remaining.is_some()
+                && (!self.shared.work.is_current_serial(job.serial)
+                    || job.received.elapsed() >= JOB_MAX_AGE))
+        {
             tracing::debug!("a find of spent job {} stays here", short(&job.id));
             return None;
         }
         let (height, serial, single_block) = (job.height, job.serial, job.single_block);
         if !solution.block
             && self.standby_batch
-            && self.standby_support == StandbySupport::Enabled
+            && self.standby_support == ExtensionSupport::Enabled
             && self.pending.len() >= MAX_PENDING_WITH_SHARES
         {
             dropped(0, 1);
@@ -1149,10 +1195,13 @@ impl Session<'_> {
         let id = self.next_id;
         self.next_id += 1;
         if solution.block && single_block {
-            if let Some(job) = self.recent.iter_mut().find(|job| job.serial == serial) {
-                job.status = JobStatus::Submitted(id);
+            match &mut job.burst_remaining {
+                Some(remaining) if *remaining > 0 => *remaining -= 1,
+                _ => {
+                    job.status = JobStatus::Submitted(id);
+                    self.shared.work.consume_current(serial);
+                }
             }
-            self.shared.work.consume_current(serial);
         }
         if self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
