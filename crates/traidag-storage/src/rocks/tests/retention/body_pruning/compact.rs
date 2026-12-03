@@ -1,6 +1,6 @@
 use super::*;
-use crate::RetainedWork;
 use crate::rocks::compact_history::{COMPACT_HISTORY_FLOOR_KEY, CompactHistoryError};
+use crate::{RetainedWork, StoreError};
 use std::collections::BTreeSet;
 use tenrai_primitives::SpendLock;
 use tenrai_traidag::{CutCandidate, ParentSet, RuleSchedule, WorkBody, WorkHeader};
@@ -299,43 +299,78 @@ fn a_legacy_body_floor_is_persisted_before_canonical_history_moves() {
 fn recent_executed_and_queued_work_stay_but_abandoned_work_is_reclaimed() {
     let path = test_directory("compact-retire-work-lifecycle");
     let (store, genesis, _, _) = prepared_pruning_store(&path);
+    let recent = canonical_work(&store, 1);
+    let queued = canonical_work(&store, 2);
+    let at_boundary = canonical_work(&store, 3);
+    let abandoned = canonical_work(&store, 4);
+    let mut batch = WriteBatch::default();
+    store
+        .stage_work_execution_index(&mut batch, 95, &[recent, queued])
+        .unwrap();
+    store
+        .stage_work_execution_index(&mut batch, 80, &[at_boundary])
+        .unwrap();
+    store.write_sync(batch).unwrap();
+
+    let mut batch = WriteBatch::default();
+    store
+        .stage_retired_registered_work(
+            &mut batch,
+            &[abandoned, recent, at_boundary, queued],
+            80,
+            &BTreeSet::from([queued]),
+        )
+        .unwrap();
+    store.write_sync(batch).unwrap();
+
+    assert!(has_body(&store, recent));
+    assert!(!has_body(&store, at_boundary));
+    assert_eq!(store.work_execution_height(at_boundary).unwrap(), None);
+    assert!(!has_body(&store, abandoned));
+    assert!(store.retained_work(rules(), abandoned).unwrap().is_none());
+
+    let mut batch = WriteBatch::default();
+    store
+        .stage_retired_registered_work(&mut batch, &[recent, queued], 99, &BTreeSet::from([queued]))
+        .unwrap();
+    store.write_sync(batch).unwrap();
+    assert!(has_body(&store, queued));
+    assert!(!has_body(&store, recent));
+    assert_eq!(store.work_execution_height(recent).unwrap(), None);
+    assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn retirement_checks_the_execution_index_of_unqueued_work() {
+    use crate::rocks::compact_history::work_execution_key;
+
+    let path = test_directory("compact-retire-work-corrupt-index");
+    let (store, _, _, _) = prepared_pruning_store(&path);
     let id = canonical_work(&store, 1);
     let mut batch = WriteBatch::default();
     store
-        .stage_work_execution_index(&mut batch, 95, &[id])
+        .put_value(
+            &mut batch,
+            schema::CF_WORK_FINALITY,
+            &work_execution_key(id),
+            &[1],
+        )
         .unwrap();
     store.write_sync(batch).unwrap();
+
     let mut batch = WriteBatch::default();
     store
-        .stage_retired_registered_work(&mut batch, id, 80, &BTreeSet::new())
+        .stage_retired_registered_work(&mut batch, &[id], 99, &BTreeSet::from([id]))
         .unwrap();
-    store.write_sync(batch).unwrap();
-    assert!(
-        has_body(&store, id),
-        "recent paid work needs no live BlockStatus record"
-    );
-    let mut batch = WriteBatch::default();
-    store
-        .stage_retired_registered_work(&mut batch, id, 99, &BTreeSet::from([id]))
-        .unwrap();
-    store.write_sync(batch).unwrap();
-    assert!(has_body(&store, id), "queued work remains protected");
-    let mut batch = WriteBatch::default();
-    store
-        .stage_retired_registered_work(&mut batch, id, 99, &BTreeSet::new())
-        .unwrap();
-    store.write_sync(batch).unwrap();
-    assert!(!has_body(&store, id));
-    assert_eq!(store.work_execution_height(id).unwrap(), None);
-    let abandoned = canonical_work(&store, 2);
-    let mut batch = WriteBatch::default();
-    store
-        .stage_retired_registered_work(&mut batch, abandoned, 99, &BTreeSet::new())
-        .unwrap();
-    store.write_sync(batch).unwrap();
-    assert!(!has_body(&store, abandoned));
-    assert!(store.retained_work(rules(), abandoned).unwrap().is_none());
-    assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+    assert!(batch.is_empty());
+    assert!(matches!(
+        store.stage_retired_registered_work(&mut batch, &[id], 99, &BTreeSet::new()),
+        Err(StoreError::Corrupt)
+    ));
+    assert!(batch.is_empty());
+    assert!(has_body(&store, id));
     drop(store);
     remove_test_directory(path);
 }

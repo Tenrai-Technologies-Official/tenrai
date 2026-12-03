@@ -397,9 +397,7 @@ impl TraiDagStore {
         if let (Some(state), Some(next)) = (state, next) {
             self.stage_values_left_behind(batch, last_gone, state, next, kept_states)?;
         }
-        for block_id in registered {
-            self.stage_retired_registered_work(batch, block_id, last_gone, queued)?;
-        }
+        self.stage_retired_registered_work(batch, &registered, last_gone, queued)?;
         for block_id in executed {
             batch.delete_cf(&self.cf(schema::CF_WORK_HEADER)?, block_id.as_bytes());
             batch.delete_cf(&self.cf(schema::CF_WORK_BODY)?, block_id.as_bytes());

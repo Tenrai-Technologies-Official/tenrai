@@ -184,11 +184,9 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
             let last_gone = ((bucket - query_buckets + 1) * per_bucket / 256) as u64;
             for chunk in buckets[bucket - query_buckets].chunks(128) {
                 let mut batch = WriteBatch::default();
-                for id in chunk {
-                    store
-                        .stage_retired_registered_work(&mut batch, *id, last_gone, &BTreeSet::new())
-                        .unwrap();
-                }
+                store
+                    .stage_retired_registered_work(&mut batch, chunk, last_gone, &BTreeSet::new())
+                    .unwrap();
                 store.write_sync(batch).unwrap();
             }
         }

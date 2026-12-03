@@ -17,23 +17,25 @@ pub(in crate::rocks) fn work_execution_key_is_reserved(key: &[u8]) -> bool {
     key.starts_with(WORK_EXECUTION_PREFIX)
 }
 
+fn decode_work_execution_height(bytes: &[u8]) -> Result<u64, StoreError> {
+    let [1, height @ ..] = bytes else {
+        return Err(StoreError::Corrupt);
+    };
+    let height = u64::from_be_bytes(height.try_into().map_err(|_| StoreError::Corrupt)?);
+    if height == 0 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(height)
+}
+
 impl TraiDagStore {
     pub(in crate::rocks) fn work_execution_height(
         &self,
         id: Hash384,
     ) -> Result<Option<u64>, StoreError> {
         self.get_value(schema::CF_WORK_FINALITY, &work_execution_key(id))?
-            .map(|bytes| {
-                if bytes.len() != WORK_EXECUTION_INDEX_VALUE_BYTES || bytes[0] != 1 {
-                    return Err(StoreError::Corrupt);
-                }
-                let height =
-                    u64::from_be_bytes(bytes[1..].try_into().map_err(|_| StoreError::Corrupt)?);
-                if height == 0 {
-                    return Err(StoreError::Corrupt);
-                }
-                Ok(height)
-            })
+            .as_deref()
+            .map(decode_work_execution_height)
             .transpose()
     }
 
@@ -167,25 +169,36 @@ impl TraiDagStore {
     pub(in crate::rocks) fn stage_retired_registered_work(
         &self,
         batch: &mut WriteBatch,
-        id: Hash384,
+        ids: &[Hash384],
         last_gone: u64,
         queued: &std::collections::BTreeSet<Hash384>,
     ) -> Result<(), StoreError> {
-        if queued.contains(&id)
-            || self
-                .work_execution_height(id)?
+        let ids: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !queued.contains(id))
+            .collect();
+        let keys: Vec<_> = ids.iter().copied().map(work_execution_key).collect();
+        let key_refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+        let heights = self.get_values(schema::CF_WORK_FINALITY, &key_refs)?;
+        for ((id, key), height) in ids.into_iter().zip(keys).zip(heights) {
+            if height
+                .as_deref()
+                .map(decode_work_execution_height)
+                .transpose()?
                 .is_some_and(|height| height > last_gone)
-        {
-            return Ok(());
+            {
+                continue;
+            }
+            for column in [
+                schema::CF_WORK_HEADER,
+                schema::CF_WORK_BODY,
+                schema::CF_COMPACT_WORK,
+            ] {
+                batch.delete_cf(&self.cf(column)?, id.as_bytes());
+            }
+            batch.delete_cf(&self.cf(schema::CF_WORK_FINALITY)?, key);
         }
-        for column in [
-            schema::CF_WORK_HEADER,
-            schema::CF_WORK_BODY,
-            schema::CF_COMPACT_WORK,
-        ] {
-            batch.delete_cf(&self.cf(column)?, id.as_bytes());
-        }
-        batch.delete_cf(&self.cf(schema::CF_WORK_FINALITY)?, work_execution_key(id));
         Ok(())
     }
 }
