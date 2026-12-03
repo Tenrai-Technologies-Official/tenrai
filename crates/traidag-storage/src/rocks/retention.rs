@@ -10,7 +10,7 @@ use crate::{
     SnapshotAnchor,
 };
 use rocksdb::WriteBatch;
-use std::sync::TryLockError;
+use std::sync::{MutexGuard, TryLockError};
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_traidag::{
     DecodedFinalizedHeadRecord, GenesisDescriptor, MAX_STATE_SNAPSHOT_MANIFEST_BYTES, RuleSchedule,
@@ -190,6 +190,17 @@ impl RetentionSnapshotActivation {
 }
 
 impl TraiDagStore {
+    pub(super) fn try_history_retirement_lock(&self) -> Result<Option<MutexGuard<'_, ()>>, ()> {
+        if self.cut_store_busy() {
+            return Ok(None);
+        }
+        match self.install_lock.try_lock() {
+            Ok(guard) if !self.cut_store_busy() => Ok(Some(guard)),
+            Ok(_) | Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(()),
+        }
+    }
+
     /// Pins a sealed local snapshot before selecting its body-retention boundary.
     pub fn activate_retention_snapshot(
         &self,

@@ -255,11 +255,12 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         prepared: PreparedAvailabilityRetirement,
     ) -> Result<AvailabilityHistoryRetirementApply, AvailabilityHistoryRetirementError> {
-        self.step_aside_for_cuts();
-        let guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?;
+        let Some(guard) = self
+            .try_history_retirement_lock()
+            .map_err(|_| AvailabilityHistoryRetirementError::LockPoisoned)?
+        else {
+            return Ok(AvailabilityHistoryRetirementApply::no_progress(true));
+        };
         let started = Instant::now();
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
         let (body_floor, retired_floor) = self.availability_retirement_floors(&metadata)?;

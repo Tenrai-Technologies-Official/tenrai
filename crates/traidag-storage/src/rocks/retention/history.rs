@@ -148,10 +148,12 @@ impl TraiDagStore {
             return Ok(Deferred);
         }
         let (heights, keep_from) = {
-            let _guard = self
-                .install_lock
-                .lock()
-                .map_err(|_| HistoryRetirementError::LockPoisoned)?;
+            let Some(_guard) = self
+                .try_history_retirement_lock()
+                .map_err(|_| HistoryRetirementError::LockPoisoned)?
+            else {
+                return Ok(Deferred);
+            };
             if self.read_body_pruning_cursor()?.is_some() {
                 return Ok(Pending);
             }
@@ -212,11 +214,12 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(Deferred);
         }
-        let asked = Instant::now();
-        let guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| HistoryRetirementError::LockPoisoned)?;
+        let Some(guard) = self
+            .try_history_retirement_lock()
+            .map_err(|_| HistoryRetirementError::LockPoisoned)?
+        else {
+            return Ok(Deferred);
+        };
         let started = Instant::now();
         let kept_states = self.states_at(&kept)?;
         let mut held = self.read_history_retirement_held()?;
@@ -252,7 +255,6 @@ impl TraiDagStore {
             tracing::warn!(
                 next,
                 cut_records,
-                lock_wait_ms = started.duration_since(asked).as_millis(),
                 prepare_ms = prepare.as_millis(),
                 write_ms = elapsed.saturating_sub(prepare).as_millis(),
                 "finalized history retirement batch was slow"
