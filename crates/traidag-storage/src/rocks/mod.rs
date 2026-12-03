@@ -215,7 +215,7 @@ use rocksdb::{DB, WriteBatch, WriteOptions};
 mod open;
 pub use open::*;
 mod reads;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use reads::DurabilityTestHook;
 
 /// Durable writes slower than this show up in the debug log.
@@ -395,7 +395,7 @@ mod install_lock_capability {
 
 pub(crate) use install_lock_capability::StoreInstallLockGuard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static DURABILITY_TEST_HOOK: std::cell::RefCell<Option<DurabilityTestHook>> = const {
         std::cell::RefCell::new(None)

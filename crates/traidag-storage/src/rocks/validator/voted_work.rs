@@ -94,6 +94,12 @@ pub enum VotedWorkError {
     ClosedHeight,
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static VOTED_WORK_SYNC_TEST_HOOK: std::cell::RefCell<Option<super::DurabilityTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Work this validator voted available for. An availability certificate tells the committee
 /// that a quorum holds the work, so it has to outlive a restart of that quorum; it is kept
 /// until the cut of its height is installed.
@@ -396,6 +402,10 @@ impl TraiDagStore {
             CLOSED_THROUGH_KEY,
             height.max(closed_through).to_be_bytes(),
         );
+        #[cfg(feature = "test-support")]
+        if let Some(before) = VOTED_WORK_SYNC_TEST_HOOK.with(|hook| hook.take()) {
+            super::DURABILITY_TEST_HOOK.with(|hook| assert!(hook.replace(Some(before)).is_none()));
+        }
         self.write_sync(batch)?;
         if up_to <= height {
             let _ = self.voted_work_up_to.compare_exchange(
@@ -406,6 +416,15 @@ impl TraiDagStore {
             );
         }
         Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn before_voted_work_sync_for_test(
+        hook: impl FnOnce() -> Result<(), StoreError> + 'static,
+    ) {
+        VOTED_WORK_SYNC_TEST_HOOK
+            .with(|slot| assert!(slot.replace(Some(Box::new(hook))).is_none()));
     }
 
     /// Keeps only what votes at `height` kept, as after a restart or a snapshot install.

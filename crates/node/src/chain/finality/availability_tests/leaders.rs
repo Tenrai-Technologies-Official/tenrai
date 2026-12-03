@@ -104,6 +104,92 @@ fn voted_work_lets_a_restarted_committee_finish_its_height() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[test]
+fn voted_work_sync_leaves_the_engine_free_and_failure_keeps_the_cut() {
+    use std::{cell::Cell, rc::Rc};
+    use tenrai_traidag_storage::{StoreError, TraiDagStore, VotedWorkError};
+
+    let path = directory("availability-voted-work-sync-failure");
+    let mut engine = test_engine(&path);
+    advance_with_receipt(&mut engine);
+    let height = engine.chain().finalized_head().unwrap().height() + 1;
+    let block_id = mine(&mut engine, height);
+    let (shared, mut finality) = finality_over(engine);
+    let mut availability = AvailabilityActor::new();
+    drive_step(&mut availability, &mut finality).unwrap();
+    assert_eq!(
+        finality.drive_with_finality(false).unwrap(),
+        FinalityProgress::Pending
+    );
+
+    let chain = finality.chain().unwrap();
+    let store = chain.store().clone();
+    let limits = chain.rules().at(height).execution_rules().work_body();
+    let (header, body) = store
+        .voted_work_at(height, block_id, limits)
+        .unwrap()
+        .unwrap();
+    store
+        .record_voted_work(height + 1, [(&header, &body)])
+        .unwrap();
+    let reached_sync = Rc::new(Cell::new(false));
+    let reached = Rc::clone(&reached_sync);
+    let during_cleanup = Arc::clone(&shared);
+    TraiDagStore::before_voted_work_sync_for_test(move || {
+        reached.set(true);
+        assert!(during_cleanup.try_write().is_ok());
+        let installed = chain.try_finalized_head().unwrap();
+        assert_eq!(installed.height(), height);
+        assert!(
+            chain
+                .store()
+                .voted_work_at(height, block_id, limits)
+                .unwrap()
+                .is_some()
+        );
+        Err(StoreError::Io(std::io::Error::other(
+            "voted work sync failed",
+        )))
+    });
+
+    let FinalityProgress::Finalized(head) = finality.drive().unwrap() else {
+        panic!("a failed custody sync must leave the certified cut finalized");
+    };
+    assert!(reached_sync.get());
+    assert_eq!(head.height(), height);
+    assert_eq!(finality.position().0, height + 1);
+    assert!(
+        store
+            .voted_work_at(height, block_id, limits)
+            .unwrap()
+            .is_some()
+    );
+    drop((store, finality, shared, availability));
+
+    let reopened = test_engine(&path);
+    assert_eq!(reopened.chain().finalized_head().unwrap(), head);
+    let store = reopened.chain().store();
+    assert!(
+        store
+            .voted_work_at(height, block_id, limits)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .voted_work_at(height + 1, block_id, limits)
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        store.record_voted_work(height, [(&header, &body)]),
+        Err(VotedWorkError::ClosedHeight)
+    ));
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 /// The whole committee stops after its votes on a cut that runs a private registration; the
 /// registration lived only in the private pool until the votes kept it.
 #[test]

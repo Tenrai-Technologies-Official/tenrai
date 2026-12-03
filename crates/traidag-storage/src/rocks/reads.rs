@@ -430,17 +430,17 @@ impl TraiDagStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) type DurabilityTestHook = Box<dyn FnOnce() -> Result<(), StoreError>>;
 
 /// The failing sync a test asked for; outside tests every sync goes ahead.
 fn durability_test_hook() -> Result<(), StoreError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     run_durability_test_hook()?;
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn run_durability_test_hook() -> Result<(), StoreError> {
     let hook = DURABILITY_TEST_HOOK.with(|cell| cell.borrow_mut().take());
     match hook {

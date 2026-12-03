@@ -495,6 +495,7 @@ impl FinalityActor {
         chain.store().record_certified_outbound(body, outbound)?;
         steps.done("journal");
 
+        let mut retire_through = None;
         let install = {
             let (at, asked) = (std::panic::Location::caller(), std::time::Instant::now());
             let mut engine = self
@@ -502,11 +503,18 @@ impl FinalityActor {
                 .write_first()
                 .map_err(|_| FinalityError::LockPoisoned)?;
             let granted = std::time::Instant::now();
-            let install = engine.install_candidate(candidate);
+            let install = engine
+                .install_candidate_before_voted_work_retirement(candidate, &mut retire_through);
             drop(engine);
             super::super::engine::note_engine_lock(at, asked, granted);
             install
         };
+        steps.done("install");
+        // The cut may be durable even if updating the local pool failed.
+        if let Some(height) = retire_through {
+            CutEngine::retire_voted_work(chain.store(), height);
+        }
+        steps.done("voted_work");
         let outcome = match install {
             Ok(outcome) => outcome,
             Err(CutEngineError::HeadMoved) => {
@@ -517,7 +525,6 @@ impl FinalityActor {
         };
         let head = outcome.head;
         self.installed_cut = Some(outcome.payload.announcement());
-        steps.done("install");
         if let Some(retain_from) = head.height().checked_add(1)
             && let Err(error) = chain
                 .store()

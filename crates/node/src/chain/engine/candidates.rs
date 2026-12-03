@@ -141,6 +141,20 @@ impl CutEngine {
         self.commit_install(candidate)
     }
 
+    pub(in crate::chain) fn install_candidate_before_voted_work_retirement(
+        &mut self,
+        candidate: PreparedCut,
+        retire_through: &mut Option<u64>,
+    ) -> Result<CutOutcome, CutEngineError> {
+        self.commit_install_with(candidate, |_, height| *retire_through = Some(height))
+    }
+
+    pub(in crate::chain) fn retire_voted_work(store: &TraiDagStore, height: u64) {
+        if let Err(error) = store.prune_voted_work(height) {
+            tracing::warn!(height, %error, "work kept for earlier availability votes stays until the next start");
+        }
+    }
+
     /// Computes the next finalized cut.
     pub(in crate::chain) fn build_cut(
         &self,
@@ -539,6 +553,14 @@ impl CutEngine {
         &mut self,
         prepared: PreparedCut,
     ) -> Result<CutOutcome, CutEngineError> {
+        self.commit_install_with(prepared, Self::retire_voted_work)
+    }
+
+    fn commit_install_with(
+        &mut self,
+        prepared: PreparedCut,
+        retire_voted_work: impl FnOnce(&TraiDagStore, u64),
+    ) -> Result<CutOutcome, CutEngineError> {
         let started = std::time::Instant::now();
         let cpu_started = tenrai_platform::thread_cpu_time();
         let mut steps = StepClock::new(started);
@@ -605,9 +627,7 @@ impl CutEngine {
             .mark_trusted_checkpoint_installed(prepared.head)?;
         let stored = started.elapsed();
         steps.done("store");
-        if let Err(error) = self.chain.store().prune_voted_work(prepared.head.height()) {
-            tracing::warn!(%error, "work kept for earlier availability votes stays until the next start");
-        }
+        retire_voted_work(self.chain.store(), prepared.head.height());
         steps.done("voted_work");
 
         let registered_count = u32::try_from(prepared.registrations.len()).unwrap_or(u32::MAX);
