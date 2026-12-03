@@ -24,6 +24,7 @@ mod public_budget;
 mod public_receipts;
 pub(crate) use public_receipts::UnknownPublicArchiveFull;
 mod public_requests;
+pub(crate) use public_requests::PublicDeferral;
 
 mod recovery;
 mod request_index;

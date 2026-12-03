@@ -1,6 +1,29 @@
 //! Scoped immutable request IDs recover either exact active originals or thin closed summaries.
 use super::*;
 use tenrai_wallet::Sent;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PublicDeferral {
+    CompoundNeeded,
+    NodeSync,
+    CoinIndexBehind,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PreflightDeferral {
+    archive: String,
+    account: u32,
+    request_id: String,
+    fingerprint: String,
+    reason: PublicDeferral,
+}
+
+fn deferral_key(fence_key: &str) -> String {
+    digest(b"TRAI/WALLET/PUBLIC-PREFLIGHT-KEY", fence_key.as_bytes())
+}
+
 impl Journal<'_> {
     fn validate_stored_public_fence(
         &self,
@@ -125,6 +148,90 @@ impl Journal<'_> {
             Ok((Some(self.read_public_records(db, meta, &fence)?), None))
         })
     }
+    pub(crate) fn defer_public_request(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        reason: PublicDeferral,
+    ) -> Result<()> {
+        let fence_key = request_key(self.account, id)?;
+        let key = deferral_key(&fence_key);
+        self.aux(&key, &[], &[], |db, meta, previous| {
+            ensure!(
+                self.unsigned_public_fence(db, meta, &fence_key, id, fingerprint)?,
+                "the payment no longer has an unsigned request fence"
+            );
+            let record = PreflightDeferral {
+                archive: meta.id.clone(),
+                account: self.account,
+                request_id: id.into(),
+                fingerprint: fingerprint.into(),
+                reason,
+            };
+            if let Some(previous) = previous {
+                let previous = self.read_public_deferral(&previous, meta, id, fingerprint)?;
+                if previous == record {
+                    return Ok(((), None));
+                }
+            }
+            Ok(((), Some(self.seal(&record, MAX_META)?)))
+        })
+    }
+
+    pub(crate) fn public_deferral(
+        &self,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<PublicDeferral>> {
+        let fence_key = request_key(self.account, id)?;
+        self.inspect_db(|db, meta| {
+            if !self.unsigned_public_fence(db, &meta, &fence_key, id, fingerprint)? {
+                return Ok(None);
+            }
+            let key = deferral_key(&fence_key);
+            let Some(row) = request_index::lookup(db, &meta.root, &key)? else {
+                return Ok(None);
+            };
+            let sealed = request_index::row(db, &key, &row)?;
+            let record = self.read_public_deferral(&sealed, &meta, id, fingerprint)?;
+            Ok(Some(record.reason))
+        })
+    }
+
+    fn unsigned_public_fence(
+        &self,
+        db: &rusqlite::Connection,
+        meta: &Metadata,
+        key: &str,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        let Some(row) = request_index::lookup(db, &meta.root, key)? else {
+            return Ok(false);
+        };
+        let fence = self.unseal(&request_index::row(db, key, &row)?, MAX_META)?;
+        self.validate_public_fence(&fence, meta, id, fingerprint)?;
+        Ok(fence.transactions.is_empty() && fence.budget_rejection.is_none())
+    }
+
+    fn read_public_deferral(
+        &self,
+        sealed: &[u8],
+        meta: &Metadata,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<PreflightDeferral> {
+        let record: PreflightDeferral = self.unseal(sealed, MAX_META)?;
+        ensure!(
+            record.archive == meta.id
+                && record.account == self.account
+                && record.request_id == id
+                && record.fingerprint == fingerprint,
+            "public deferral does not match the authenticated request"
+        );
+        Ok(record)
+    }
+
     fn read_public_records(
         &self,
         db: &rusqlite::Connection,

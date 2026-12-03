@@ -1,7 +1,7 @@
 //! Authenticated request fences. Advisory status and the legacy receipt mirror grant no authority.
 use super::*;
 use crate::{
-    private_pending::{Journal, PublicClosedReceipt, PublicRecovery},
+    private_pending::{Journal, PublicClosedReceipt, PublicDeferral, PublicRecovery},
     transfer::PublicIntent,
 };
 impl Session {
@@ -104,6 +104,32 @@ impl Session {
             return Err(crate::journal::RequestNotArchived.into());
         }
         Ok(sends)
+    }
+    pub(crate) fn defer_public_request(&self, id: &str, reason: PublicDeferral) -> Result<()> {
+        let intent = self
+            .public_state
+            .intent
+            .as_ref()
+            .ok_or_else(|| anyhow!("bind payment intent first"))?;
+        anyhow::ensure!(
+            intent.request == id && !intent.recovery_only,
+            "only the original payment may record its deferral"
+        );
+        self.with_public_journal(|journal| {
+            journal.defer_public_request(id, &intent.fingerprint, reason)
+        })
+    }
+    pub(crate) fn recover_public_deferral(&self, id: &str) -> Result<Option<PublicDeferral>> {
+        let intent = self
+            .public_state
+            .intent
+            .as_ref()
+            .ok_or_else(|| anyhow!("bind payment intent first"))?;
+        anyhow::ensure!(
+            intent.request == id && intent.recovery_only,
+            "deferral recovery requires the original request in recovery mode"
+        );
+        self.with_public_journal(|journal| journal.public_deferral(id, &intent.fingerprint))
     }
     pub(crate) fn public_closed(&self, sent: &Sent) -> Result<Option<PublicClosedReceipt>> {
         self.with_public_account_journal(sent.account, |journal| journal.public_closed(sent))

@@ -315,6 +315,7 @@ async fn a_bound_batch_defers_only_with_opt_in_and_sends_after_sync() {
     let (port, token, _daemon) = daemon(&scratch, &fake).await;
     let status = result(port, &token, "status", json!({})).await;
     assert_eq!(status["send_many_preflight_deferral"], true);
+    assert_eq!(status["send_many_durable_preflight_deferral"], true);
 
     let mut payment = json!({
         "recipients": [{"address": recipient, "amount": "1"}],
@@ -347,7 +348,15 @@ async fn a_bound_batch_defers_only_with_opt_in_and_sends_after_sync() {
     );
     let mut recovery = payment.clone();
     recovery["recovery_only"] = json!(true);
-    for (request_id, archive_state) in [("payout-opt-in", "empty"), ("payout-absent", "missing")] {
+    assert_eq!(
+        result(port, &token, "send_many", recovery.clone()).await,
+        deferred
+    );
+    let inspected = result(port, &token, "inspect_send_many", recovery.clone()).await;
+    assert_eq!(inspected["state"], "empty");
+    assert_eq!(inspected["signed_artifacts"], 0);
+    for (request_id, archive_state) in [("payout-deferred", "empty"), ("payout-absent", "missing")]
+    {
         recovery["request_id"] = json!(request_id);
         let refused = call(port, &token, "send_many", recovery.clone()).await;
         assert_eq!(refused["error"]["code"], -32002, "{refused}");
@@ -446,7 +455,13 @@ async fn fragmented_inputs_defer_only_the_original_unsigned_request() {
     );
 
     payment["recovery_only"] = json!(true);
-    let refused = call(port, &token, "send_many", payment.clone()).await;
+    assert_eq!(
+        result(port, &token, "send_many", payment.clone()).await,
+        expected
+    );
+    let mut legacy_recovery = payment.clone();
+    legacy_recovery["allow_preflight_deferral"] = json!(false);
+    let refused = call(port, &token, "send_many", legacy_recovery).await;
     assert_eq!(refused["error"]["data"]["reason"], "request_not_archived");
     let inspected = result(port, &token, "inspect_send_many", payment).await;
     assert_eq!(inspected["state"], "empty");

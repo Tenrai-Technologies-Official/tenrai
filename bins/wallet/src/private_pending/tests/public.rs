@@ -136,6 +136,54 @@ fn signed_public_request_recovery_is_exact_ordered_and_prefix_immutable() {
         expected
     );
 }
+
+#[test]
+fn preflight_deferral_survives_reopen_but_cannot_replace_the_original() {
+    let fixture = Fixture::new();
+    let fingerprint = digest(b"test-public-intent", b"preflight");
+    let journal = fixture.journal();
+    journal
+        .bind_public_request("bare", &fingerprint, &[])
+        .unwrap();
+    journal
+        .bind_public_request("deferred", &fingerprint, &[])
+        .unwrap();
+    assert_eq!(journal.public_deferral("bare", &fingerprint).unwrap(), None);
+    assert_eq!(
+        journal.public_deferral("deferred", &fingerprint).unwrap(),
+        None
+    );
+    journal
+        .defer_public_request("deferred", &fingerprint, PublicDeferral::CompoundNeeded)
+        .unwrap();
+    drop(journal);
+    let reopened = fixture.journal();
+    assert_eq!(
+        reopened.public_deferral("deferred", &fingerprint).unwrap(),
+        Some(PublicDeferral::CompoundNeeded)
+    );
+    assert_eq!(
+        reopened.public_deferral("bare", &fingerprint).unwrap(),
+        None
+    );
+
+    let original = sent(47);
+    reopened
+        .append_public_request("deferred", &fingerprint, std::slice::from_ref(&original))
+        .unwrap();
+    assert_eq!(
+        reopened.public_deferral("deferred", &fingerprint).unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened
+            .public_request_recovery("deferred", &fingerprint)
+            .unwrap()
+            .unwrap()
+            .active(),
+        vec![original]
+    );
+}
 #[test]
 fn missing_sealed_artifact_is_not_replaced_from_an_advisory_archive() {
     let fixture = Fixture::new();

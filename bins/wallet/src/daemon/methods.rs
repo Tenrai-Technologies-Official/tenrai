@@ -595,6 +595,7 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
         .put("pending_sends", session.waiting().count())
         .put("durable_request_ids", true)
         .put("send_many_preflight_deferral", true)
+        .put("send_many_durable_preflight_deferral", true)
         .put("compound_open_limit", true)
         .put("request_archive_id", archive_id)
         .put(

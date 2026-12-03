@@ -188,7 +188,10 @@ async fn a_coin_index_lag_repeats_the_scoped_deferral_without_reauthorizing_reco
         .unwrap();
     let error = retry.ensure_public_coins_current().unwrap_err();
     let cause = sync_deferral(&error).unwrap();
-    assert_eq!(cause, "coin_index_behind");
+    assert_eq!(
+        cause,
+        crate::private_pending::PublicDeferral::CoinIndexBehind
+    );
     let answer = defer_payment(&mut retry, request_id, cause)
         .unwrap_or_else(|fault| panic!("{}", fault.message));
     assert_eq!(serde_json::to_value(answer).unwrap(), expected);
@@ -199,6 +202,10 @@ async fn a_coin_index_lag_repeats_the_scoped_deferral_without_reauthorizing_reco
         .unwrap();
     let error = retry.public_request_recovery(request_id).unwrap_err();
     assert!(error.is::<crate::journal::RequestNotArchived>());
+    assert_eq!(
+        retry.recover_public_deferral(request_id).unwrap(),
+        Some(crate::private_pending::PublicDeferral::CoinIndexBehind)
+    );
 }
 
 #[test]

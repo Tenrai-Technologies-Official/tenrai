@@ -1,4 +1,5 @@
 use super::*;
+use crate::private_pending::PublicDeferral;
 
 pub(super) async fn balance(state: &State, params: BalanceParams) -> Result<Doc, Fault> {
     let session = state.session.lock().await;
@@ -195,12 +196,26 @@ async fn spend_payment(
         return Ok(receipt);
     }
     let prior = if dry_run {
-        transfer::earlier_export(&mut session, request, &operation).await?
+        transfer::earlier_export(&mut session, request, &operation).await
     } else {
-        transfer::earlier(&mut session, request, &operation).await?
+        transfer::earlier(&mut session, request, &operation).await
     };
-    if let Some(done) = prior {
-        return first(done);
+    match prior {
+        Ok(Some(done)) => return first(done),
+        Ok(None) => {}
+        Err(error) => {
+            if allow_preflight_deferral
+                && !dry_run
+                && !compound_first
+                && request_scope.is_some_and(RequestScope::recovery_only)
+                && error.is::<crate::journal::RequestNotArchived>()
+                && let Some(id) = request
+                && let Some(cause) = session.recover_public_deferral(id)?
+            {
+                return public_deferral_doc(&mut session, id, cause);
+            }
+            return Err(error.into());
+        }
     }
     let rules = transfer::rules(&session).await?;
     let (payments, payload, outgoing) = build(&session, &rules)?;
@@ -266,7 +281,7 @@ async fn spend_payment(
         }
         Err(error) => {
             let cause = if transfer::compound_needed(&error) {
-                Some("compound_needed")
+                Some(PublicDeferral::CompoundNeeded)
             } else {
                 sync_deferral(&error)
             };
@@ -292,27 +307,43 @@ async fn spend_payment(
     first(result?)
 }
 
-pub(super) fn sync_deferral(error: &anyhow::Error) -> Option<&'static str> {
+pub(super) fn sync_deferral(error: &anyhow::Error) -> Option<PublicDeferral> {
     if error.is::<OutcomeUnknown>() {
         return None;
     }
     if error.is::<PublicCoinIndexBehind>() {
-        Some("coin_index_behind")
+        Some(PublicDeferral::CoinIndexBehind)
     } else if error.is::<NotSynced>() {
-        Some("node_sync")
+        Some(PublicDeferral::NodeSync)
     } else {
         None
     }
 }
 
-pub(super) fn defer_payment(session: &mut Session, id: &str, cause: &str) -> Result<Doc, Fault> {
-    let reason = if cause == "coin_index_behind" {
-        "node_sync"
-    } else {
-        cause
+pub(super) fn defer_payment(
+    session: &mut Session,
+    id: &str,
+    cause: PublicDeferral,
+) -> Result<Doc, Fault> {
+    session.defer_public_request(id, cause)?;
+    tracing::info!(
+        request_id = id,
+        ?cause,
+        "payment deferred before submission"
+    );
+    public_deferral_doc(session, id, cause)
+}
+
+fn public_deferral_doc(
+    session: &mut Session,
+    id: &str,
+    cause: PublicDeferral,
+) -> Result<Doc, Fault> {
+    let reason = match cause {
+        PublicDeferral::CompoundNeeded => "compound_needed",
+        PublicDeferral::NodeSync | PublicDeferral::CoinIndexBehind => "node_sync",
     };
     let archive_id = session.public_archive_identity()?;
-    tracing::info!(request_id = id, cause, "payment deferred before submission");
     Ok(Doc::new()
         .put("outcome", "deferred")
         .put("reason", reason)
