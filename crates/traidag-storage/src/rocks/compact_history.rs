@@ -14,6 +14,7 @@ pub(in crate::rocks) use work_execution_index::{
 };
 
 pub(super) const COMPACT_HISTORY_FLOOR_KEY: &[u8] = b"retention/compact-history-floor/v1";
+const COMPACT_WORK_READ_BATCH: usize = 64;
 
 pub(super) struct CompactWorkSource {
     id: Hash384,
@@ -56,6 +57,7 @@ impl TraiDagStore {
         Ok(Some((header, projection, registration_height)))
     }
 
+    #[cfg(test)]
     pub(super) fn stage_compact_work(
         &self,
         batch: &mut WriteBatch,
@@ -74,20 +76,73 @@ impl TraiDagStore {
             .get_cf_opt(&self.cf(schema::CF_WORK_BODY)?, key, reads)
             .map_err(StoreError::from)?
             .ok_or(CompactHistoryError::MissingSource)?;
+        self.stage_compact_work_source(
+            batch,
+            rules,
+            CompactWorkSource {
+                id,
+                header: raw_header,
+                body: raw_body,
+            },
+        )
+    }
+
+    pub(super) fn stage_compact_work_batch(
+        &self,
+        batch: &mut WriteBatch,
+        rules: RuleSchedule,
+        ids: &[Hash384],
+        reads: &ReadOptions,
+    ) -> Result<Vec<CompactWorkSource>, CompactHistoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let header_column = self.cf(schema::CF_WORK_HEADER)?;
+        let body_column = self.cf(schema::CF_WORK_BODY)?;
+        let mut sources = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(COMPACT_WORK_READ_BATCH) {
+            let keys = chunk.iter().map(Hash384::as_bytes);
+            let headers =
+                self.db
+                    .batched_multi_get_cf_opt(&header_column, keys.clone(), false, reads);
+            let bodies = self
+                .db
+                .batched_multi_get_cf_opt(&body_column, keys, false, reads);
+            for ((id, header), body) in chunk.iter().zip(headers).zip(bodies) {
+                let source = CompactWorkSource {
+                    id: *id,
+                    header: header
+                        .map_err(StoreError::from)?
+                        .ok_or(CompactHistoryError::MissingSource)?
+                        .to_vec(),
+                    body: body
+                        .map_err(StoreError::from)?
+                        .ok_or(CompactHistoryError::MissingSource)?
+                        .to_vec(),
+                };
+                sources.push(self.stage_compact_work_source(batch, rules, source)?);
+            }
+        }
+        Ok(sources)
+    }
+
+    fn stage_compact_work_source(
+        &self,
+        batch: &mut WriteBatch,
+        rules: RuleSchedule,
+        source: CompactWorkSource,
+    ) -> Result<CompactWorkSource, CompactHistoryError> {
+        let key = source.id.as_bytes();
         let header = self
-            .unmask_value(schema::CF_WORK_HEADER, key, Some(raw_header.clone()))?
+            .unmask_value(schema::CF_WORK_HEADER, key, Some(source.header.clone()))?
             .ok_or(CompactHistoryError::MissingSource)?;
         let body = self
-            .unmask_value(schema::CF_WORK_BODY, key, Some(raw_body.clone()))?
+            .unmask_value(schema::CF_WORK_BODY, key, Some(source.body.clone()))?
             .ok_or(CompactHistoryError::MissingSource)?;
-        let (_, body, height) = RetainedWork::decode(id, &header, &body, rules)?;
+        let (_, body, height) = RetainedWork::decode(source.id, &header, &body, rules)?;
         let compact = CompactWork::from_validated(&body, rules, height)?;
         self.put_value(batch, schema::CF_COMPACT_WORK, key, &compact.encode())?;
-        Ok(CompactWorkSource {
-            id,
-            header: raw_header,
-            body: raw_body,
-        })
+        Ok(source)
     }
 
     /// The caller holds the install lock until the prepared batch is committed.

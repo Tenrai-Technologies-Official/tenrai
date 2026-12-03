@@ -153,6 +153,7 @@ pub(crate) fn note_engine_lock(
     let held = granted.elapsed();
     if waited >= SLOW_ENGINE_LOCK || held >= SLOW_ENGINE_LOCK {
         tracing::debug!(
+            target: "tenrai_node::chain::engine::slow_lock",
             %at,
             waited = waited.as_millis(),
             held = held.as_millis(),

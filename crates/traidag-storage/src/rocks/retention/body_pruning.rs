@@ -281,19 +281,13 @@ impl TraiDagStore {
         let body_floor = self.read_body_history_floor_with(&reads)?;
         let compact_floor = self.read_compact_history_floor_with(&reads)?;
         let mut batch = WriteBatch::default();
-        let mut sources = Vec::with_capacity(plan.work_body_keys().len());
-        for source in plan.selected_sources() {
-            if source.height() >= compact_floor {
-                for key in source.work_ids() {
-                    sources.push(self.stage_compact_work(
-                        &mut batch,
-                        rules,
-                        key.work_id(),
-                        &reads,
-                    )?);
-                }
-            }
-        }
+        let ids: Vec<_> = plan
+            .selected_sources()
+            .iter()
+            .filter(|source| source.height() >= compact_floor)
+            .flat_map(|source| source.work_ids().iter().map(|key| key.work_id()))
+            .collect();
+        let sources = self.stage_compact_work_batch(&mut batch, rules, &ids, &reads)?;
         Ok(PreparedBodyPruningHistory {
             store: self,
             plan,

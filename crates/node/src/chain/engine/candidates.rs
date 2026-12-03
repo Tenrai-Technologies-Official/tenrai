@@ -725,7 +725,12 @@ impl CutEngine {
         let (carried, copies) = self.mempool.carried_by(self.pool.held_transaction_ids());
         steps.done("carried");
         if let Some(steps) = steps.slow(SLOW_CUT_INSTALL) {
-            tracing::debug!(height = prepared.head.height(), %steps, "cut install was slow");
+            tracing::debug!(
+                target: "tenrai_node::chain::engine::candidates::slow_install",
+                height = prepared.head.height(),
+                %steps,
+                "cut install was slow"
+            );
         }
         tracing::debug!(
             height = prepared.head.height(),

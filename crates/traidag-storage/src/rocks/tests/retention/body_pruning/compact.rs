@@ -10,6 +10,17 @@ fn rules() -> RuleSchedule {
 }
 
 fn canonical_work(store: &TraiDagStore, registration: u64) -> Hash384 {
+    let mut batch = WriteBatch::default();
+    let id = stage_canonical_work(store, &mut batch, registration);
+    store.write_sync(batch).unwrap();
+    id
+}
+
+fn stage_canonical_work(
+    store: &TraiDagStore,
+    batch: &mut WriteBatch,
+    registration: u64,
+) -> Hash384 {
     let schedule = rules();
     let rules = schedule.at(registration).execution_rules();
     let body = WorkBody::new(ParentSet::new(vec![]).unwrap(), vec![], rules.work_body()).unwrap();
@@ -28,10 +39,9 @@ fn canonical_work(store: &TraiDagStore, registration: u64) -> Hash384 {
     )
     .unwrap();
     let work = RetainedWork::new(&header, &body, registration, schedule).unwrap();
-    let mut batch = WriteBatch::default();
     store
         .put_value(
-            &mut batch,
+            batch,
             schema::CF_WORK_HEADER,
             work.block_id().as_bytes(),
             work.header(),
@@ -39,13 +49,12 @@ fn canonical_work(store: &TraiDagStore, registration: u64) -> Hash384 {
         .unwrap();
     store
         .put_value(
-            &mut batch,
+            batch,
             schema::CF_WORK_BODY,
             work.block_id().as_bytes(),
             work.body(),
         )
         .unwrap();
-    store.write_sync(batch).unwrap();
     work.block_id()
 }
 
@@ -53,10 +62,24 @@ fn canonical_work(store: &TraiDagStore, registration: u64) -> Hash384 {
 fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
     let path = test_directory("compact-pruning-restart");
     let (store, genesis, finalized, checkpoint) = prepared_pruning_store(&path);
-    let id = canonical_work(&store, 1);
-    let source = source(genesis, 99, vec![id]);
+    let mut batch = WriteBatch::default();
+    let mut ids: Vec<_> = (1..=65)
+        .map(|registration| stage_canonical_work(&store, &mut batch, registration))
+        .collect();
+    ids.sort_unstable();
+    store.write_sync(batch).unwrap();
+    let source = source(genesis, 99, ids.clone());
     persist_source(&store, &source);
-    let plan = plan(&store, finalized, checkpoint, &source);
+    let plan = plan_body_pruning(
+        store.identity(),
+        finalized,
+        checkpoint,
+        std::slice::from_ref(&source.source),
+        None,
+        BodyPruningLimits::new(8, 128).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.work_body_keys().len(), ids.len());
     let metadata = store.load_retention_metadata(genesis).unwrap().unwrap();
     store.record_retention_recovery_proof(&metadata).unwrap();
     assert!(source.source.height() < store.compact_retention_target(genesis).unwrap());
@@ -65,9 +88,11 @@ fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
     store
         .apply_body_pruning_with_history(genesis, &plan, rules())
         .unwrap();
-    assert!(!has_body(&store, id));
-    assert!(store.retained_work(rules(), id).unwrap().is_none());
-    assert!(store.compact_work(rules(), id).unwrap().is_some());
+    for &id in &ids {
+        assert!(!has_body(&store, id));
+        assert!(store.retained_work(rules(), id).unwrap().is_none());
+        assert!(store.compact_work(rules(), id).unwrap().is_some());
+    }
     assert_eq!(
         store
             .apply_prepared_body_pruning(genesis, &plan, retry)
@@ -88,8 +113,10 @@ fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
     );
     drop(store);
     let reopened = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
-    assert!(!has_body(&reopened, id));
-    assert!(reopened.compact_work(rules(), id).unwrap().is_some());
+    for id in ids {
+        assert!(!has_body(&reopened, id));
+        assert!(reopened.compact_work(rules(), id).unwrap().is_some());
+    }
     assert_eq!(
         reopened
             .apply_body_pruning_with_history(genesis, &plan, rules())
