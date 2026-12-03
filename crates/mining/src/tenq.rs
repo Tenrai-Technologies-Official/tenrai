@@ -171,15 +171,29 @@ impl TenQContext {
         if self.mode == TenQMode::Light || self.dataset.is_some() {
             return;
         }
-        if let Some(prepared) = ready {
+        let (prefetched, building) = self
+            .ahead
+            .as_ref()
+            .map_or((None, false), |ahead| ahead.take_upgrade(epoch));
+        if let Some(prepared) = ready.or(prefetched) {
             tracing::info!("the TenQ dataset for epoch {epoch} is ready; TenQ runs full again");
             self.install(prepared);
+            return;
+        }
+        if building {
             return;
         }
         let now = Instant::now();
         if self.retry_at.is_none_or(|at| now >= at) {
             self.retry_at = Some(now + TENQ_DATASET_RETRY);
-            self.retry.start(epoch, Purpose::Again, self.setup(), now);
+            let cached = Prepared {
+                epoch,
+                seed: self.seed,
+                cache: Arc::clone(&self.cache),
+                dataset: None,
+            };
+            self.retry
+                .start(epoch, Purpose::Again, self.setup(), now, Some(cached));
         }
     }
 
@@ -196,7 +210,7 @@ impl TenQContext {
         if starts.saturating_sub(registration_height) > TENQ_PREFETCH_HEIGHTS {
             return;
         }
-        ahead.start(next, Purpose::Next, self.setup(), Instant::now());
+        ahead.start(next, Purpose::Next, self.setup(), Instant::now(), None);
     }
 
     pub fn meets_target(
@@ -280,26 +294,26 @@ impl TenQContext {
         if self.epoch == Some(epoch) {
             return Ok(());
         }
-        let prepared = match self.ahead.as_ref().and_then(|ahead| ahead.take(epoch)) {
-            Some(prepared) if self.mode == TenQMode::Light || prepared.dataset.is_some() => {
-                if self.mode == TenQMode::Full {
+        if let Some(prepared) = self
+            .ahead
+            .as_ref()
+            .and_then(|ahead| ahead.take_prefetched(epoch))
+        {
+            if self.mode == TenQMode::Full {
+                if prepared.dataset.is_some() {
                     tracing::info!("switching to TenQ epoch {epoch}, built ahead of time");
+                } else {
+                    tracing::info!("switching to TenQ epoch {epoch} with the prefetched cache");
+                    self.retry_at = None;
                 }
-                self.install(prepared);
-                return Ok(());
             }
-            Some(prepared) => {
-                // Reuse the prefetched cache and free the old dataset before the next allocation.
-                self.clear_prepared_epoch();
-                prepared
-            }
-            None => {
-                // Free the prior dataset before allocating the next epoch.
-                self.clear_prepared_epoch();
-                prepare_cache(self.profile_id, self.chain_id, epoch)
-                    .ok_or(TenQContextError::Setup)?
-            }
-        };
+            self.install(prepared);
+            return Ok(());
+        }
+        // Free the prior dataset before allocating the next epoch.
+        self.clear_prepared_epoch();
+        let prepared =
+            prepare_cache(self.profile_id, self.chain_id, epoch).ok_or(TenQContextError::Setup)?;
         let prepared = self.with_dataset(prepared, build_dataset);
         self.install(prepared);
         Ok(())

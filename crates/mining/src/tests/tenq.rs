@@ -7,6 +7,10 @@ use tenrai_traidag::{
 };
 
 fn template() -> MiningTemplate {
+    template_at(1)
+}
+
+fn template_at(registration_height: u64) -> MiningTemplate {
     let chain_id = Hash384([9; 48]);
     let lock = RewardLock::key_mldsa65([4; 40]).unwrap();
     let rules = execution_rules(
@@ -30,8 +34,8 @@ fn template() -> MiningTemplate {
             spec_revision: tenrai_traidag::TENQ_SPEC_REVISION,
             work_ref: Hash384([3; 48]).to_hex(),
             target: hex::encode([u8::MAX; 32]),
-            registration_height: 1,
-            registration_window_end: 5,
+            registration_height,
+            registration_window_end: registration_height + 4,
             parents_root: body.parents_root().to_hex(),
             payload_root: body.payload_root().to_hex(),
             payload_length: u32::try_from(body.encode().len()).unwrap(),
@@ -159,6 +163,16 @@ fn the_next_epoch_is_built_ahead_and_taken_over_without_a_second_build() {
         .unwrap();
     assert_eq!(context.epoch(), Some(0));
     let previous = Arc::clone(context.dataset().unwrap());
+    assert!(
+        context
+            .ahead
+            .as_ref()
+            .unwrap()
+            .ready_for_test(1)
+            .unwrap()
+            .dataset
+            .is_some()
+    );
 
     context
         .prepare_with_dataset(1, |_, _, _, _| panic!("epoch 1 was built a second time"))
@@ -267,27 +281,32 @@ fn without_room_for_two_only_the_cache_is_built_ahead_and_the_dataset_follows_th
     context
         .prepare_height(starts - TENQ_PREFETCH_HEIGHTS)
         .unwrap();
-    let previous = Arc::clone(context.dataset().unwrap());
+    let previous = Arc::downgrade(context.dataset().unwrap());
+    let prefetched = context.ahead.as_ref().unwrap().ready_for_test(1).unwrap();
+    assert!(prefetched.dataset.is_none());
 
-    let mut built = false;
     context
-        .prepare_with_dataset(1, |profile, cache, seed, threads| {
-            built = true;
-            assert_eq!(
-                Arc::strong_count(&previous),
-                1,
-                "the old dataset is freed first"
-            );
-            crate::dataset::build(profile, cache, seed, threads)
-        })
+        .prepare_with_dataset(1, |_, _, _, _| panic!("the epoch switch built a dataset"))
         .unwrap();
-    assert!(built);
+    assert!(previous.upgrade().is_none());
     assert_eq!(context.epoch(), Some(1));
+    assert!(context.dataset().is_none());
+    assert!(Arc::ptr_eq(context.cache(), &prefetched.cache));
+    assert_eq!(context.epoch_seed(), &prefetched.seed);
+    let template = template_at(starts);
+    let header = template.candidate_header([5; 32]);
+    let light = context.value_prepared(&template, &header).unwrap();
+    assert_eq!(light, light_value(&template, &header));
+
+    context.free = || None;
+    context.prepare_template(&template).unwrap();
+    wait_for_dataset(&mut context, starts);
+    assert!(Arc::ptr_eq(context.cache(), &prefetched.cache));
+    assert_eq!(context.value_prepared(&template, &header).unwrap(), light);
 
     let mut fresh =
         TenQContext::new(Network::Development, Hash384([9; 48]), TenQMode::Full).unwrap();
-    fresh.prepare_height(starts).unwrap();
-    assert_eq!(context.cache(), fresh.cache());
+    fresh.prepare_template(&template).unwrap();
     assert_eq!(context.dataset(), fresh.dataset());
 }
 

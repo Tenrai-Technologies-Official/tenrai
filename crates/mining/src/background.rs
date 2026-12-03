@@ -134,12 +134,28 @@ impl Background {
                 .is_some_and(|ready| ready.epoch == epoch)
     }
 
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(&self, epoch: u32) -> Option<Prepared> {
+        let (state, _) = self
+            .finished
+            .wait_timeout_while(self.state(), std::time::Duration::from_secs(10), |state| {
+                state.building == Some(epoch)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .ready
+            .as_ref()
+            .filter(|ready| ready.epoch == epoch)
+            .cloned()
+    }
+
     pub(crate) fn start(
         self: &Arc<Self>,
         epoch: u32,
         purpose: Purpose,
         setup: Setup,
         now: Instant,
+        current_cache: Option<Prepared>,
     ) {
         let cached = {
             let mut state = self.state();
@@ -153,7 +169,7 @@ impl Background {
             {
                 return;
             }
-            let cached = ready.cloned();
+            let cached = current_cache.or_else(|| ready.cloned());
             if purpose == Purpose::Next {
                 if state
                     .prefetch_after
@@ -173,7 +189,7 @@ impl Background {
         let background = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("tenq-tables".to_owned())
-            .spawn(move || background.finish(build(epoch, purpose, setup, cached)));
+            .spawn(move || background.finish(build(epoch, purpose, setup, cached, &background)));
         if spawned.is_err() {
             self.state().building = None;
             self.finished.notify_all();
@@ -187,16 +203,30 @@ impl Background {
         self.finished.notify_all();
     }
 
-    /// Waits for a build of this very epoch that is under way rather than starting a second one.
-    pub(crate) fn take(&self, epoch: u32) -> Option<Prepared> {
+    pub(crate) fn take_prefetched(&self, epoch: u32) -> Option<Prepared> {
         let mut state = self.state();
-        while state.building == Some(epoch) {
+        while state.building == Some(epoch)
+            && state
+                .ready
+                .as_ref()
+                .is_none_or(|ready| ready.epoch != epoch)
+        {
             state = self
                 .finished
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
         state.ready.take().filter(|ready| ready.epoch == epoch)
+    }
+
+    pub(crate) fn take_upgrade(&self, epoch: u32) -> (Option<Prepared>, bool) {
+        let mut state = self.state();
+        let ready = state
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.epoch == epoch && ready.dataset.is_some());
+        let dataset = if ready { state.ready.take() } else { None };
+        (dataset, state.building == Some(epoch))
     }
 
     /// Never waits; tables of another epoch are dropped.
@@ -208,7 +238,13 @@ impl Background {
     }
 }
 
-fn build(epoch: u32, purpose: Purpose, setup: Setup, cached: Option<Prepared>) -> Option<Prepared> {
+fn build(
+    epoch: u32,
+    purpose: Purpose,
+    setup: Setup,
+    cached: Option<Prepared>,
+    background: &Background,
+) -> Option<Prepared> {
     if purpose == Purpose::Again {
         let bytes = dataset_bytes(setup.profile);
         room(setup, bytes.saturating_add(TENQ_SPARE_MEMORY_BYTES)).ok()?;
@@ -216,6 +252,10 @@ fn build(epoch: u32, purpose: Purpose, setup: Setup, cached: Option<Prepared>) -
     let mut prepared = cached.or_else(|| prepare_cache(setup.profile, setup.chain, epoch))?;
     if setup.mode == TenQMode::Light {
         return Some(prepared);
+    }
+    if purpose == Purpose::Next {
+        background.state().ready = Some(prepared.clone());
+        background.finished.notify_all();
     }
     let started = Instant::now();
     let built = dataset_for(
@@ -277,7 +317,7 @@ mod tests {
             ..constrained
         };
         let first = Instant::now();
-        background.start(1, Purpose::Next, constrained, first);
+        background.start(1, Purpose::Next, constrained, first, None);
         let (state, _) = background
             .finished
             .wait_timeout_while(background.state(), Duration::from_secs(10), |state| {
@@ -294,17 +334,50 @@ mod tests {
             assert!(state.ready.as_ref().unwrap().dataset.is_none());
         };
 
-        background.start(1, Purpose::Next, available, first);
+        background.start(1, Purpose::Next, available, first, None);
         assert_cache_only();
         let retry = first + TENQ_DATASET_RETRY;
-        background.start(1, Purpose::Next, constrained, retry);
+        background.start(1, Purpose::Next, constrained, retry, None);
         assert_cache_only();
-        background.start(1, Purpose::Next, available, retry);
+        background.start(1, Purpose::Next, available, retry, None);
         assert_cache_only();
 
-        background.start(1, Purpose::Next, available, retry + TENQ_DATASET_RETRY);
-        let prepared = background.take(1).unwrap();
+        background.start(
+            1,
+            Purpose::Next,
+            available,
+            retry + TENQ_DATASET_RETRY,
+            None,
+        );
+        let prepared = background.ready_for_test(1).unwrap();
         assert!(prepared.dataset.is_some());
         assert!(Arc::ptr_eq(&cache, &prepared.cache));
+    }
+
+    #[test]
+    fn the_prefetched_cache_can_be_taken_while_its_dataset_is_building() {
+        let background = Arc::new(Background::default());
+        let prepared = prepare_cache(engine::PROFILE_TEST, Hash384([9; 48]), 1).unwrap();
+        {
+            let mut state = background.state();
+            state.building = Some(1);
+            state.ready = Some(prepared.clone());
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&background);
+        let read = std::thread::spawn(move || sender.send(reader.take_prefetched(1)));
+        let immediate = receiver.recv_timeout(Duration::from_secs(2));
+        let (pending, building) = background.take_upgrade(1);
+        let mut finished = prepared.clone();
+        finished.dataset = Some(Arc::new(vec![1]));
+        background.finish(Some(finished));
+        read.join().unwrap().unwrap();
+
+        let cache = immediate.expect("waited for the dataset").unwrap();
+        assert!(Arc::ptr_eq(&cache.cache, &prepared.cache));
+        assert!(cache.dataset.is_none());
+        assert!(pending.is_none() && building);
+        assert!(background.take_upgrade(1).0.unwrap().dataset.is_some());
     }
 }
