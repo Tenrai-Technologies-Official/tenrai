@@ -17,7 +17,7 @@ use tenrai_primitives::Hash384;
 use tenrai_traidag::{
     CertifiedSnapshotBridgeError, EpochSnapshotOrigin, EpochState, EpochStateError, FinalizedHead,
     GenesisDescriptor, RuleSchedule, StateCommitment, next_snapshot_bridge_anchor_height,
-    tsp2::chain::tsp2_anchor_floor,
+    patricia::NodeReader, tsp2::chain::tsp2_anchor_floor,
 };
 use thiserror::Error;
 
@@ -76,14 +76,12 @@ struct RetiringCut {
     last_gone: u64,
 }
 
-/// Historical records still referenced by the finalized head.
+/// Historical records referenced by the finalized head or the latest exportable epoch end.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::rocks) struct NamedHeights {
     /// The heights it reads as it goes on, with what names them. All from the lowest up stay.
     reads: Vec<(&'static str, u64)>,
-    /// The origins of its epoch snapshots. A committee that is extended, because no successor
-    /// covers enough stake, keeps its origin for as long as that lasts, so old cuts retire past
-    /// it and this one cut stays by itself, as a store restored from a snapshot of the head holds it.
+    /// Keep committee origins as individual certified cuts, even for an extended committee.
     origins: Vec<u64>,
 }
 
@@ -95,6 +93,25 @@ impl NamedHeights {
             .min()
             .unwrap_or(0)
     }
+}
+
+fn extend_epoch_origins<R: NodeReader>(
+    origins: &mut Vec<u64>,
+    rules: RuleSchedule,
+    state: StateCommitment,
+    reader: &R,
+) -> Result<(), EpochStateError> {
+    let snapshots = EpochState::from_root(state.epoch_state_root())
+        .snapshots_for_finalized_height(rules, reader, state.height())?;
+    origins.extend(
+        snapshots
+            .into_iter()
+            .filter_map(|snapshot| match snapshot.origin() {
+                EpochSnapshotOrigin::Finalized { height, .. } if height > 0 => Some(height),
+                _ => None,
+            }),
+    );
+    Ok(())
 }
 
 impl TraiDagStore {
@@ -280,14 +297,8 @@ impl TraiDagStore {
         let state = view.state();
         let mut reads = vec![("head", state.height())];
         let reader = view.state_nodes();
-        let origins = EpochState::from_root(state.epoch_state_root())
-            .snapshots_for_finalized_height(rules, &reader, state.height())?
-            .into_iter()
-            .filter_map(|snapshot| match snapshot.origin() {
-                EpochSnapshotOrigin::Finalized { height, .. } if height > 0 => Some(height),
-                _ => None,
-            })
-            .collect();
+        let mut origins = Vec::new();
+        extend_epoch_origins(&mut origins, rules, state, &reader)?;
         for entry in view.registration_queue()?.entries() {
             reads.push(("registration queue", entry.registered().anchor_height()));
         }
@@ -302,6 +313,16 @@ impl TraiDagStore {
         }
         let next_end = next_snapshot_bridge_anchor_height(rules, state.height())?;
         let last_end = bridge_source_height(rules, next_end).unwrap_or(0);
+        // Activation can drop an origin still needed to export the just-ended epoch.
+        if last_end > 0
+            && last_end < state.height()
+            && last_end >= self.state_history_floor()
+            && let Some(candidate) = self.historical_candidate_at(genesis, rules, last_end)?
+        {
+            extend_epoch_origins(&mut origins, rules, candidate.state(), &reader)?;
+            origins.sort_unstable();
+            origins.dedup();
+        }
         reads.push(("last epoch end", last_end));
         reads.push((
             "bridge source",
