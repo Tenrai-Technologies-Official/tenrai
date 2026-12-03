@@ -273,12 +273,15 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(Deferred);
         }
-        let locations = timing.measure(HistoryPhase::TransactionLocations, || {
-            self.prune_finalized_transaction_locations_before(
+        let Some(locations) = timing.measure(HistoryPhase::TransactionLocations, || {
+            self.try_prune_finalized_transaction_locations_before(
                 next,
                 MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
             )
-        })?;
+        })?
+        else {
+            return Ok(Deferred);
+        };
         if locations.pruned_records() == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
             return Ok(Pending);
         }

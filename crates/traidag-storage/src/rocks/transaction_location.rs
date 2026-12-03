@@ -98,6 +98,11 @@ pub struct FinalizedTransactionPruneOutcome {
     pruned_records: usize,
 }
 
+struct PreparedTransactionLocationPrune {
+    batch: WriteBatch,
+    outcome: FinalizedTransactionPruneOutcome,
+}
+
 impl FinalizedTransactionPruneOutcome {
     pub const fn pruned_records(self) -> usize {
         self.pruned_records
@@ -220,17 +225,56 @@ impl TraiDagStore {
         exclusive_height: u64,
         maximum_records: usize,
     ) -> Result<FinalizedTransactionPruneOutcome, FinalizedTransactionLocationStoreError> {
-        if maximum_records == 0 || maximum_records > MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
-            return Err(FinalizedTransactionLocationStoreError::PruneLimit);
-        }
+        validate_prune_limit(maximum_records)?;
         if exclusive_height == 0 {
             return Ok(FinalizedTransactionPruneOutcome { pruned_records: 0 });
         }
-
         let _guard = self
             .install_lock
             .lock()
             .map_err(|_| FinalizedTransactionLocationStoreError::LockPoisoned)?;
+        let Some(plan) =
+            self.prepare_transaction_location_prune(exclusive_height, maximum_records)?
+        else {
+            return Ok(FinalizedTransactionPruneOutcome { pruned_records: 0 });
+        };
+        self.write_sync(plan.batch)?;
+        Ok(plan.outcome)
+    }
+
+    pub(super) fn try_prune_finalized_transaction_locations_before(
+        &self,
+        exclusive_height: u64,
+        maximum_records: usize,
+    ) -> Result<Option<FinalizedTransactionPruneOutcome>, FinalizedTransactionLocationStoreError>
+    {
+        validate_prune_limit(maximum_records)?;
+        if exclusive_height == 0 {
+            return Ok(Some(FinalizedTransactionPruneOutcome { pruned_records: 0 }));
+        }
+        let Some(_guard) = self
+            .try_history_retirement_lock()
+            .map_err(|_| FinalizedTransactionLocationStoreError::LockPoisoned)?
+        else {
+            return Ok(None);
+        };
+        let Some(plan) =
+            self.prepare_transaction_location_prune(exclusive_height, maximum_records)?
+        else {
+            return Ok(Some(FinalizedTransactionPruneOutcome { pruned_records: 0 }));
+        };
+        if self.cut_store_busy() || !self.try_write_sync(plan.batch)? {
+            return Ok(None);
+        }
+        Ok(Some(plan.outcome))
+    }
+
+    fn prepare_transaction_location_prune(
+        &self,
+        exclusive_height: u64,
+        maximum_records: usize,
+    ) -> Result<Option<PreparedTransactionLocationPrune>, FinalizedTransactionLocationStoreError>
+    {
         let index = self.cf(schema::CF_TX_LOCATION_HEIGHT)?;
         let mut reader = codec::Reader::new(self);
         let mut selected = Vec::with_capacity(maximum_records);
@@ -254,7 +298,7 @@ impl TraiDagStore {
         }
 
         if selected.is_empty() {
-            return Ok(FinalizedTransactionPruneOutcome { pruned_records: 0 });
+            return Ok(None);
         }
         let primary = self.cf(schema::CF_TX_LOCATION)?;
         let mut batch = WriteBatch::default();
@@ -268,10 +312,12 @@ impl TraiDagStore {
             .max()
             .expect("a nonempty deletion batch");
         self.stage_compact_history_floor(&mut batch, query_floor)?;
-        self.write_sync(batch)?;
-        Ok(FinalizedTransactionPruneOutcome {
-            pruned_records: selected.len(),
-        })
+        Ok(Some(PreparedTransactionLocationPrune {
+            batch,
+            outcome: FinalizedTransactionPruneOutcome {
+                pruned_records: selected.len(),
+            },
+        }))
     }
 
     fn require_indexed_location(
@@ -317,6 +363,15 @@ impl TraiDagStore {
         }
         reader.require_finality(record)
     }
+}
+
+fn validate_prune_limit(
+    maximum_records: usize,
+) -> Result<(), FinalizedTransactionLocationStoreError> {
+    if maximum_records == 0 || maximum_records > MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
+        return Err(FinalizedTransactionLocationStoreError::PruneLimit);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_install_records(

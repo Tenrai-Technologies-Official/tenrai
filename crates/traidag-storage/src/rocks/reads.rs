@@ -379,10 +379,35 @@ impl TraiDagStore {
     #[track_caller]
     pub(crate) fn write_sync(&self, batch: WriteBatch) -> Result<(), StoreError> {
         let requested = std::time::Instant::now();
-        let _guard = self
+        let guard = self
             .durability_lock
             .lock()
             .map_err(|_| StoreError::DurabilityLockPoisoned)?;
+        self.write_sync_holding(batch, requested, guard)
+    }
+
+    /// Defers before a background write when another writer owns the durability lock.
+    #[track_caller]
+    pub(super) fn try_write_sync(&self, batch: WriteBatch) -> Result<bool, StoreError> {
+        let requested = std::time::Instant::now();
+        let guard = match self.durability_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(StoreError::DurabilityLockPoisoned);
+            }
+        };
+        self.write_sync_holding(batch, requested, guard)?;
+        Ok(true)
+    }
+
+    #[track_caller]
+    fn write_sync_holding(
+        &self,
+        batch: WriteBatch,
+        requested: std::time::Instant,
+        _guard: std::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), StoreError> {
         let started = std::time::Instant::now();
         let mut options = WriteOptions::default();
         options.set_sync(true);
