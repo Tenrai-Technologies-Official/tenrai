@@ -29,6 +29,11 @@ impl FinalityActor {
     ) -> Result<(), FinalityError> {
         let started = std::time::Instant::now();
         let cpu_started = tenrai_platform::thread_cpu_time();
+        let mut timing = tracing::enabled!(
+            target: "tenrai_node::finality_timing",
+            tracing::Level::DEBUG
+        )
+        .then(|| super::super::engine::StepClock::new(started));
         let candidate_id = envelope.candidate().id();
         if let Some(certificate) =
             self.certified_catchup_certificate(candidate_id, envelope.proposal().body().view())
@@ -55,6 +60,9 @@ impl FinalityActor {
             Err(error) => return Err(error.into()),
         }
         self.validate_certified_availability_receipt(envelope.availability_receipt())?;
+        if let Some(timing) = &mut timing {
+            timing.done("verify");
+        }
 
         if !self.prepared.contains_key(&candidate_id)
             && self.prepared.len() >= MAX_PREPARED_PROPOSALS
@@ -81,6 +89,9 @@ impl FinalityActor {
             Some(prepared)
         };
 
+        if let Some(timing) = &mut timing {
+            timing.done("prepare");
+        }
         let chain = self.chain()?;
         let limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
         chain.store().record_prepared_proposal(&envelope, limits)?;
@@ -114,6 +125,18 @@ impl FinalityActor {
         }
         self.blocked_certificates.remove(&candidate_id);
         let body = envelope.proposal().body();
+        if let Some(timing) = &mut timing {
+            timing.done("journal_and_admit");
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height = body.height(),
+                view = body.view(),
+                candidate = %candidate_id,
+                ran,
+                phases_ms = %timing.report(),
+                "finality proposal admitted"
+            );
+        }
         tracing::debug!(
             height = body.height(),
             view = body.view(),

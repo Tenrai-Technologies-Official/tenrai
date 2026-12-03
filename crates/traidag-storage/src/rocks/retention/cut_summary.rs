@@ -1,11 +1,12 @@
 use super::{
     BodyPruningStoreError, CutSummaryError, CutSummaryRecord, StoreError, TraiDagStore,
     cut_summary::work_reward_index_key,
-    retention::CUT_SUMMARY_RETIREMENT_CURSOR_KEY,
+    retention::{CUT_SUMMARY_RETIREMENT_CURSOR_KEY, SLOW_COMPACT_RETIREMENT},
     schema::{CF_CUT_SUMMARY, CF_RETENTION},
 };
 use crate::{BodyPruningLimits, RetentionDataKind, RetentionStoreError};
 use rocksdb::WriteBatch;
+use std::time::Instant;
 use tenrai_traidag::GenesisDescriptor;
 use thiserror::Error;
 
@@ -89,10 +90,18 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         limits: BodyPruningLimits,
     ) -> Result<CutSummaryRetirementApply, CutSummaryRetirementError> {
-        let _guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| CutSummaryRetirementError::LockPoisoned)?;
+        let enabled = tracing::enabled!(target: "tenrai_traidag_storage::rocks::retention::compact_timing", tracing::Level::DEBUG);
+        let requested = enabled.then(Instant::now);
+        let Some(guard) = self
+            .try_history_retirement_lock()
+            .map_err(|_| CutSummaryRetirementError::LockPoisoned)?
+        else {
+            return Ok(CutSummaryRetirementApply {
+                retired_cut_summaries: 0,
+                pending: true,
+            });
+        };
+        let acquired = requested.map(|_| Instant::now());
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
         self.require_snapshot_recovery_proof(&metadata)?;
 
@@ -180,7 +189,23 @@ impl TraiDagStore {
             CUT_SUMMARY_RETIREMENT_CURSOR_KEY,
             next_cursor.to_be_bytes(),
         );
+        let writing = acquired.map(|_| Instant::now());
         self.write_sync(batch)?;
+        drop(guard);
+        if let (Some(requested), Some(acquired), Some(writing)) = (requested, acquired, writing) {
+            let finished = Instant::now();
+            if finished.duration_since(requested) >= SLOW_COMPACT_RETIREMENT {
+                tracing::debug!(
+                    target: "tenrai_traidag_storage::rocks::retention::compact_timing",
+                    next_cursor,
+                    cut_records = retired.len(),
+                    install_wait_ms = acquired.duration_since(requested).as_millis(),
+                    prepare_ms = writing.duration_since(acquired).as_millis(),
+                    write_ms = finished.duration_since(writing).as_millis(),
+                    "cut summary retirement batch was slow"
+                );
+            }
+        }
 
         Ok(CutSummaryRetirementApply {
             retired_cut_summaries: retired.iter().filter(|summary| summary.had_summary).count(),

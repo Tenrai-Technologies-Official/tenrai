@@ -11,6 +11,7 @@ use crate::{
 };
 use rocksdb::WriteBatch;
 use std::sync::{MutexGuard, TryLockError};
+use std::time::Duration;
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_traidag::{
     DecodedFinalizedHeadRecord, GenesisDescriptor, MAX_STATE_SNAPSHOT_MANIFEST_BYTES, RuleSchedule,
@@ -31,6 +32,7 @@ pub(super) const HISTORY_SERVING_ANCHOR_FLOOR_KEY: &[u8] =
     b"retention/history-serving-anchor-floor/v1";
 pub(super) const HISTORY_RETIREMENT_CURSOR_KEY: &[u8] = b"retention/history-retirement-cursor/v1";
 pub(super) const HISTORY_RETIREMENT_HELD_KEY: &[u8] = b"retention/history-retirement-held/v1";
+pub(super) const SLOW_COMPACT_RETIREMENT: Duration = Duration::from_millis(250);
 
 /// The durable retention boundary, with the snapshot it was made from where one was. A pruned
 /// node makes none: its state is the one it runs on, and a node that loses it syncs anew.

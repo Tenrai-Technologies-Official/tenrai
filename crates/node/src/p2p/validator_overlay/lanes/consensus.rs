@@ -163,6 +163,17 @@ fn flush_due_outbound_at(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState, 
                 &peer,
                 ConsensusRequest::Message(Arc::clone(&queued.message)),
             );
+            if let ConsensusMessage::Proposal(envelope) = queued.message.as_ref() {
+                let body = envelope.proposal().body();
+                debug!(
+                    target: "tenrai_node::finality_timing",
+                    height = body.height(),
+                    view = body.view(),
+                    candidate = %body.candidate_id(),
+                    %peer,
+                    "finality proposal sent"
+                );
+            }
             state.consensus.sent(peer, request_id, queued);
             sent = true;
         }
@@ -362,8 +373,22 @@ fn handle_request(
                 return;
             };
             let forwardable = forwardable(state, &peer, &message);
+            let proposal = match &message {
+                ConsensusMessage::Proposal(envelope) => Some(envelope.proposal().body()),
+                _ => None,
+            };
             match node.admit_consensus(ConsensusEvent { ticket, message }) {
                 Ok(()) => {
+                    if let Some(body) = proposal {
+                        debug!(
+                            target: "tenrai_node::finality_timing",
+                            height = body.height(),
+                            view = body.view(),
+                            candidate = %body.candidate_id(),
+                            %peer,
+                            "finality proposal received"
+                        );
+                    }
                     state.consensus.remember_ingress(ticket, id, now);
                     send_response(swarm, channel, ConsensusResponse::Ack);
                     if let Some(forward) = forwardable {

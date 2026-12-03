@@ -10,6 +10,57 @@ use tenrai_primitives::Hash384;
 use tenrai_traidag::{FinalizedHead, Vote, VoteBody, VotePhase};
 use tokio::time::{sleep, timeout};
 
+#[test]
+fn reading_the_finalized_head_does_not_hold_the_engine_during_storage_install() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let path = directory("finality-reconcile-storage-install");
+    let engine = engine(&path);
+    let store = engine.chain().store().clone();
+    let config = FinalityConfig::for_rules(engine.chain().rules()).unwrap();
+    let shared = Arc::new(EngineLock::new(engine));
+    let mut actor = FinalityActor::new(Arc::clone(&shared), seats().remove(0), config).unwrap();
+    let (started, ready) = mpsc::channel();
+    let (done, completion) = mpsc::channel();
+
+    let (worker, waiting, writable) = store.with_install_lock_for_test(|| {
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            done.send(actor.reconcile_head().unwrap()).unwrap();
+            actor
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let waiting = completion.recv_timeout(Duration::from_millis(100));
+        let writable = shared.try_write().is_ok();
+        (worker, waiting, writable)
+    });
+    let mut actor = worker.join().unwrap();
+    assert_eq!(waiting, Err(RecvTimeoutError::Timeout));
+    assert!(
+        writable,
+        "the checked storage read must leave the engine writable"
+    );
+    assert!(!completion.recv_timeout(Duration::from_secs(2)).unwrap());
+
+    let (done, completion) = mpsc::channel();
+    let writer = shared.write().unwrap();
+    let worker = std::thread::spawn(move || {
+        done.send(actor.reconcile_head().unwrap()).unwrap();
+        actor
+    });
+    let result = completion.recv_timeout(Duration::from_secs(2));
+    drop(writer);
+    let mut actor = worker.join().unwrap();
+    assert_eq!(result, Ok(false), "an unchanged head needs no engine guard");
+
+    let head = shared.write().unwrap().advance().unwrap();
+    assert!(actor.reconcile_head().unwrap());
+    assert_eq!(actor.position(), (head.height() + 1, 0));
+    assert!(!actor.reconcile_head().unwrap());
+    drop((actor, shared, store));
+    let _ = std::fs::remove_dir_all(path);
+}
+
 /// A pacemaker with these waits in milliseconds: cut interval, proposal, prevote, precommit.
 fn paced([cut, proposal, prevote, precommit]: [u64; 4]) -> Pacemaker {
     let rules = crate::chain::engine::tests::manifest().build().unwrap().0;

@@ -355,12 +355,7 @@ impl FinalityActor {
         context: tenrai_traidag::RoundContext,
         validator_set_id: Hash384,
     ) -> Result<(), FinalityError> {
-        let head = self.with_engine_read(|engine| {
-            engine
-                .chain()
-                .finalized_head()
-                .map_err(CutEngineError::from)
-        })?;
+        let head = self.checked_head()?;
         if head.height() < context.height() {
             return Ok(());
         }
@@ -400,12 +395,7 @@ impl FinalityActor {
 
     /// Rebuilds local round state after a concurrent cut commit.
     pub(crate) fn reconcile_head(&mut self) -> Result<bool, FinalityError> {
-        let head = self.with_engine_read(|engine| {
-            engine
-                .chain()
-                .finalized_head()
-                .map_err(CutEngineError::from)
-        })?;
+        let head = self.checked_head()?;
         if head == self.observed_head {
             return Ok(false);
         }
@@ -414,13 +404,7 @@ impl FinalityActor {
     }
 
     pub(super) fn head_changed(&self, predecessor: FinalizedHead) -> Result<bool, FinalityError> {
-        self.with_engine_read(|engine| {
-            engine
-                .chain()
-                .finalized_head()
-                .map(|head| head != predecessor)
-                .map_err(CutEngineError::from)
-        })
+        Ok(self.checked_head()? != predecessor)
     }
 
     pub(super) fn activate_if_eligible(&mut self) -> Result<bool, FinalityError> {
@@ -428,12 +412,7 @@ impl FinalityActor {
         if self.round.is_some() {
             return Ok(true);
         }
-        let head = self.with_engine_read(|engine| {
-            engine
-                .chain()
-                .finalized_head()
-                .map_err(CutEngineError::from)
-        })?;
+        let head = self.checked_head()?;
         if self.inactive_head == Some(head) {
             return Ok(false);
         }
@@ -446,6 +425,17 @@ impl FinalityActor {
         self.availability_receipt = None;
         self.restore_outbox()?;
         Ok(true)
+    }
+
+    fn checked_head(&self) -> Result<FinalizedHead, FinalityError> {
+        if self.engine.is_poisoned() {
+            return Err(FinalityError::LockPoisoned);
+        }
+        let head = self.chain.finalized_head().map_err(CutEngineError::from)?;
+        if self.engine.is_poisoned() {
+            return Err(FinalityError::LockPoisoned);
+        }
+        Ok(head)
     }
 
     pub(super) fn fresh_round(&mut self) -> Result<Option<RoundState>, FinalityError> {
@@ -626,6 +616,18 @@ impl FinalityActor {
         let builder = engine.builder();
         drop(engine);
         super::super::engine::note_engine_lock(at, asked, granted);
+        let waited = granted.saturating_duration_since(asked);
+        if waited >= std::time::Duration::from_millis(25) {
+            let (height, view) = self.position();
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height,
+                view,
+                %at,
+                waited_ms = waited.as_millis(),
+                "finality engine copy waited for the reader lock"
+            );
+        }
         Ok(builder?.build(operation)?)
     }
 }

@@ -2,9 +2,10 @@ use super::{
     AvailabilityHistoryRetirementError, BodyPruningStoreError, BootstrapInstallError,
     CutSummaryRetirementError, FinalizedStateStoreError, HistoryRetirementError, RetentionMetadata,
     RetentionSnapshotActivationError, RetentionStoreError, StateHistoryError, TraiDagStore,
-    history_retirement::HistoryRetirementProgress,
+    history_retirement::HistoryRetirementProgress, retention::SLOW_COMPACT_RETIREMENT,
 };
 use crate::{BodyPruningLimits, PruningPolicy, RetentionDataKind, RetentionFloors};
+use std::time::{Duration, Instant};
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
 use thiserror::Error;
 
@@ -365,33 +366,98 @@ impl TraiDagStore {
     ) -> Result<RetentionMaintenanceOutcome, RetentionMaintenanceError> {
         let mut allowed = || admitted() && !self.cut_store_busy();
         let mut outcome = RetentionMaintenanceOutcome::deferred_outcome(checkpoint_updated);
+        let mut timing = CompactRetirementTiming::new();
 
         if !allowed() {
             return Ok(outcome);
         }
-        self.complete_body_pruning(genesis)?;
+        timing.measure(CompactPhase::BodyCompletion, || {
+            self.complete_body_pruning(genesis)
+        })?;
         if !allowed() {
             return Ok(outcome);
         }
-        let retired = self.retire_availability_history(genesis, rules, limits.pruning)?;
+        let retired = timing.measure(CompactPhase::Availability, || {
+            self.retire_availability_history(genesis, rules, limits.pruning)
+        })?;
         outcome.retired_availability_cuts = retired.retired_cut_records();
         outcome.released_availability_work_records = retired.released_work_records();
         if !allowed() {
             return Ok(outcome);
         }
-        let summaries = self.retire_cut_summaries(genesis, limits.pruning)?;
+        let summaries = timing.measure(CompactPhase::Summaries, || {
+            self.retire_cut_summaries(genesis, limits.pruning)
+        })?;
         outcome.retired_cut_summaries = summaries.retired_cut_summaries();
         if !allowed() {
             return Ok(outcome);
         }
-        let items = self.retire_tsp2_items(limits.pruning, limits.keep_private_rows)?;
-        let history = self.retire_finalized_history(genesis, rules, limits, allowed)?;
+        let items = timing.measure(CompactPhase::PrivateItems, || {
+            self.retire_tsp2_items(limits.pruning, limits.keep_private_rows)
+        })?;
+        let history = timing.measure(CompactPhase::FinalizedHistory, || {
+            self.retire_finalized_history(genesis, rules, limits, allowed)
+        })?;
         outcome.deferred = history == HistoryRetirementProgress::Deferred;
         outcome.pruning_pending = retired.pending()
             || summaries.pending()
             || items
             || history != HistoryRetirementProgress::Complete;
         Ok(outcome)
+    }
+}
+
+enum CompactPhase {
+    BodyCompletion,
+    Availability,
+    Summaries,
+    PrivateItems,
+    FinalizedHistory,
+}
+
+struct CompactRetirementTiming {
+    started: Option<Instant>,
+    phases: [Duration; 5],
+}
+
+impl CompactRetirementTiming {
+    fn new() -> Self {
+        let enabled = tracing::enabled!(target: "tenrai_traidag_storage::rocks::retention::compact_timing", tracing::Level::DEBUG);
+        Self {
+            started: enabled.then(Instant::now),
+            phases: [Duration::ZERO; 5],
+        }
+    }
+
+    fn measure<T>(&mut self, phase: CompactPhase, run: impl FnOnce() -> T) -> T {
+        let started = self.started.map(|_| Instant::now());
+        let result = run();
+        if let Some(started) = started {
+            self.phases[phase as usize] = started.elapsed();
+        }
+        result
+    }
+}
+
+impl Drop for CompactRetirementTiming {
+    fn drop(&mut self) {
+        let Some(elapsed) = self.started.map(|started| started.elapsed()) else {
+            return;
+        };
+        if elapsed < SLOW_COMPACT_RETIREMENT {
+            return;
+        }
+        let millis = |phase: CompactPhase| self.phases[phase as usize].as_millis();
+        tracing::debug!(
+            target: "tenrai_traidag_storage::rocks::retention::compact_timing",
+            elapsed_ms = elapsed.as_millis(),
+            body_completion_ms = millis(CompactPhase::BodyCompletion),
+            availability_ms = millis(CompactPhase::Availability),
+            summaries_ms = millis(CompactPhase::Summaries),
+            private_items_ms = millis(CompactPhase::PrivateItems),
+            finalized_history_ms = millis(CompactPhase::FinalizedHistory),
+            "compact history retirement pass was slow"
+        );
     }
 }
 

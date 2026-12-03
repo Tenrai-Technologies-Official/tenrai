@@ -5,6 +5,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use tenrai_primitives::{AuthProfile, Hash384, SpendLock, sha384_domain_hash};
 use tenrai_traidag::{RewardLock, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WorkBody};
+use tenrai_traidag_storage::FinalizedStateStoreError;
 use thiserror::Error;
 
 pub const MINING_JOB_DOMAIN: &[u8] = b"TRAI_MINING_JOB_V1";
@@ -34,6 +35,10 @@ pub enum MiningError {
     NoAnchor,
     #[error("mining rewards require a direct or threshold payout lock")]
     PayoutLock,
+    #[error("finalized-state access is busy")]
+    Busy,
+    #[error(transparent)]
+    State(FinalizedStateStoreError),
     #[error(transparent)]
     Body(#[from] tenrai_traidag::WorkBodyError),
     #[error(transparent)]
@@ -79,6 +84,11 @@ impl CutEngine {
             .at(anchor.finalized_height().saturating_add(1));
         let rules = profile.execution_rules();
         let limit = max_transactions.min(rules.work_body().max_transactions as usize);
+        let slot = if limit == 0 || self.mempool().is_empty() {
+            None
+        } else {
+            self.template_slot(anchor.finalized_height())?
+        };
         let parents = self.tips.parents(
             anchor.finalized_height().saturating_add(1),
             anchor.registration_window_heights(),
@@ -92,7 +102,7 @@ impl CutEngine {
                 mass_rules: rules.work_mass(),
                 scheduling,
                 held_transactions: self.pool().held_transaction_ids(),
-                slot: self.template_slot(anchor.finalized_height()),
+                slot,
             },
             anchor.work_ref(),
         )?;
@@ -127,20 +137,24 @@ impl CutEngine {
 impl CutEngine {
     /// This node's validator seat in the committee after the anchor at `height`, which decides
     /// the waiting transactions its templates take first; none when it does not validate.
-    fn template_slot(&self, height: u64) -> Option<TemplateSlot> {
-        self.mempool().template_slot(height, |member| {
-            let chain = self.chain();
-            let view = chain
-                .store()
-                .finalized_state(chain.genesis(), chain.rules())
-                .ok()?;
-            let committee = view.successor_committee().ok()?;
-            let validators = committee.active();
-            let index = validators
-                .iter()
-                .position(|validator| validator.consensus_public_key == *member)?;
-            TemplateSlot::new(index, validators.len())
-        })
+    fn template_slot(&self, height: u64) -> Result<Option<TemplateSlot>, MiningError> {
+        self.mempool()
+            .template_slot(height, |member| -> Result<_, FinalizedStateStoreError> {
+                let chain = self.chain();
+                let view = chain
+                    .store()
+                    .try_finalized_state(chain.genesis(), chain.rules())?;
+                let committee = view.successor_committee()?;
+                let validators = committee.active();
+                Ok(validators
+                    .iter()
+                    .position(|validator| validator.consensus_public_key == *member)
+                    .and_then(|index| TemplateSlot::new(index, validators.len())))
+            })
+            .map_err(|error| match error {
+                FinalizedStateStoreError::Busy => MiningError::Busy,
+                error => MiningError::State(error),
+            })
     }
 }
 

@@ -71,6 +71,11 @@ impl FinalityActor {
 
         let started = std::time::Instant::now();
         let cpu_started = tenrai_platform::thread_cpu_time();
+        let mut timing = tracing::enabled!(
+            target: "tenrai_node::finality_timing",
+            tracing::Level::DEBUG
+        )
+        .then(|| super::super::engine::StepClock::new(started));
         let (
             candidate,
             parent_precommit_receipt,
@@ -170,6 +175,10 @@ impl FinalityActor {
             )
         };
 
+        let candidate_cpu_ms = timing.as_mut().map(|timing| {
+            timing.done("build");
+            super::super::engine::cpu_millis_since(cpu_started)
+        });
         let body = ProposalBody::new(
             context.chain_id(),
             context.protocol_version(),
@@ -198,6 +207,9 @@ impl FinalityActor {
         chain
             .store()
             .reserve_proposal_body(self.seat.signer_index, body)?;
+        if let Some(timing) = &mut timing {
+            timing.done("reserve");
+        }
 
         let mut randomness = [0_u8; ML_DSA65_SIGNING_RANDOMNESS_BYTES];
         OsRng
@@ -218,6 +230,9 @@ impl FinalityActor {
             limits,
         )?
         .with_private(private_items);
+        if let Some(timing) = &mut timing {
+            timing.done("sign_and_frame");
+        }
         chain.store().record_prepared_proposal(&envelope, limits)?;
         let message = ConsensusMessage::Proposal(Box::new(envelope.clone()));
         let outbound = ValidatorOutboundMessage::new(
@@ -235,6 +250,18 @@ impl FinalityActor {
             .record_local_proposal(self.seat.signer_index, body, outbound)?;
 
         self.enqueue_outbound(message)?;
+        if let Some(timing) = &mut timing {
+            timing.done("journal_and_enqueue");
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height = body.height(),
+                view = body.view(),
+                candidate = %body.candidate_id(),
+                ?candidate_cpu_ms,
+                phases_ms = %timing.report(),
+                "finality proposal queued"
+            );
+        }
         let build_time = started.elapsed();
         let build_cpu = super::super::engine::cpu_millis_since(cpu_started);
         self.admit_proposal_with(envelope, built)?;
@@ -320,6 +347,19 @@ impl FinalityActor {
         round.admit_vote(vote)?;
         if self.round().locked_value() != previous_lock {
             self.persist_view_recovery()?;
+        }
+        if body.view() > 0 || body.value_digest() == nil_value() {
+            tracing::debug!(
+                target: "tenrai_node::finality_timing",
+                height = body.height(),
+                view = body.view(),
+                signer = signer_index,
+                phase = ?body.phase(),
+                value = %body.value_digest(),
+                nil = body.value_digest() == nil_value(),
+                millis = started.elapsed().as_millis(),
+                "finality vote recorded"
+            );
         }
         tracing::debug!(
             phase = ?body.phase(),

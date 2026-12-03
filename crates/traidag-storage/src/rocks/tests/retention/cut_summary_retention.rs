@@ -109,6 +109,47 @@ fn retirement_is_bounded_restart_safe_and_stops_at_the_body_floor() {
 }
 
 #[test]
+fn summary_retirement_leaves_records_pending_when_install_is_locked() {
+    let (path, store, genesis, _) = prepared_store("cut-summary-retirement-install");
+    persist_source(&store, &source(genesis, 99));
+    let reward = reward(51, 99);
+    put_summary(&store, 99, reward);
+    set_cursor(&store, 99);
+    let limits = BodyPruningLimits::new(2, 4).unwrap();
+
+    let deferred = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let store = &store;
+        store.with_install_lock_for_test(|| {
+            scope.spawn(move || {
+                let result = store.retire_cut_summaries(genesis, limits);
+                let _ = sender.send(result);
+            });
+            receiver.recv_timeout(std::time::Duration::from_secs(1))
+        })
+    })
+    .expect("summary retirement should return while the install lock is held")
+    .unwrap();
+    assert_eq!(deferred.retired_cut_summaries(), 0);
+    assert!(deferred.pending());
+    assert_eq!(cursor(&store), Some(99));
+    assert!(store.cut_summary(99).unwrap().is_some());
+    assert!(store.paid_work_reward(reward.block_id).unwrap().is_some());
+
+    let applied = store.retire_cut_summaries(genesis, limits).unwrap();
+    assert_eq!(applied.retired_cut_summaries(), 1);
+    assert!(!applied.pending());
+    drop(store);
+
+    let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
+    assert_eq!(cursor(&store), Some(100));
+    assert!(store.cut_summary(99).unwrap().is_none());
+    assert_eq!(store.paid_work_reward(reward.block_id).unwrap(), None);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn an_invalid_reward_index_blocks_retirement_without_advancing_the_cursor() {
     let (path, store, genesis, _) = prepared_store("cut-summary-retirement-index");
     persist_source(&store, &source(genesis, 99));

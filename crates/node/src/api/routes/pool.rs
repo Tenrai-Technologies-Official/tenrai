@@ -180,6 +180,7 @@ pub(crate) async fn mining_template(
                     crate::chain::mining::MiningError::PayoutLock => Failure::invalid(
                         "mining payouts require a direct or threshold ML-DSA-65 address",
                     ),
+                    crate::chain::mining::MiningError::Busy => Failure::busy(),
                     _ => Failure::unavailable("no work template is available yet"),
                 })
         })

@@ -107,6 +107,13 @@ impl FinalityActor {
             return Ok(false);
         }
         self.availability_receipt = Some(receipt);
+        let (height, view) = self.position();
+        tracing::debug!(
+            target: "tenrai_node::finality_timing",
+            height,
+            view,
+            "finality availability receipt installed"
+        );
         Ok(true)
     }
 
@@ -400,10 +407,16 @@ impl FinalityActor {
         if self.pending_outbound.is_empty() {
             return Ok(());
         }
+        let sync_started = tracing::enabled!(
+            target: "tenrai_node::finality_timing",
+            tracing::Level::DEBUG
+        )
+        .then(std::time::Instant::now);
         self.chain()?
             .store()
             .sync_logged()
             .map_err(ValidatorJournalError::from)?;
+        let sync_millis = sync_started.map(|started| started.elapsed().as_millis());
         while let Some(message) = self.pending_outbound.front().cloned() {
             match node.publish_consensus(message) {
                 Ok(()) => {
@@ -411,6 +424,17 @@ impl FinalityActor {
                         .pending_outbound
                         .pop_front()
                         .expect("the queued consensus message was present");
+                    if let ConsensusMessage::Proposal(envelope) = &published {
+                        let body = envelope.proposal().body();
+                        tracing::debug!(
+                            target: "tenrai_node::finality_timing",
+                            height = body.height(),
+                            view = body.view(),
+                            candidate = %body.candidate_id(),
+                            ?sync_millis,
+                            "finality proposal published to overlay"
+                        );
+                    }
                     node.pin_durable_own_message(published)?;
                 }
                 Err(ConsensusChannelError::Full | ConsensusChannelError::Unavailable) => break,

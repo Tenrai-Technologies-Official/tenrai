@@ -345,21 +345,28 @@ impl TraiDagStore {
     /// Puts every logged record on disk.
     #[track_caller]
     pub fn sync_logged(&self) -> Result<(), StoreError> {
+        let requested = std::time::Instant::now();
         let _guard = self
             .durability_lock
             .lock()
             .map_err(|_| StoreError::DurabilityLockPoisoned)?;
+        let started = std::time::Instant::now();
+        let wait = started.duration_since(requested);
         if !self.logged.swap(false, Ordering::AcqRel) {
+            note_slow_sync(
+                wait,
+                std::time::Duration::ZERO,
+                std::panic::Location::caller(),
+            );
             return Ok(());
         }
-        let started = std::time::Instant::now();
         let synced =
             durability_test_hook().and_then(|()| self.db.flush_wal(true).map_err(StoreError::from));
         if let Err(error) = synced {
             self.logged.store(true, Ordering::Release);
             return Err(error);
         }
-        note_slow_sync(started.elapsed(), std::panic::Location::caller());
+        note_slow_sync(wait, started.elapsed(), std::panic::Location::caller());
         Ok(())
     }
 
@@ -371,6 +378,7 @@ impl TraiDagStore {
 
     #[track_caller]
     pub(crate) fn write_sync(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let requested = std::time::Instant::now();
         let _guard = self
             .durability_lock
             .lock()
@@ -388,7 +396,11 @@ impl TraiDagStore {
             self.logged.store(true, Ordering::Release);
             return Err(error);
         }
-        note_slow_sync(started.elapsed(), std::panic::Location::caller());
+        note_slow_sync(
+            started.duration_since(requested),
+            started.elapsed(),
+            std::panic::Location::caller(),
+        );
         Ok(())
     }
 }
@@ -412,8 +424,17 @@ fn run_durability_test_hook() -> Result<(), StoreError> {
     }
 }
 
-fn note_slow_sync(took: std::time::Duration, at: &std::panic::Location<'_>) {
-    if took >= SLOW_SYNC_WRITE {
-        tracing::debug!(millis = took.as_millis(), %at, "durable write was slow");
+fn note_slow_sync(
+    wait: std::time::Duration,
+    took: std::time::Duration,
+    at: &std::panic::Location<'_>,
+) {
+    if wait.saturating_add(took) >= SLOW_SYNC_WRITE {
+        tracing::debug!(
+            millis = took.as_millis(),
+            durability_wait_ms = wait.as_millis(),
+            %at,
+            "durable write was slow"
+        );
     }
 }

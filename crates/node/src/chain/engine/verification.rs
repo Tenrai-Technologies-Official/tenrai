@@ -130,8 +130,8 @@ impl CutEngine {
 
     pub(crate) fn try_prepare_live_work(
         &mut self,
-        header: tenrai_traidag::WorkHeader,
-        body: tenrai_traidag::WorkBody,
+        header: &tenrai_traidag::WorkHeader,
+        body: &tenrai_traidag::WorkBody,
     ) -> Result<PreparedRawWorkAdmission, CutEngineError> {
         let current = self
             .chain
@@ -142,12 +142,19 @@ impl CutEngine {
             .height()
             .checked_add(1)
             .ok_or(crate::chain::follow::FollowError::Height)?;
-        self.pool().preflight_live_header(height, &header)?;
+        self.pool().preflight_live_header(height, header)?;
 
         let phase = RawWorkAdmissionPhase::Availability;
         let evidence_state = Self::checked_evidence_state(current, phase, header.block_id())?;
-        self.try_ensure_anchor_for_raw_work(height, &header)?;
-        self.prepare_checked_raw_work(head, phase, height, header, body, evidence_state)
+        self.try_ensure_anchor_for_raw_work(height, header)?;
+        self.prepare_checked_raw_work(
+            head,
+            phase,
+            height,
+            header.clone(),
+            body.clone(),
+            evidence_state,
+        )
     }
 
     pub(in crate::chain) fn prepare_live_header_at(

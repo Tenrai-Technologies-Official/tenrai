@@ -343,7 +343,7 @@ impl NodeHost {
                 if Instant::now() >= deadline {
                     return Err(HostError::Busy);
                 }
-                Ok(engine.try_prepare_live_work(header.clone(), body.clone()))
+                Ok(engine.try_prepare_live_work(header, body))
             })??;
             match prepared {
                 Err(

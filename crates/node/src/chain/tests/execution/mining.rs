@@ -153,6 +153,18 @@ fn an_unexpired_template_assignment_survives_an_anchor_rollover() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+fn template_slot_when_idle(node: &CutEngine, height: u64) -> Option<TemplateSlot> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match node.template_slot(height) {
+            Err(MiningError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 #[test]
 fn a_validator_finds_its_committee_seat_for_templates_and_others_have_none() {
     let path = directory("template-seat");
@@ -160,22 +172,71 @@ fn a_validator_finds_its_committee_seat_for_templates_and_others_have_none() {
     node.advance().unwrap();
     let height = node.work_anchor().unwrap().finalized_height();
     assert_eq!(
-        node.template_slot(height),
+        template_slot_when_idle(&node, height),
         None,
         "a node that does not validate"
     );
 
     let member = crate::chain::engine::tests::seats()[0].seed.public_key();
     node.mempool().set_template_member(Some(*member.as_bytes()));
-    assert_eq!(node.template_slot(height), TemplateSlot::new(0, 1));
+    assert_eq!(
+        template_slot_when_idle(&node, height),
+        TemplateSlot::new(0, 1)
+    );
 
     let outside = [7; tenrai_primitives::MLDSA65_PUBLIC_KEY_BYTES];
     node.mempool().set_template_member(Some(outside));
     assert_eq!(
-        node.template_slot(height),
+        template_slot_when_idle(&node, height),
         None,
         "a key outside the committee has no seat"
     );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_cold_template_seat_yields_to_an_install_but_empty_work_can_continue() {
+    let path = directory("template-seat-busy");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let height = node.work_anchor().unwrap().finalized_height();
+    let rules = node.chain().rules().genesis().execution_rules();
+    let member = crate::chain::engine::tests::seats()[0].seed.public_key();
+    node.mempool().set_template_member(Some(*member.as_bytes()));
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+    let transaction = pooled_payment(&node);
+    let transaction_id = transaction.transaction_id();
+    let length = transaction.canonical_bytes().len();
+    let mass = rules.ledger().mass_rules().mass(&transaction).unwrap();
+    node.accept_admitted_transaction(transaction, length, mass, MempoolFee::new(1, mass), true)
+        .unwrap();
+
+    let result = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let node = &node;
+        node.chain().store().with_install_lock_for_test(|| {
+            scope.spawn(move || {
+                let _ = send.send((node.work_template(payout, 0), node.work_template(payout, 1)));
+            });
+            receive.recv_timeout(std::time::Duration::from_secs(2))
+        })
+    });
+    let (empty, full) = result.expect("templates must not wait for the install lock");
+    let empty = empty.unwrap();
+    let body =
+        WorkBody::from_bytes(&hex::decode(empty.body_hex).unwrap(), rules.work_body()).unwrap();
+    assert!(body.transactions().is_empty());
+    assert!(matches!(full, Err(MiningError::Busy)));
+    assert_eq!(
+        template_slot_when_idle(&node, height),
+        TemplateSlot::new(0, 1)
+    );
+    let retry = node.work_template(payout, 1).unwrap();
+    let body =
+        WorkBody::from_bytes(&hex::decode(retry.body_hex).unwrap(), rules.work_body()).unwrap();
+    assert_eq!(body.transactions().len(), 1);
+    assert_eq!(body.transactions()[0].transaction_id(), transaction_id);
     drop(node);
     let _ = std::fs::remove_dir_all(&path);
 }

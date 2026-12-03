@@ -80,24 +80,29 @@ impl Mempool {
     }
 
     /// The member's seat at `height`; `find` looks it up once a height.
-    pub(crate) fn template_slot(
+    pub(crate) fn template_slot<E>(
         &self,
         height: u64,
-        find: impl FnOnce(&[u8; MLDSA65_PUBLIC_KEY_BYTES]) -> Option<TemplateSlot>,
-    ) -> Option<TemplateSlot> {
+        find: impl FnOnce(&[u8; MLDSA65_PUBLIC_KEY_BYTES]) -> Result<Option<TemplateSlot>, E>,
+    ) -> Result<Option<TemplateSlot>, E> {
         let member = {
-            let templates = self.templates.lock().ok()?;
+            let Ok(templates) = self.templates.lock() else {
+                return Ok(None);
+            };
             if let Some((at, seat)) = templates.slots.seat
                 && at == height
             {
-                return seat;
+                return Ok(seat);
             }
-            templates.slots.member.clone()?
+            let Some(member) = templates.slots.member.clone() else {
+                return Ok(None);
+            };
+            member
         };
-        let seat = find(&member);
+        let seat = find(&member)?;
         if let Ok(mut templates) = self.templates.lock() {
             templates.slots.seat = Some((height, seat));
         }
-        seat
+        Ok(seat)
     }
 }
