@@ -2,7 +2,10 @@ use super::{
     Context, deliver,
     tune::{Limits, Tuner},
 };
-use crate::{cli::Tuning, job::Cursor};
+use crate::{
+    cli::Tuning,
+    job::{BLOCK_TRACE_TARGET, Cursor},
+};
 use std::time::{Duration, Instant};
 
 const BATCH: u32 = 32;
@@ -37,6 +40,11 @@ pub(super) fn run(thread: u32, unit: usize, tuning: Tuning, (work, solutions, st
             hashed += 1;
             match job.value(thread, counter) {
                 Ok(value) if value <= job.target => {
+                    if job.is_block(&value)
+                        && tracing::enabled!(target: BLOCK_TRACE_TARGET, tracing::Level::DEBUG)
+                    {
+                        job.trace_block_find(unit, thread, counter);
+                    }
                     deliver(&solutions, job.solution(unit, thread, counter, value));
                 }
                 Ok(_) => {}

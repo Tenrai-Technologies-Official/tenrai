@@ -6,10 +6,13 @@ use std::{
     time::Duration,
 };
 use tenrai_mining::{NONCE_OFFSET, POW_PREIMAGE_BYTES, TenQContext, TenQContextError, nonce};
+use tenrai_primitives::Hash384;
+use tenrai_traidag::{TENQ_POW_DOMAIN, WORK_HEADER_BYTES, WorkHeader};
 use tokio::sync::mpsc;
 
 const GPU_UNIT_BASE: u32 = 0x8000_0000;
 const SOLUTION_QUEUE: usize = 256;
+pub(crate) const BLOCK_TRACE_TARGET: &str = "tenrai_miner::block_candidate";
 
 pub(crate) struct Job {
     pub id: String,
@@ -104,6 +107,15 @@ pub(crate) const fn gpu_unit(index: usize) -> u32 {
     GPU_UNIT_BASE | index as u32
 }
 
+pub(crate) fn candidate_block_id(
+    mut header: [u8; WORK_HEADER_BYTES],
+    nonce: [u8; 32],
+) -> Option<Hash384> {
+    let offset = NONCE_OFFSET - TENQ_POW_DOMAIN.len();
+    header[offset..offset + nonce.len()].copy_from_slice(&nonce);
+    Some(WorkHeader::from_bytes(&header).ok()?.block_id())
+}
+
 impl Job {
     pub(crate) fn new(
         id: String,
@@ -158,6 +170,15 @@ impl Job {
 
     pub(crate) fn is_block(&self, value: &[u8; 32]) -> bool {
         value <= &self.block_target
+    }
+
+    pub(crate) fn trace_block_find(&self, device: usize, unit: u32, counter: u64) {
+        let header = self.preimage[TENQ_POW_DOMAIN.len()..]
+            .try_into()
+            .expect("fixed work header");
+        if let Some(block_id) = candidate_block_id(header, self.nonce(unit, counter)) {
+            tracing::debug!(target: BLOCK_TRACE_TARGET, %block_id, device, "Block candidate found");
+        }
     }
 
     pub(crate) fn consumed(&self) -> bool {

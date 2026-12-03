@@ -119,6 +119,7 @@ impl Session<'_> {
             return self.flush_confirmed(wire, false).await;
         }
 
+        let first = self.next_id;
         let mut submits = Vec::with_capacity(serials.len());
         for serial in serials {
             let position = self
@@ -137,6 +138,10 @@ impl Session<'_> {
                     .context("queued block could not be submitted")?,
             );
         }
-        wire.submit_batch(submits).await
+        wire.submit_batch(submits).await?;
+        for id in first..self.next_id {
+            self.trace_submission(id);
+        }
+        Ok(())
     }
 }

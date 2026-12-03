@@ -1,5 +1,7 @@
 use super::*;
 use crate::benchmark::synthetic_preimage;
+use std::io::Write;
+use std::sync::Mutex;
 use tenrai_mining::{console::Finds, stratum::PROTOCOL};
 use tenrai_primitives::Hash384;
 use tenrai_primitives::params::network::Ports;
@@ -78,6 +80,66 @@ fn find(block: bool) -> Solution {
         block,
         nonce: [0; 32],
     }
+}
+
+#[derive(Clone, Default)]
+struct CandidateLog(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CandidateLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CandidateLog {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(format!(
+                "warn,tenrai_miner=info,tenrai_mining=info,{BLOCK_TRACE_TARGET}=debug"
+            )))
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+fn candidate_event<'a>(output: &'a str, block_id: Hash384, message: &str) -> &'a str {
+    let id = block_id.to_hex();
+    let mut lines = output
+        .lines()
+        .filter(|line| line.contains(&id) && line.contains(message));
+    let event = lines.next().expect("candidate event");
+    assert!(lines.next().is_none(), "duplicate candidate event: {event}");
+    event
+}
+
+fn expected_block_id(notice: &JobNotice, nonce: [u8; 32]) -> Hash384 {
+    let header = WorkHeader::from_bytes(&hex::decode(&notice.header).unwrap()).unwrap();
+    WorkHeader::new(
+        header.chain_id(),
+        header.work_ref(),
+        header.parents_root(),
+        header.payload_root(),
+        header.payload_length(),
+        header.payload_mass(),
+        header.reward_lock(),
+        nonce,
+        header.extranonce(),
+    )
+    .unwrap()
+    .block_id()
 }
 
 fn recent(single_block: bool) -> Recent {
@@ -538,6 +600,7 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
+    let (log, _subscriber) = CandidateLog::capture();
     let ServerMessage::Response {
         id,
         outcome: Ok(mut result),
@@ -568,6 +631,9 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     let mut wire = Wire::new(client, Protocol::V1);
     let mut peer = Framed::new(peer, LinesCodec::new());
     let active = work.current().unwrap();
+    let left_local = expected_block_id(&head, active.nonce(0, 42));
+    active.trace_block_find(0, 0, 42);
+    active.trace_block_find(0, 0, 0);
     session
         .send_solution(&mut wire, active.solution(0, 0, 0, [0; 32]))
         .await
@@ -576,6 +642,7 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     session.batch.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(1);
     let next = work.current().unwrap();
     assert_eq!(next.id, next_notice.job_id);
+    next.trace_block_find(0, 0, 0);
     session
         .send_solution(&mut wire, next.solution(0, 0, 0, [0; 32]))
         .await
@@ -590,6 +657,11 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     assert_eq!(frame["params"][1][1], next_notice.job_id);
     assert_eq!(session.pending.len(), 2);
     assert!(session.held.is_empty());
+    let block_ids = [(&head, 0), (&next_notice, 1)].map(|(notice, index)| {
+        let nonce = decode32(frame["params"][index][2].as_str().unwrap()).unwrap();
+        expected_block_id(notice, nonce)
+    });
+    assert_ne!(block_ids[0], block_ids[1]);
 
     session
         .handle(ServerMessage::reply(json!(first), json!(true)))
@@ -605,6 +677,26 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         .unwrap();
     assert!(session.pending.is_empty());
     assert!(session.promoted.is_empty());
+    let output = log.text();
+    candidate_event(&output, left_local, "Block candidate found");
+    assert_eq!(output.matches(&left_local.to_hex()).count(), 1);
+    assert_eq!(
+        output
+            .matches("Stratum block candidate acknowledged")
+            .count(),
+        2
+    );
+    for (index, block_id) in block_ids.into_iter().enumerate() {
+        let request = format!("request_id={}", first + index as u64);
+        candidate_event(&output, block_id, "Block candidate found");
+        let sent = candidate_event(&output, block_id, "Stratum block candidate submitted");
+        let reply = candidate_event(&output, block_id, "Stratum block candidate acknowledged");
+        assert!(sent.contains(&request), "{sent}");
+        assert!(
+            reply.contains(&request) && reply.contains("result=\"accepted\""),
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -966,7 +1058,15 @@ async fn another_bridges_extras_do_not_end_the_session() {
         .handle(ServerMessage::Other("client.show_message".into()))
         .await
         .unwrap();
-    session.pending.insert(9, (0, false, 0));
+    session.pending.insert(
+        9,
+        PendingSubmit {
+            device: 0,
+            block: false,
+            height: 0,
+            block_id: None,
+        },
+    );
     assert!(
         session
             .handle(ServerMessage::reply(json!("9"), json!(true)))
@@ -1136,7 +1236,15 @@ async fn refusals_bans_and_foreign_protocols_end_the_session() {
             .await
             .is_err()
     );
-    session.pending.insert(9, (0, false, 0));
+    session.pending.insert(
+        9,
+        PendingSubmit {
+            device: 0,
+            block: false,
+            height: 0,
+            block_id: None,
+        },
+    );
     let banned = ServerMessage::reject(json!(9), RejectReason::Banned);
     let error = session.handle(banned).await.unwrap_err();
     assert!(error.to_string().contains("banned"), "{error}");
@@ -1147,7 +1255,15 @@ async fn stale_and_unknown_replies_are_not_counted_as_accepted() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
-    session.pending.insert(9, (0, false, 0));
+    session.pending.insert(
+        9,
+        PendingSubmit {
+            device: 0,
+            block: false,
+            height: 0,
+            block_id: None,
+        },
+    );
     let stale = ServerMessage::reject(json!(9), RejectReason::StaleJob);
     assert!(!session.handle(stale).await.unwrap());
     assert!(
@@ -1206,12 +1322,115 @@ fn unanswered_submissions_are_bounded() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
     let mut session = session(&shared, &pool, &mut tenq);
-    session.recent.push_back(recent(false));
+    let (_log, _subscriber) = CandidateLog::capture();
+    let mut job = recent(false);
+    job.notice = Some(notice());
+    session.recent.push_back(job);
+    let first = session.next_id;
     for _ in 0..MAX_PENDING + 10 {
         session.sent.clear();
-        session.submit(find(false));
+        assert!(session.submit(find(true)).is_some());
     }
     assert_eq!(session.pending.len(), MAX_PENDING);
+    assert!(
+        session
+            .pending
+            .values()
+            .all(|pending| pending.block_id.is_some())
+    );
+    assert!(!session.settle(first, Ok(json!(true))));
+}
+
+#[tokio::test]
+async fn native_block_candidate_responses_are_traced_once_by_request() {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    let mut job = recent(false);
+    let notice = notice();
+    job.notice = Some(notice.clone());
+    session.recent.push_back(job);
+    {
+        let _quiet = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+        let untraced = session.next_id;
+        assert!(session.submit(find(true)).is_some());
+        assert_eq!(session.pending[&untraced].block_id, None);
+        assert!(session.settle(untraced, Ok(json!(true))));
+    }
+    let (log, _subscriber) = CandidateLog::capture();
+    tracing::info!(target: "tenrai_miner", "device report");
+    let (client, peer) = tokio::io::duplex(8192);
+    let mut wire = Wire::new(client, Protocol::V1);
+    let mut peer = Framed::new(peer, LinesCodec::new());
+
+    let mut submitted = Vec::new();
+    for (nonce, outcome) in [
+        ([11; 32], Ok(json!(true))),
+        (
+            [12; 32],
+            Err((RejectReason::StaleJob.code(), "old job".into())),
+        ),
+        (
+            [13; 32],
+            Err((RejectReason::RateLimited.code(), "rate limit".into())),
+        ),
+    ] {
+        session
+            .send_confirmed(
+                &mut wire,
+                Solution {
+                    nonce,
+                    ..find(true)
+                },
+            )
+            .await
+            .unwrap();
+        let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(frame["method"], "mining.submit");
+        let id = response_id(&frame["id"]).unwrap();
+        let block_id = expected_block_id(&notice, nonce);
+        assert_eq!(
+            decode32(frame["params"][2].as_str().unwrap()).unwrap(),
+            nonce
+        );
+        assert_eq!(session.pending[&id].block_id, Some(block_id));
+        submitted.push((id, block_id, outcome));
+    }
+    for (index, (id, _, outcome)) in submitted.iter().enumerate().rev() {
+        let reply = ServerMessage::Response {
+            id: json!(id),
+            outcome: outcome.clone(),
+        };
+        assert_eq!(session.handle(reply).await.unwrap(), index == 0);
+        assert!(
+            !session
+                .handle(ServerMessage::reply(json!(id), json!(true)))
+                .await
+                .unwrap()
+        );
+    }
+    assert!(session.pending.is_empty());
+    let output = log.text();
+    assert!(output.contains("device report"));
+    assert_eq!(
+        output
+            .matches("Stratum block candidate acknowledged")
+            .count(),
+        3
+    );
+    for ((id, block_id, _), result) in submitted.iter().zip(["accepted", "stale", "rejected"]) {
+        let request = format!("request_id={id}");
+        let sent = candidate_event(&output, *block_id, "Stratum block candidate submitted");
+        let reply = candidate_event(&output, *block_id, "Stratum block candidate acknowledged");
+        assert!(sent.contains(&request), "{sent}");
+        assert!(
+            reply.contains(&request) && reply.contains(&format!("result=\"{result}\"")),
+            "{reply}"
+        );
+    }
 }
 
 #[test]

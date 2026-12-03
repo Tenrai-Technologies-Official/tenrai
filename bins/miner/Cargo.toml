@@ -32,5 +32,6 @@ tenrai-traidag = { path = "../../crates/traidag" }
 rcgen.workspace = true
 reqwest.workspace = true
 tower.workspace = true
+tracing-subscriber.workspace = true
 tenrai-node = { path = "../../crates/node" }
 tenrai-stratum-bridge = { path = "../stratum-bridge" }

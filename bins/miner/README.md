@@ -81,6 +81,10 @@ development node, start the node with `tenraid run --network development --mine-
 A config file uses the long option names. Command-line values override single
 settings and append to lists.
 
+Set `RUST_LOG` to `warn,tenrai_miner=info,tenrai_mining=info,tenrai_miner::block_candidate=debug`
+to trace block finds, Stratum submissions and replies alongside the normal device reports.
+GPU finds are logged before CPU verification and submission limits.
+
 ```json
 {
   "mining-address": "trai1...",

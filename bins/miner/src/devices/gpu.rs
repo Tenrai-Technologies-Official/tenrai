@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     cli::Tuning,
-    job::{Cursor, Job, Work, gpu_unit},
+    job::{BLOCK_TRACE_TARGET, Cursor, Job, Work, gpu_unit},
 };
 use anyhow::{Context as _, Result, ensure};
 use cudarc::driver::{DriverError, sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY};
@@ -266,6 +266,13 @@ fn mine(
             };
         let active = (duty_cycle < 100).then(|| started.elapsed());
         device.add_hashes(u64::from(batch));
+        if tracing::enabled!(target: BLOCK_TRACE_TARGET, tracing::Level::DEBUG) {
+            for (counter, value) in &found {
+                if job.is_block(value) {
+                    job.trace_block_find(unit, nonce_unit, *counter);
+                }
+            }
+        }
         if found.len() > MAX_FINDS {
             let blocks = found
                 .iter()

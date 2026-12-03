@@ -5,7 +5,7 @@ use super::{
 use crate::{
     cli::{Pool, StratumSettings},
     devices::dropped,
-    job::{Job, Solution, SolutionReceiver, Work},
+    job::{BLOCK_TRACE_TARGET, Job, Solution, SolutionReceiver, Work, candidate_block_id},
     stats::{Link, Outcome, Stats},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -33,7 +33,8 @@ use tenrai_primitives::{
     params::mining::{JOB_MAX_AGE, SESSION_JOBS, WAIT_REMINDER},
 };
 use tenrai_traidag::{
-    Network, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WorkHeader, require_mainnet_chain_anchor,
+    Network, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WORK_HEADER_BYTES, WorkHeader,
+    require_mainnet_chain_anchor,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -83,6 +84,21 @@ struct Recent {
     single_block: bool,
     status: JobStatus,
     notice: Option<JobNotice>,
+}
+
+impl Recent {
+    fn block_id(&self, nonce: [u8; 32]) -> Option<Hash384> {
+        let mut bytes = [0; WORK_HEADER_BYTES];
+        hex::decode_to_slice(&self.notice.as_ref()?.header, &mut bytes).ok()?;
+        candidate_block_id(bytes, nonce)
+    }
+}
+
+struct PendingSubmit {
+    device: usize,
+    block: bool,
+    height: u64,
+    block_id: Option<Hash384>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,7 +157,7 @@ struct Session<'a> {
     held: VecDeque<Solution>,
     /// The last jobs, for late finds.
     recent: VecDeque<Recent>,
-    pending: BTreeMap<u64, (usize, bool, u64)>,
+    pending: BTreeMap<u64, PendingSubmit>,
     sent: VecDeque<Instant>,
     next_id: u64,
     /// When the job being mined arrived.
@@ -624,7 +640,13 @@ impl Session<'_> {
     }
 
     fn settle(&mut self, id: u64, outcome: Result<Value, (i64, String)>) -> bool {
-        let Some((device, block, height)) = self.pending.remove(&id) else {
+        let Some(PendingSubmit {
+            device,
+            block,
+            height,
+            block_id,
+        }) = self.pending.remove(&id)
+        else {
             return false;
         };
         let outcome = match outcome {
@@ -639,6 +661,22 @@ impl Session<'_> {
             Ok(other) => Outcome::Rejected(other.to_string()),
         };
         tracing::debug!("share answered: {outcome:?}");
+        if let Some(block_id) = block_id {
+            let result = match &outcome {
+                Outcome::Accepted { .. } => "accepted",
+                Outcome::Rejected(_) => "rejected",
+                Outcome::Stale | Outcome::Lost => "stale",
+            };
+            tracing::debug!(
+                target: BLOCK_TRACE_TARGET,
+                request_id = id,
+                %block_id,
+                result,
+                device,
+                template_height = height,
+                "Stratum block candidate acknowledged"
+            );
+        }
         let accepted = matches!(outcome, Outcome::Accepted { .. });
         if !accepted
             && self.promoted.iter().any(|pending| {
@@ -1005,13 +1043,30 @@ impl Session<'_> {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let block = solution.block.then_some(solution.serial);
+        let id = self.next_id;
         if let Some(message) = self.submit(solution) {
             wire.send(message).await?;
             if let Some(serial) = block {
+                self.trace_submission(id);
                 self.activate_standby(serial);
             }
         }
         Ok(())
+    }
+
+    fn trace_submission(&self, id: u64) {
+        if let Some(pending) = self.pending.get(&id)
+            && let Some(block_id) = pending.block_id
+        {
+            tracing::debug!(
+                target: BLOCK_TRACE_TARGET,
+                request_id = id,
+                %block_id,
+                device = pending.device,
+                template_height = pending.height,
+                "Stratum block candidate submitted"
+            );
+        }
     }
 
     fn activate_standby(&mut self, predecessor: u64) {
@@ -1055,6 +1110,8 @@ impl Session<'_> {
     }
 
     fn submit(&mut self, solution: Solution) -> Option<ClientMessage> {
+        let now = Instant::now();
+        self.prune_sent(now);
         let job = self
             .recent
             .iter()
@@ -1072,8 +1129,6 @@ impl Session<'_> {
             dropped(0, 1);
             return None;
         }
-        let now = Instant::now();
-        self.prune_sent(now);
         let limit = if solution.block {
             SUBMITS_PER_SECOND
         } else {
@@ -1083,6 +1138,13 @@ impl Session<'_> {
             dropped(u64::from(solution.block), u64::from(!solution.block));
             return None;
         }
+        let block_id = if solution.block
+            && tracing::enabled!(target: BLOCK_TRACE_TARGET, tracing::Level::DEBUG)
+        {
+            job.block_id(solution.nonce)
+        } else {
+            None
+        };
         self.sent.push_back(now);
         let id = self.next_id;
         self.next_id += 1;
@@ -1095,8 +1157,15 @@ impl Session<'_> {
         if self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
         }
-        self.pending
-            .insert(id, (solution.device, solution.block, height));
+        self.pending.insert(
+            id,
+            PendingSubmit {
+                device: solution.device,
+                block: solution.block,
+                height,
+                block_id,
+            },
+        );
         Some(ClientMessage::Submit {
             id: json!(id),
             worker: self.shared.settings.worker.clone(),
