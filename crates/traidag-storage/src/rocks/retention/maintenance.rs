@@ -2,6 +2,7 @@ use super::{
     AvailabilityHistoryRetirementError, BodyPruningStoreError, BootstrapInstallError,
     CutSummaryRetirementError, FinalizedStateStoreError, HistoryRetirementError, RetentionMetadata,
     RetentionSnapshotActivationError, RetentionStoreError, StateHistoryError, TraiDagStore,
+    history_retirement::HistoryRetirementProgress,
 };
 use crate::{BodyPruningLimits, PruningPolicy, RetentionDataKind, RetentionFloors};
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
@@ -261,34 +262,13 @@ impl TraiDagStore {
 
         let plan = self.plan_next_body_pruning(genesis, pruning_limits)?;
         let Some(plan) = plan else {
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(
-                    checkpoint_updated,
-                ));
-            }
-            self.complete_body_pruning(genesis)?;
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(
-                    checkpoint_updated,
-                ));
-            }
-            let retired = self.retire_availability_history(genesis, rules, pruning_limits)?;
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(
-                    checkpoint_updated,
-                ));
-            }
-            let summaries = self.retire_cut_summaries(genesis, pruning_limits)?;
-            let items = self.retire_tsp2_items(pruning_limits, limits.keep_private_rows)?;
-            let history = self.retire_finalized_history(genesis, rules, limits)?;
-            return Ok(RetentionMaintenanceOutcome::complete(
+            return self.retire_compact_history(
+                genesis,
+                rules,
+                limits,
                 checkpoint_updated,
-                0,
-                retired.retired_cut_records(),
-                retired.released_work_records(),
-                summaries.retired_cut_summaries(),
-                retired.pending() || summaries.pending() || items || history,
-            ));
+                admitted,
+            );
         };
         let prepared = self.prepare_body_pruning_history(&plan, rules);
         if !admitted() {
@@ -358,28 +338,7 @@ impl TraiDagStore {
 
         let plan = self.plan_next_body_pruning(genesis, pruning_limits)?;
         let Some(plan) = plan else {
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
-            }
-            self.complete_body_pruning(genesis)?;
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
-            }
-            let retired = self.retire_availability_history(genesis, rules, pruning_limits)?;
-            if !admitted() {
-                return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
-            }
-            let summaries = self.retire_cut_summaries(genesis, pruning_limits)?;
-            let items = self.retire_tsp2_items(pruning_limits, limits.keep_private_rows)?;
-            let history = self.retire_finalized_history(genesis, rules, limits)?;
-            return Ok(RetentionMaintenanceOutcome::complete(
-                false,
-                0,
-                retired.retired_cut_records(),
-                retired.released_work_records(),
-                summaries.retired_cut_summaries(),
-                retired.pending() || summaries.pending() || items || history,
-            ));
+            return self.retire_compact_history(genesis, rules, limits, false, admitted);
         };
         let prepared = self.prepare_body_pruning_history(&plan, rules);
         if !admitted() {
@@ -394,6 +353,45 @@ impl TraiDagStore {
             0,
             applied.resume_after().is_some(),
         ))
+    }
+
+    fn retire_compact_history(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        limits: RetentionLimits,
+        checkpoint_updated: bool,
+        mut admitted: impl FnMut() -> bool,
+    ) -> Result<RetentionMaintenanceOutcome, RetentionMaintenanceError> {
+        let mut allowed = || admitted() && !self.cut_store_busy();
+        let mut outcome = RetentionMaintenanceOutcome::deferred_outcome(checkpoint_updated);
+
+        if !allowed() {
+            return Ok(outcome);
+        }
+        self.complete_body_pruning(genesis)?;
+        if !allowed() {
+            return Ok(outcome);
+        }
+        let retired = self.retire_availability_history(genesis, rules, limits.pruning)?;
+        outcome.retired_availability_cuts = retired.retired_cut_records();
+        outcome.released_availability_work_records = retired.released_work_records();
+        if !allowed() {
+            return Ok(outcome);
+        }
+        let summaries = self.retire_cut_summaries(genesis, limits.pruning)?;
+        outcome.retired_cut_summaries = summaries.retired_cut_summaries();
+        if !allowed() {
+            return Ok(outcome);
+        }
+        let items = self.retire_tsp2_items(limits.pruning, limits.keep_private_rows)?;
+        let history = self.retire_finalized_history(genesis, rules, limits, allowed)?;
+        outcome.deferred = history == HistoryRetirementProgress::Deferred;
+        outcome.pruning_pending = retired.pending()
+            || summaries.pending()
+            || items
+            || history != HistoryRetirementProgress::Complete;
+        Ok(outcome)
     }
 }
 

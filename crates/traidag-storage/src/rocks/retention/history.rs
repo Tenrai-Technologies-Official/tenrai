@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{CutRegistrationRecord, CutRegistrationRecordError, MAX_CUT_REGISTRATION_ENTRIES};
 use rocksdb::{Direction, IteratorMode, WriteBatch};
+use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
     CertifiedSnapshotBridgeError, EpochSnapshotOrigin, EpochState, EpochStateError, FinalizedHead,
@@ -76,6 +77,13 @@ struct RetiringCut {
     last_gone: u64,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum HistoryRetirementProgress {
+    Complete,
+    Pending,
+    Deferred,
+}
+
 /// Historical records referenced by the finalized head or the latest exportable epoch end.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::rocks) struct NamedHeights {
@@ -115,29 +123,37 @@ fn extend_epoch_origins<R: NodeReader>(
 }
 
 impl TraiDagStore {
-    /// Retires one bounded batch of old cuts; true while more wait. The rows that name a cut go
-    /// first, since each is checked against the cut as it goes.
-    pub(crate) fn retire_finalized_history(
+    /// Retires one bounded batch of old cuts. The rows that name a cut go first.
+    pub(super) fn retire_finalized_history(
         &self,
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
         limits: RetentionLimits,
-    ) -> Result<bool, HistoryRetirementError> {
+        mut admitted: impl FnMut() -> bool,
+    ) -> Result<HistoryRetirementProgress, HistoryRetirementError> {
+        use HistoryRetirementProgress::{Complete, Deferred, Pending};
+
+        if !admitted() {
+            return Ok(Deferred);
+        }
         if self.backfill_work_execution_index(genesis, limits.pruning)? {
-            return Ok(true);
+            return Ok(Pending);
         }
         let queued = self.queued_work(genesis, rules)?;
         // A stale head yields a lower safe floor and retains more history.
         let named = self.heights_named_lately(genesis, rules)?;
         let mut kept = self.heights_kept_for_good(limits.kept_height)?;
         kept.extend(&named.origins);
+        if !admitted() {
+            return Ok(Deferred);
+        }
         let (heights, keep_from) = {
             let _guard = self
                 .install_lock
                 .lock()
                 .map_err(|_| HistoryRetirementError::LockPoisoned)?;
             if self.read_body_pruning_cursor()?.is_some() {
-                return Ok(true);
+                return Ok(Pending);
             }
             self.retire_cuts_no_longer_named(genesis, rules, &kept, &queued)?;
             let keep_from = self
@@ -145,7 +161,7 @@ impl TraiDagStore {
                 .min(self.compact_retention_target(genesis)?);
             let cursor = self.read_history_retirement_cursor()?;
             if cursor >= keep_from {
-                return Ok(false);
+                return Ok(Complete);
             }
             let heights =
                 self.retiring_heights(cursor, keep_from, limits.pruning.maximum_cut_records())?;
@@ -155,40 +171,58 @@ impl TraiDagStore {
             .last()
             .map_or(keep_from, |(height, _)| height.saturating_add(1));
 
+        if !admitted() {
+            return Ok(Deferred);
+        }
         if self.retire_private_funding_before(
             rules,
             next,
             MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
         )? == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
         {
-            return Ok(true);
+            return Ok(Pending);
+        }
+        if !admitted() {
+            return Ok(Deferred);
         }
         let locations = self.prune_finalized_transaction_locations_before(
             next,
             MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS,
         )?;
         if locations.pruned_records() == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
-            return Ok(true);
+            return Ok(Pending);
+        }
+        if !admitted() {
+            return Ok(Deferred);
         }
         if self.retire_lock_history_below(next, MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS)?
             == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS
         {
-            return Ok(true);
+            return Ok(Pending);
         }
 
+        if !admitted() {
+            return Ok(Deferred);
+        }
         if self.retire_tsp2_metadata_below(next, limits.pruning.maximum_cut_records())?
             == limits.pruning.maximum_cut_records()
         {
-            return Ok(true);
+            return Ok(Pending);
         }
-        let _guard = self
+        if !admitted() {
+            return Ok(Deferred);
+        }
+        let asked = Instant::now();
+        let guard = self
             .install_lock
             .lock()
             .map_err(|_| HistoryRetirementError::LockPoisoned)?;
+        let started = Instant::now();
         let kept_states = self.states_at(&kept)?;
         let mut held = self.read_history_retirement_held()?;
         let held_before = held.len();
         let mut batch = WriteBatch::default();
+        let cut_records = heights.len();
         for (height, cut_id) in heights {
             if !kept.contains(&height) {
                 let cut = RetiringCut {
@@ -210,8 +244,21 @@ impl TraiDagStore {
             next.to_be_bytes(),
         );
         self.stage_compact_history_floor(&mut batch, next)?;
+        let prepare = started.elapsed();
         self.write_sync(batch)?;
-        Ok(next < keep_from)
+        let elapsed = started.elapsed();
+        drop(guard);
+        if elapsed >= Duration::from_millis(250) {
+            tracing::warn!(
+                next,
+                cut_records,
+                lock_wait_ms = started.duration_since(asked).as_millis(),
+                prepare_ms = prepare.as_millis(),
+                write_ms = elapsed.saturating_sub(prepare).as_millis(),
+                "finalized history retirement batch was slow"
+            );
+        }
+        Ok(if next < keep_from { Pending } else { Complete })
     }
 
     /// The cuts the retirement went past while the head named them go once it no longer does.

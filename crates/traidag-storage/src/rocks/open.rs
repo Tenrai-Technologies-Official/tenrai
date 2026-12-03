@@ -340,12 +340,16 @@ impl TraiDagStore {
             .fetch_max(height, Ordering::AcqRel);
     }
 
+    pub(super) fn cut_store_busy(&self) -> bool {
+        self.cuts_in_store.load(Ordering::Acquire) > 0
+    }
+
     /// Holds a long read of a view back while a cut is checked or installed, so a package walk
     /// takes the disk only beside the cuts; a cut that takes longer than this is not waited out.
     pub(crate) fn step_aside_for_cuts(&self) {
         const LONGEST: std::time::Duration = std::time::Duration::from_secs(2);
         let until = std::time::Instant::now() + LONGEST;
-        while self.cuts_in_store.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        while self.cut_store_busy() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
