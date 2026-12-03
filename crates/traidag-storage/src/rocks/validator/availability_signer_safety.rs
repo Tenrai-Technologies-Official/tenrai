@@ -327,7 +327,8 @@ impl TraiDagStore {
         {
             return Err(AvailabilitySignerSafetyStoreError::InvalidViewFloor);
         }
-        if let Some(previous) = availability_view_floor(self, signer_index)?
+        let previous_floor = availability_view_floor(self, signer_index)?;
+        if let Some(previous) = previous_floor
             && (previous.target_height() > context.target_height()
                 || (previous.target_height() == context.target_height()
                     && (previous.context() != context || previous.view() > exclusive_view)))
@@ -388,15 +389,19 @@ impl TraiDagStore {
                 break;
             }
         }
+        let floor = AvailabilityProposalIntentSlot::from_context(context, exclusive_view);
+        if !needs_layout_marker && selected.is_empty() && previous_floor == Some(floor) {
+            // A failed write can leave a visible floor that still needs a WAL sync.
+            self.sync_logged()?;
+            return Ok(0);
+        }
+
         let mut batch = WriteBatch::default();
         if needs_layout_marker {
             add_availability_signer_safety_layout_marker(self, &mut batch)?;
         }
         let mut floor_record = vec![VIEW_FLOOR_VERSION];
-        floor_record.extend_from_slice(&proposal_slot_key(
-            signer_index,
-            AvailabilityProposalIntentSlot::from_context(context, exclusive_view),
-        ));
+        floor_record.extend_from_slice(&proposal_slot_key(signer_index, floor));
         batch.put_cf(
             &self.cf(schema::CF_META)?,
             view_floor_key(self, signer_index),

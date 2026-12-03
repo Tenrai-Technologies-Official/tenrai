@@ -108,8 +108,32 @@ fn a_synced_floor_survives_restart_and_forbids_recreating_pruned_slots() {
             .unwrap(),
         1
     );
+    let sequence = store.db.latest_sequence_number();
+    assert_eq!(
+        store
+            .prune_availability_intents_before_view(rules(), 1, context, 33, 96)
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.db.latest_sequence_number(), sequence);
+    assert_eq!(
+        store
+            .prune_availability_intents_before_view(rules(), 1, context, 34, 96)
+            .unwrap(),
+        0
+    );
+    assert!(store.db.latest_sequence_number() > sequence);
     drop(store);
     let store = reopen(&path);
+    assert!(matches!(
+        store.reserve_availability_proposal(
+            rules(),
+            1,
+            AvailabilityProposalIntentSlot::from_context(context, 33),
+            b"new"
+        ),
+        Err(AvailabilitySignerSafetyStoreError::StaleView)
+    ));
     assert!(matches!(
         store.reserve_availability_proposal(rules(), 1, old_proposal, b"new"),
         Err(AvailabilitySignerSafetyStoreError::StaleView)
@@ -267,6 +291,61 @@ fn a_failed_floor_sync_cannot_delete_the_old_equivocation_guard() {
     );
     assert!(matches!(
         store.reserve_availability_proposal(rules(), 1, slot, b"conflict"),
+        Err(AvailabilitySignerSafetyStoreError::StaleView)
+    ));
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn visible_availability_floor_retry_syncs_the_log_without_rewriting() {
+    let path = test_directory("availability-view-floor-visible-write");
+    let store = reopen(&path);
+    let context = outcome_at(7, 11, hash(6), hash(7)).context();
+    checkpoint(&store, context, 64, None, None);
+    store
+        .prune_availability_intents_before_view(rules(), 1, context, 33, 96)
+        .unwrap();
+    let metadata = store.cf(schema::CF_META).unwrap();
+    let mut key = b"TRAI_AVAILABILITY_VIEW_FLOOR_V1".to_vec();
+    key.extend_from_slice(&1_u32.to_be_bytes());
+    key.extend_from_slice(identity().chain_id().as_bytes());
+    let mut visible_floor = store.db.get_cf(&metadata, &key).unwrap().unwrap();
+    let view_offset = visible_floor.len() - 8;
+    visible_floor[view_offset..].copy_from_slice(&34_u64.to_be_bytes());
+    // Model a floor visible in RocksDB before the caller can rely on its durability.
+    let mut pending = rocksdb::WriteBatch::default();
+    pending.put_cf(&metadata, key, visible_floor);
+    store.write_logged(pending).unwrap();
+    drop(metadata);
+    assert!(store.has_logged_records());
+
+    let sequence = store.db.latest_sequence_number();
+    super::super::DURABILITY_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| {
+            Err(super::super::StoreError::DurabilityLockPoisoned)
+        }))
+    });
+    assert!(matches!(
+        store.prune_availability_intents_before_view(rules(), 1, context, 34, 96),
+        Err(AvailabilitySignerSafetyStoreError::Storage(_))
+    ));
+    assert!(store.has_logged_records());
+    assert_eq!(store.db.latest_sequence_number(), sequence);
+    assert_eq!(
+        store
+            .prune_availability_intents_before_view(rules(), 1, context, 34, 96)
+            .unwrap(),
+        0
+    );
+    assert!(!store.has_logged_records());
+    assert_eq!(store.db.latest_sequence_number(), sequence);
+
+    drop(store);
+    let store = reopen(&path);
+    let closed = AvailabilityProposalIntentSlot::from_context(context, 33);
+    assert!(matches!(
+        store.reserve_availability_proposal(rules(), 1, closed, b"new"),
         Err(AvailabilitySignerSafetyStoreError::StaleView)
     ));
     drop(store);
