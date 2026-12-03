@@ -102,9 +102,16 @@ pub(super) fn handle_consensus_event(
             ConsensusResponseLookup::Matched(queued)
                 if super::runner::failed_on_duplicate(state, &peer, connection_id) =>
             {
+                trace_proposal_delivery(
+                    &queued.message,
+                    peer,
+                    Some(request_id),
+                    "retry_connection",
+                );
                 defer_response(state, peer, queued, RetryClass::Busy);
             }
-            ConsensusResponseLookup::Matched(_) => {
+            ConsensusResponseLookup::Matched(queued) => {
+                trace_proposal_delivery(&queued.message, peer, Some(request_id), "failed");
                 debug!(peer = %peer, %error, "validator overlay consensus request failed");
                 disconnect_peer(swarm, state, peer, false);
             }
@@ -171,6 +178,7 @@ fn flush_due_outbound_at(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState, 
                     view = body.view(),
                     candidate = %body.candidate_id(),
                     %peer,
+                    %request_id,
                     "finality proposal sent"
                 );
             }
@@ -333,6 +341,7 @@ fn handle_request(
         );
         return;
     };
+    trace_proposal_delivery(&message, peer, None, "received_by_overlay");
     let origin = state
         .authority
         .as_ref()
@@ -470,30 +479,39 @@ fn handle_response(
         return;
     }
     match state.consensus.complete(peer, request_id) {
-        ConsensusResponseLookup::Matched(queued) => match response {
-            ConsensusResponse::Ack => state.consensus.acknowledge(peer, queued),
-            ConsensusResponse::Reject(REJECT_BUSY) => {
-                defer_response(state, peer, queued, RetryClass::Busy)
-            }
-            ConsensusResponse::Reject(REJECT_UNAVAILABLE) => {
-                defer_response(state, peer, queued, RetryClass::Unavailable)
-            }
-            ConsensusResponse::Reject(REJECT_PROTOCOL) => protocol_violation(
-                swarm,
-                state,
-                peer,
-                invalid_data("validator peer rejected a locally valid consensus message"),
-            ),
-            ConsensusResponse::Reject(code) => {
-                protocol_violation(
+        ConsensusResponseLookup::Matched(queued) => {
+            let stage = match response {
+                ConsensusResponse::Ack => "acknowledged",
+                ConsensusResponse::Reject(REJECT_BUSY) => "retry_busy",
+                ConsensusResponse::Reject(REJECT_UNAVAILABLE) => "retry_unavailable",
+                ConsensusResponse::Reject(_) => "rejected",
+            };
+            trace_proposal_delivery(&queued.message, peer, Some(request_id), stage);
+            match response {
+                ConsensusResponse::Ack => state.consensus.acknowledge(peer, queued),
+                ConsensusResponse::Reject(REJECT_BUSY) => {
+                    defer_response(state, peer, queued, RetryClass::Busy)
+                }
+                ConsensusResponse::Reject(REJECT_UNAVAILABLE) => {
+                    defer_response(state, peer, queued, RetryClass::Unavailable)
+                }
+                ConsensusResponse::Reject(REJECT_PROTOCOL) => protocol_violation(
                     swarm,
                     state,
                     peer,
-                    invalid_data("validator peer returned an unknown consensus response"),
-                );
-                debug!(peer = %peer, code, "validator peer rejected a consensus message");
+                    invalid_data("validator peer rejected a locally valid consensus message"),
+                ),
+                ConsensusResponse::Reject(code) => {
+                    protocol_violation(
+                        swarm,
+                        state,
+                        peer,
+                        invalid_data("validator peer returned an unknown consensus response"),
+                    );
+                    debug!(peer = %peer, code, "validator peer rejected a consensus message");
+                }
             }
-        },
+        }
         // libp2p delivers replies only to locally opened requests.
         // Here the local session has ended, for example after a connection replacement.
         ConsensusResponseLookup::Missing => {
@@ -505,6 +523,27 @@ fn handle_response(
             peer,
             invalid_data("consensus response peer did not match its request"),
         ),
+    }
+}
+
+fn trace_proposal_delivery(
+    message: &ConsensusMessage,
+    peer: PeerId,
+    request_id: Option<OutboundRequestId>,
+    stage: &'static str,
+) {
+    if let ConsensusMessage::Proposal(envelope) = message {
+        let body = envelope.proposal().body();
+        debug!(
+            target: "tenrai_node::finality_timing",
+            height = body.height(),
+            view = body.view(),
+            candidate = %body.candidate_id(),
+            %peer,
+            ?request_id,
+            stage,
+            "finality proposal delivery"
+        );
     }
 }
 
