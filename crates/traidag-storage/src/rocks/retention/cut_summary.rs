@@ -190,7 +190,12 @@ impl TraiDagStore {
             next_cursor.to_be_bytes(),
         );
         let writing = acquired.map(|_| Instant::now());
-        self.write_sync(batch)?;
+        if self.cut_store_busy() || !self.try_write_sync(batch)? {
+            return Ok(CutSummaryRetirementApply {
+                retired_cut_summaries: 0,
+                pending: true,
+            });
+        }
         drop(guard);
         if let (Some(requested), Some(acquired), Some(writing)) = (requested, acquired, writing) {
             let finished = Instant::now();
@@ -218,16 +223,16 @@ impl TraiDagStore {
         height: u64,
         summary: &CutSummaryRecord,
     ) -> Result<Vec<tenrai_primitives::Hash384>, CutSummaryRetirementError> {
-        let summaries = self.cf(CF_CUT_SUMMARY)?;
+        let keys = summary
+            .rewards()
+            .iter()
+            .map(|reward| work_reward_index_key(reward.block_id))
+            .collect::<Vec<_>>();
+        let keys = keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>();
+        let indexes = self.get_values(CF_CUT_SUMMARY, &keys)?;
         let mut blocks = Vec::with_capacity(summary.rewards().len());
-        for reward in summary.rewards() {
-            let Some(index) = self
-                .db
-                .get_cf(&summaries, work_reward_index_key(reward.block_id))
-                .map_err(StoreError::from)?
-            else {
-                return Err(CutSummaryRetirementError::RewardIndexMissing);
-            };
+        for (reward, index) in summary.rewards().iter().zip(indexes) {
+            let index = index.ok_or(CutSummaryRetirementError::RewardIndexMissing)?;
             let index_bytes: &[u8] = index.as_ref();
             let stored_height: [u8; 8] = index_bytes
                 .try_into()

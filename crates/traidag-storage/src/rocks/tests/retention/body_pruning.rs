@@ -434,7 +434,22 @@ fn completed_pruning_advances_the_served_body_history_floor() {
         store.apply_body_pruning(genesis, &plan).unwrap();
         assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 100);
         assert!(store.load_body_pruning_cursor(genesis).unwrap().is_some());
-        assert_eq!(store.complete_body_pruning(genesis).unwrap(), 100);
+        let deferred = std::thread::scope(|scope| {
+            let guard = store.durability_lock.lock().unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                let _ = sender.send(store.complete_body_pruning(genesis));
+            });
+            let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
+            drop(guard);
+            result
+        })
+        .expect("body pruning must return during a durability write")
+        .unwrap();
+        assert_eq!(deferred, None);
+        assert!(store.load_body_pruning_cursor(genesis).unwrap().is_some());
+        assert_eq!(store.complete_body_pruning(genesis).unwrap(), Some(100));
         assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 100);
         assert_eq!(store.load_body_pruning_cursor(genesis).unwrap(), None);
         assert!(

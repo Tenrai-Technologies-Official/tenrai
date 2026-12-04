@@ -377,9 +377,14 @@ impl TraiDagStore {
         if !allowed() {
             return Ok(outcome);
         }
-        timing.measure(CompactPhase::BodyCompletion, || {
-            self.complete_body_pruning(genesis)
-        })?;
+        if timing
+            .measure(CompactPhase::BodyCompletion, || {
+                self.complete_body_pruning(genesis)
+            })?
+            .is_none()
+        {
+            return Ok(outcome);
+        }
         if !allowed() {
             return Ok(outcome);
         }

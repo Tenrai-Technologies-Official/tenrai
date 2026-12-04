@@ -350,12 +350,8 @@ fn retirement_releases_shared_history_once_per_cut_and_survives_restart() {
 }
 
 #[test]
-fn availability_retirement_defers_while_installation_holds_the_boundary() {
-    use std::{
-        sync::{TryLockError, mpsc},
-        thread,
-        time::{Duration, Instant},
-    };
+fn availability_retirement_defers_for_install_and_durability() {
+    use std::{sync::mpsc, thread, time::Duration};
 
     let (path, store, genesis, profile) = prepared_store("availability-history-install-turn");
     let work = available_work(profile);
@@ -368,61 +364,41 @@ fn availability_retirement_defers_while_installation_holds_the_boundary() {
     let rules = profile.into();
     let limits = BodyPruningLimits::new(1, 4).unwrap();
     let head = store.finalized_head(genesis, rules).unwrap();
-    let prepared = store
-        .prepare_availability_retirement(genesis, rules, limits)
-        .unwrap()
-        .unwrap();
-
-    let deferred = thread::scope(|scope| {
-        let (send, receive) = mpsc::channel();
-        let store = &store;
-        store.with_install_lock_for_test(|| {
+    for lock in [&store.install_lock, &store.durability_lock] {
+        let prepared = store
+            .prepare_availability_retirement(genesis, rules, limits)
+            .unwrap()
+            .unwrap();
+        let deferred = thread::scope(|scope| {
+            let guard = lock.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let store = &store;
             scope.spawn(move || {
                 let result = store.apply_prepared_availability_retirement(genesis, prepared);
                 let _ = send.send(result);
             });
-            receive.recv_timeout(Duration::from_millis(500))
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            result
         })
-    })
-    .expect("retirement must return before the held install lock is released")
-    .unwrap();
-    assert!(deferred.pending());
-    assert_eq!(deferred.retired_cut_records(), 0);
-    assert_eq!(deferred.released_work_records(), 0);
-    assert_eq!(history_references(&store, id), Some(1));
-    assert_eq!(
-        store
-            .get_value(schema::CF_RETENTION, AVAILABILITY_HISTORY_FLOOR_KEY)
-            .unwrap()
-            .unwrap(),
-        99_u64.to_be_bytes()
-    );
-
-    let prepared = store
-        .prepare_availability_retirement(genesis, rules, limits)
+        .expect("retirement must return while cut storage is busy")
         .unwrap();
-    let applied = thread::scope(|scope| {
-        let duration = Duration::from_secs(2);
-        let durability = store.durability_lock.lock().unwrap();
-        let (send, receive) = mpsc::channel();
-        let store = &store;
-        scope.spawn(move || {
-            let result = store.apply_prepared_availability_retirement(genesis, prepared.unwrap());
-            let _ = send.send(result);
-        });
-        let started = Instant::now();
-        loop {
-            match store.install_lock.try_lock() {
-                Err(TryLockError::WouldBlock) => break,
-                Err(TryLockError::Poisoned(_)) => panic!("the install lock was poisoned"),
-                Ok(_) => assert!(started.elapsed() < duration),
-            }
-            thread::yield_now();
-        }
-        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        drop(durability);
-        receive.recv_timeout(duration).unwrap().unwrap()
-    });
+        assert!(deferred.pending());
+        assert_eq!(deferred.retired_cut_records(), 0);
+        assert_eq!(deferred.released_work_records(), 0);
+        assert_eq!(history_references(&store, id), Some(1));
+        assert_eq!(
+            store
+                .get_value(schema::CF_RETENTION, AVAILABILITY_HISTORY_FLOOR_KEY)
+                .unwrap()
+                .unwrap(),
+            99_u64.to_be_bytes()
+        );
+    }
+
+    let applied = store
+        .retire_availability_history(genesis, rules, limits)
+        .unwrap();
     assert_eq!(applied.retired_cut_records(), 1);
     assert_eq!(applied.released_work_records(), 1);
     assert_eq!(history_references(&store, id), None);

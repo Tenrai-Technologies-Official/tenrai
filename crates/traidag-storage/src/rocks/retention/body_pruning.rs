@@ -188,15 +188,17 @@ impl TraiDagStore {
         Ok(cursor)
     }
 
-    /// Records that every Work body below the current retention floor was deleted.
+    /// Records completion of body pruning when cut storage is available.
     pub(crate) fn complete_body_pruning(
         &self,
         genesis: GenesisDescriptor,
-    ) -> Result<u64, BodyPruningStoreError> {
-        let _guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| BodyPruningStoreError::LockPoisoned)?;
+    ) -> Result<Option<u64>, BodyPruningStoreError> {
+        let Some(_guard) = self
+            .try_history_retirement_lock()
+            .map_err(|_| BodyPruningStoreError::LockPoisoned)?
+        else {
+            return Ok(None);
+        };
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
         self.require_snapshot_recovery_proof(&metadata)?;
         let checkpoint = metadata.checkpoint();
@@ -215,7 +217,7 @@ impl TraiDagStore {
         }
         let cursor = self.read_body_pruning_cursor()?;
         if applied_floor == floor && cursor.is_none() {
-            return Ok(floor);
+            return Ok(Some(floor));
         }
         if floor > 1 {
             let cursor = cursor.ok_or(BodyPruningStoreError::PruningIncomplete)?;
@@ -242,8 +244,10 @@ impl TraiDagStore {
             &self.cf(super::schema::CF_META)?,
             ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
         );
-        self.write_sync(batch)?;
-        Ok(floor)
+        if self.cut_store_busy() || !self.try_write_sync(batch)? {
+            return Ok(None);
+        }
+        Ok(Some(floor))
     }
 
     #[cfg(test)]

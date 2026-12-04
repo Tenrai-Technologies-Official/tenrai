@@ -109,7 +109,7 @@ fn retirement_is_bounded_restart_safe_and_stops_at_the_body_floor() {
 }
 
 #[test]
-fn summary_retirement_leaves_records_pending_when_install_is_locked() {
+fn summary_retirement_defers_for_install_and_durability() {
     let (path, store, genesis, _) = prepared_store("cut-summary-retirement-install");
     persist_source(&store, &source(genesis, 99));
     let reward = reward(51, 99);
@@ -117,24 +117,27 @@ fn summary_retirement_leaves_records_pending_when_install_is_locked() {
     set_cursor(&store, 99);
     let limits = BodyPruningLimits::new(2, 4).unwrap();
 
-    let deferred = std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let store = &store;
-        store.with_install_lock_for_test(|| {
+    for lock in [&store.install_lock, &store.durability_lock] {
+        let deferred = std::thread::scope(|scope| {
+            let guard = lock.lock().unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let store = &store;
             scope.spawn(move || {
                 let result = store.retire_cut_summaries(genesis, limits);
                 let _ = sender.send(result);
             });
-            receiver.recv_timeout(std::time::Duration::from_secs(1))
+            let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
+            drop(guard);
+            result
         })
-    })
-    .expect("summary retirement should return while the install lock is held")
-    .unwrap();
-    assert_eq!(deferred.retired_cut_summaries(), 0);
-    assert!(deferred.pending());
-    assert_eq!(cursor(&store), Some(99));
-    assert!(store.cut_summary(99).unwrap().is_some());
-    assert!(store.paid_work_reward(reward.block_id).unwrap().is_some());
+        .expect("summary retirement must return while cut storage is busy")
+        .unwrap();
+        assert_eq!(deferred.retired_cut_summaries(), 0);
+        assert!(deferred.pending());
+        assert_eq!(cursor(&store), Some(99));
+        assert!(store.cut_summary(99).unwrap().is_some());
+        assert!(store.paid_work_reward(reward.block_id).unwrap().is_some());
+    }
 
     let applied = store.retire_cut_summaries(genesis, limits).unwrap();
     assert_eq!(applied.retired_cut_summaries(), 1);

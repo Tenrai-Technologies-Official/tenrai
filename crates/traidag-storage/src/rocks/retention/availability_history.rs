@@ -335,7 +335,9 @@ impl TraiDagStore {
         );
         batch.delete_cf(&self.cf(CF_META)?, ARCHIVE_VERIFICATION_CHECKPOINT_KEY);
         let prepare = started.elapsed();
-        self.write_sync(batch)?;
+        if self.cut_store_busy() || !self.try_write_sync(batch)? {
+            return Ok(deferred);
+        }
         let elapsed = started.elapsed();
         drop(guard);
         if elapsed >= Duration::from_millis(250) {
