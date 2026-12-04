@@ -171,10 +171,18 @@ fn an_owned_sync_stage_cannot_be_installed_by_another_worker() {
         .build(|copy| copy.prepare_owned_sync_cut(registered.payload.clone(), 41))
         .unwrap();
 
+    let mut retire_through = None;
     let error = pair
         .follower
-        .install_owned_prepared_cut(wrong_prepared, candidate_id, height, 42)
+        .install_owned_prepared_cut(
+            wrong_prepared,
+            candidate_id,
+            height,
+            42,
+            &mut retire_through,
+        )
         .expect_err("another worker cannot install this staged cut");
+    assert_eq!(retire_through, None);
     assert!(matches!(
         error,
         CutEngineError::Follow(FollowError::StagingContext)
@@ -186,8 +194,10 @@ fn an_owned_sync_stage_cannot_be_installed_by_another_worker() {
         .build(|copy| copy.prepare_owned_sync_cut(registered.payload, 41))
         .unwrap();
     pair.follower
-        .install_owned_prepared_cut(prepared, candidate_id, height, 41)
+        .install_owned_prepared_cut(prepared, candidate_id, height, 41, &mut retire_through)
         .unwrap();
+    assert_eq!(retire_through, Some(height));
+    CutEngine::retire_voted_work(pair.follower.chain().store(), height);
     assert_eq!(pair.follower.sync_staged_height(), None);
     assert_same_state(&pair.producer, &pair.follower);
     pair.cleanup();
@@ -243,9 +253,12 @@ fn sync_bodies_checked_and_staged_in_any_order_give_the_same_state() {
         .unwrap()
         .build(|copy| copy.prepare_owned_sync_cut(registered.payload, 41))
         .unwrap();
+    let mut retire_through = None;
     pair.follower
-        .install_owned_prepared_cut(prepared, candidate_id, height, 41)
+        .install_owned_prepared_cut(prepared, candidate_id, height, 41, &mut retire_through)
         .unwrap();
+    assert_eq!(retire_through, Some(height));
+    CutEngine::retire_voted_work(pair.follower.chain().store(), height);
     assert_same_state(&pair.producer, &pair.follower);
     pair.cleanup();
 }

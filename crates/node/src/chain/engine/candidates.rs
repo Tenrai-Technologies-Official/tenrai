@@ -141,7 +141,7 @@ impl CutEngine {
         self.commit_install(candidate)
     }
 
-    pub(in crate::chain) fn install_candidate_before_voted_work_retirement(
+    pub(crate) fn install_candidate_before_voted_work_retirement(
         &mut self,
         candidate: PreparedCut,
         retire_through: &mut Option<u64>,
@@ -149,7 +149,7 @@ impl CutEngine {
         self.commit_install_with(candidate, |_, height| *retire_through = Some(height))
     }
 
-    pub(in crate::chain) fn retire_voted_work(store: &TraiDagStore, height: u64) {
+    pub(crate) fn retire_voted_work(store: &TraiDagStore, height: u64) {
         if let Err(error) = store.prune_voted_work(height) {
             tracing::warn!(height, %error, "work kept for earlier availability votes stays until the next start");
         }

@@ -252,7 +252,8 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
     ) -> Result<BodyPruningApply, BodyPruningStoreError> {
-        self.apply_body_pruning_inner(genesis, plan, None)
+        self.apply_body_pruning_inner(genesis, plan, None, false)
+            .map(|applied| applied.expect("explicit body pruning does not defer"))
     }
 
     #[cfg(test)]
@@ -299,13 +300,24 @@ impl TraiDagStore {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn apply_prepared_body_pruning(
         &self,
         genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
         prepared: Result<PreparedBodyPruningHistory<'_>, BodyPruningStoreError>,
     ) -> Result<BodyPruningApply, BodyPruningStoreError> {
-        self.apply_body_pruning_inner(genesis, plan, Some(prepared))
+        self.apply_body_pruning_inner(genesis, plan, Some(prepared), false)
+            .map(|applied| applied.expect("explicit body pruning does not defer"))
+    }
+
+    pub(super) fn try_apply_prepared_body_pruning(
+        &self,
+        genesis: GenesisDescriptor,
+        plan: &BodyPruningPlan,
+        prepared: Result<PreparedBodyPruningHistory<'_>, BodyPruningStoreError>,
+    ) -> Result<Option<BodyPruningApply>, BodyPruningStoreError> {
+        self.apply_body_pruning_inner(genesis, plan, Some(prepared), true)
     }
 
     fn apply_body_pruning_inner(
@@ -313,13 +325,23 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         plan: &BodyPruningPlan,
         prepared: Option<Result<PreparedBodyPruningHistory<'_>, BodyPruningStoreError>>,
-    ) -> Result<BodyPruningApply, BodyPruningStoreError> {
+        defer: bool,
+    ) -> Result<Option<BodyPruningApply>, BodyPruningStoreError> {
         let keeps_compact_history = prepared.is_some();
-        self.step_aside_for_cuts();
-        let guard = self
-            .install_lock
-            .lock()
-            .map_err(|_| BodyPruningStoreError::LockPoisoned)?;
+        let guard = if defer {
+            let Some(guard) = self
+                .try_history_retirement_lock()
+                .map_err(|_| BodyPruningStoreError::LockPoisoned)?
+            else {
+                return Ok(None);
+            };
+            guard
+        } else {
+            self.step_aside_for_cuts();
+            self.install_lock
+                .lock()
+                .map_err(|_| BodyPruningStoreError::LockPoisoned)?
+        };
         let started = Instant::now();
         let (finalized, metadata) = self.require_body_pruning_context(genesis)?;
         self.require_plan_context(
@@ -341,10 +363,10 @@ impl TraiDagStore {
         self.require_cursor_checkpoint(cursor, metadata.checkpoint())?;
         let completion = plan.resume_after();
         if cursor == completion {
-            return Ok(BodyPruningApply {
+            return Ok(Some(BodyPruningApply {
                 applied_work_bodies: 0,
                 resume_after: completion,
-            });
+            }));
         }
         if cursor != plan.previous_cursor() {
             return Err(BodyPruningStoreError::CursorPlanMismatch);
@@ -417,7 +439,13 @@ impl TraiDagStore {
             ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
         );
         let prepare = started.elapsed();
-        self.write_sync(batch)?;
+        if defer {
+            if self.cut_store_busy() || !self.try_write_sync(batch)? {
+                return Ok(None);
+            }
+        } else {
+            self.write_sync(batch)?;
+        }
         let elapsed = started.elapsed();
         drop(guard);
         if elapsed >= Duration::from_millis(250) {
@@ -432,10 +460,10 @@ impl TraiDagStore {
             );
         }
 
-        Ok(BodyPruningApply {
+        Ok(Some(BodyPruningApply {
             applied_work_bodies: plan.work_body_keys().len(),
             resume_after: completion,
-        })
+        }))
     }
 
     pub(super) fn require_body_pruning_context(

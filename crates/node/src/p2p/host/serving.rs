@@ -134,7 +134,14 @@ impl NodeHost {
             self.timings.record(CutStep::Replay, replaying.elapsed());
             let installing = Instant::now();
             self.require_durable_commit_headroom()?;
-            self.write_first(|engine| engine.install_prepared_cut(prepared))??;
+            let mut retire_through = None;
+            let install = self.write_first(|engine| {
+                engine.install_candidate_before_voted_work_retirement(prepared, &mut retire_through)
+            })?;
+            if let Some(height) = retire_through {
+                CutEngine::retire_voted_work(self.chain.store(), height);
+            }
+            install?;
             self.timings.record(CutStep::Install, installing.elapsed());
             Ok(())
         })();
@@ -203,14 +210,20 @@ impl NodeHost {
             };
             let installing = Instant::now();
             self.require_durable_commit_headroom()?;
-            self.write(|engine| {
+            let mut retire_through = None;
+            let install = self.write(|engine| {
                 engine.install_owned_prepared_cut(
                     prepared,
                     candidate_id,
                     registration_height,
                     sync_owner,
+                    &mut retire_through,
                 )
-            })??;
+            })?;
+            if let Some(height) = retire_through {
+                CutEngine::retire_voted_work(self.chain.store(), height);
+            }
+            install?;
             self.timings.record(CutStep::Install, installing.elapsed());
             // Otherwise it starts on the new head at once, beside the hand-over to the next replay.
             if !ahead && let Ok(Some(run)) = self.next_prefix_run() {

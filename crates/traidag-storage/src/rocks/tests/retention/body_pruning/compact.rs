@@ -129,6 +129,69 @@ fn compact_projection_and_raw_deletion_survive_restart_as_one_step() {
 }
 
 #[test]
+fn background_body_pruning_defers_for_install_and_durability_then_advances() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let path = test_directory("compact-pruning-priority");
+    let (store, genesis, finalized, checkpoint) = prepared_pruning_store(&path);
+    let id = canonical_work(&store, 1);
+    let source = source(genesis, 99, vec![id]);
+    persist_source(&store, &source);
+    let plan = plan(&store, finalized, checkpoint, &source);
+    let metadata = store.load_retention_metadata(genesis).unwrap().unwrap();
+    store.record_retention_recovery_proof(&metadata).unwrap();
+
+    for lock in [&store.durability_lock, &store.install_lock] {
+        let deferred = thread::scope(|scope| {
+            let prepared = store.prepare_body_pruning_history(&plan, rules());
+            assert!(prepared.is_ok());
+            let guard = lock.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let store = &store;
+            let plan = &plan;
+            scope.spawn(move || {
+                let result = store.try_apply_prepared_body_pruning(genesis, plan, prepared);
+                let _ = send.send(result);
+            });
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            result
+        })
+        .expect("pruning must return before either lock is released")
+        .unwrap();
+        assert_eq!(deferred, None);
+        assert!(has_body(&store, id));
+        assert!(store.compact_work(rules(), id).unwrap().is_none());
+        assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 0);
+        assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+        assert_eq!(store.load_body_pruning_cursor(genesis).unwrap(), None);
+    }
+
+    let applied = store
+        .try_apply_prepared_body_pruning(
+            genesis,
+            &plan,
+            store.prepare_body_pruning_history(&plan, rules()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.applied_work_bodies(), 1);
+    drop(store);
+
+    let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
+    assert!(!has_body(&store, id));
+    assert!(store.compact_work(rules(), id).unwrap().is_some());
+    assert_eq!(store.retained_body_history_floor(genesis).unwrap(), 100);
+    assert_eq!(store.retained_compact_history_floor(genesis).unwrap(), 0);
+    assert_eq!(
+        store.load_body_pruning_cursor(genesis).unwrap(),
+        plan.resume_after()
+    );
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn prepared_pruning_rejects_a_changed_work_body() {
     let path = test_directory("compact-pruning-stale-work");
     let (store, genesis, finalized, checkpoint) = prepared_pruning_store(&path);

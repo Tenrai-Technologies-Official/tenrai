@@ -555,6 +555,98 @@ fn storage_pressure_keeps_an_owned_sync_stage_for_retry() {
 }
 
 #[test]
+fn relayed_cut_retires_voted_work_without_the_engine_lock() {
+    check_received_cut_voted_work_retirement(None);
+}
+
+#[test]
+fn owned_sync_cut_retires_voted_work_without_the_engine_lock() {
+    check_received_cut_voted_work_retirement(Some(81));
+}
+
+fn check_received_cut_voted_work_retirement(sync_owner: Option<u64>) {
+    use std::{cell::Cell, rc::Rc};
+    use tenrai_traidag_storage::{StoreError, TraiDagStore, VotedWorkError};
+
+    let source_path = directory("receive-voted-work-source");
+    let follower_path = directory("receive-voted-work-follower");
+    let mut source = engine(&source_path);
+    let first = source.advance_detailed().unwrap().payload;
+    let announced = source.advance_detailed().unwrap().payload.announcement();
+    drop(source);
+    let desired = FinalizedHead::from_candidate(announced.candidate);
+    let height = desired.height();
+    let mut follower = engine(&follower_path);
+    follower.apply_certified_cut(first).unwrap();
+    let id = mine_to(&mut follower, height, [7; 40], 0);
+    let RawWorkPayload { header, body } = follower.raw_work_for(Hash384::ZERO, id).unwrap();
+    let host = NodeHost::new(Arc::new(EngineLock::new(follower)));
+    let mut cuts = host.subscribe_cuts();
+    if let Some(owner) = sync_owner {
+        assert!(matches!(
+            host.plan_sync_cut(&announced, &[], owner).unwrap(),
+            SyncCutPlan::Missing(ref missing) if missing.is_empty()
+        ));
+    }
+    let chain = host.chain_store().unwrap();
+    let store = chain.store().clone();
+    let limits = chain.rules().at(height).execution_rules().work_body();
+    store.record_voted_work(height, [(&header, &body)]).unwrap();
+    store
+        .record_voted_work(height + 1, [(&header, &body)])
+        .unwrap();
+    let shared = host.shared_engine();
+    let reached_sync = Rc::new(Cell::new(false));
+    let reached = Rc::clone(&reached_sync);
+    TraiDagStore::before_voted_work_sync_for_test(move || {
+        reached.set(true);
+        assert!(shared.try_write().is_ok());
+        assert_eq!(chain.try_finalized_head().unwrap(), desired);
+        assert!(
+            chain
+                .store()
+                .voted_work_at(height, id, limits)
+                .unwrap()
+                .is_some()
+        );
+        Err(StoreError::Io(std::io::Error::other(
+            "voted work sync failed",
+        )))
+    });
+    let accept = match sync_owner {
+        Some(owner) => host.submit_owned_sync_cut(announced, owner),
+        None => host.submit_cut(announced),
+    };
+    assert_eq!(accept.unwrap(), Acceptance::Accepted);
+    assert!(reached_sync.get());
+    assert_eq!(
+        FinalizedHead::from_candidate(cuts.try_recv().unwrap().candidate),
+        desired
+    );
+    assert!(cuts.try_recv().is_err());
+    assert!(store.voted_work_at(height, id, limits).unwrap().is_some());
+    drop((store, host));
+
+    let reopened = engine(&follower_path);
+    assert_eq!(reopened.chain().finalized_head().unwrap(), desired);
+    let store = reopened.chain().store();
+    assert!(store.voted_work_at(height, id, limits).unwrap().is_none());
+    assert!(
+        store
+            .voted_work_at(height + 1, id, limits)
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        store.record_voted_work(height, [(&header, &body)]),
+        Err(VotedWorkError::ClosedHeight)
+    ));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(source_path);
+    let _ = std::fs::remove_dir_all(follower_path);
+}
+
+#[test]
 fn only_a_verified_uninstalled_successor_can_keep_finality_following() {
     let source_path = directory("verified-successor-source");
     let follower_path = directory("verified-successor-follower");

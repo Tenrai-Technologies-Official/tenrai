@@ -277,7 +277,11 @@ impl TraiDagStore {
                 checkpoint_updated,
             ));
         }
-        let applied = self.apply_prepared_body_pruning(genesis, &plan, prepared)?;
+        let Some(applied) = self.try_apply_prepared_body_pruning(genesis, &plan, prepared)? else {
+            return Ok(RetentionMaintenanceOutcome::deferred_outcome(
+                checkpoint_updated,
+            ));
+        };
         Ok(RetentionMaintenanceOutcome::complete(
             checkpoint_updated,
             applied.applied_work_bodies(),
@@ -345,7 +349,9 @@ impl TraiDagStore {
         if !admitted() {
             return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
         }
-        let applied = self.apply_prepared_body_pruning(genesis, &plan, prepared)?;
+        let Some(applied) = self.try_apply_prepared_body_pruning(genesis, &plan, prepared)? else {
+            return Ok(RetentionMaintenanceOutcome::deferred_outcome(false));
+        };
         Ok(RetentionMaintenanceOutcome::complete(
             false,
             applied.applied_work_bodies(),

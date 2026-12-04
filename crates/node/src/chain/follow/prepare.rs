@@ -120,11 +120,12 @@ impl CutEngine {
         candidate_id: Hash384,
         registration_height: u64,
         sync_owner: u64,
+        retire_through: &mut Option<u64>,
     ) -> Result<CutOutcome, CutEngineError> {
         if !self.owns_staged_sync_cut(candidate_id, registration_height, sync_owner) {
             return Err(FollowError::StagingContext.into());
         }
-        self.commit_install(prepared)
+        self.install_candidate_before_voted_work_retirement(prepared, retire_through)
     }
 
     pub(crate) fn owns_staged_sync_cut(

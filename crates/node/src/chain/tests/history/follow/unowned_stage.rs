@@ -34,9 +34,12 @@ fn replay_as(pair: &mut Pair, payload: CutPayload, owner: u64) {
         .unwrap()
         .build(|copy| copy.prepare_owned_sync_cut(payload, owner))
         .unwrap();
+    let mut retire_through = None;
     pair.follower
-        .install_owned_prepared_cut(prepared, candidate_id, height, owner)
+        .install_owned_prepared_cut(prepared, candidate_id, height, owner, &mut retire_through)
         .unwrap();
+    assert_eq!(retire_through, Some(height));
+    CutEngine::retire_voted_work(pair.follower.chain().store(), height);
     assert_eq!(pair.follower.sync_staged_height(), None);
     assert_same_state(&pair.producer, &pair.follower);
 }
