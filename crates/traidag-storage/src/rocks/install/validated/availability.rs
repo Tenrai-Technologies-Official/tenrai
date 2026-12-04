@@ -107,26 +107,14 @@ impl TraiDagStore {
         let started = std::time::Instant::now();
         let install = self.certified_install(genesis, rules, request)?;
         let certified = started.elapsed();
-        let release = self.check_certified_cut(&install, limits)?;
+        let checked = self.check_certified_cut(install, limits)?;
         tracing::debug!(
             height,
             certified = certified.as_millis(),
             checked = started.elapsed().saturating_sub(certified).as_millis(),
             "store checked a cut"
         );
-        Ok(CheckedCutInstall {
-            install,
-            limits,
-            release,
-        })
-    }
-
-    /// Writes a checked cut, unless the head moved since its checks ran.
-    pub fn install_checked_cut(
-        &self,
-        checked: &CheckedCutInstall,
-    ) -> Result<CertifiedCutInstallOutcome, CertifiedCutInstallError> {
-        self.install_checked_certified_cut(&checked.install, checked.limits, &checked.release)
+        Ok(checked)
     }
 
     fn certified_install(

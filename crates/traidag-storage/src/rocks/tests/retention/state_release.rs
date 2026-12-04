@@ -205,13 +205,8 @@ impl Chain {
             Vec::new(),
         );
         if height.is_multiple_of(2) {
-            let release = self
-                .store()
-                .check_certified_cut(&install, limits())
-                .unwrap();
-            self.store()
-                .install_checked_certified_cut(&install, limits(), &release)
-                .unwrap();
+            let checked = self.store().check_certified_cut(install, limits()).unwrap();
+            self.store().install_checked_cut(&checked).unwrap();
         } else {
             self.store()
                 .install_certified_cut(&install, limits())

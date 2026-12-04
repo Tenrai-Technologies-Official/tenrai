@@ -43,6 +43,15 @@ fn a_failed_monetary_install_sync_publishes_nothing_and_retry_applies_once() {
                 validated_install_limits(),
             )
             .unwrap();
+        let other_path = test_directory("checked-cut-store");
+        let other = open(&other_path, profile, &bundle, &nodes);
+        assert!(matches!(
+            other.install_checked_cut(&checked),
+            Err(CertifiedCutInstallError::CheckedStoreMismatch)
+        ));
+        assert_same_money(&before, &money(&other, genesis, profile), "different store");
+        drop(other);
+        crate::rocks::test_support::remove_test_directory(other_path);
         let sequence = store.db.latest_sequence_number();
         let columns = schema::COLUMN_FAMILY_NAMES
             .into_iter()

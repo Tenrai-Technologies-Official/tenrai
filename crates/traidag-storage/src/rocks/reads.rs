@@ -153,9 +153,61 @@ impl TraiDagStore {
         Ok(())
     }
 
-    /// Stages a trie node. A node of a consensus map is checked against its key on every read, so
-    /// it is framed without a tag; anything else keeps the tagged frame.
-    pub(crate) fn put_state_node(
+    pub(in crate::rocks) fn frame_state_nodes(
+        &self,
+        records: &[StateWrite],
+    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        let Some(values) = self.masked_values.as_ref() else {
+            return Ok(None);
+        };
+        let frames = looked_up_in_parts(records, 2, |part| {
+            part.iter()
+                .map(|record| {
+                    Self::frame_state_node(values, record.key().as_bytes(), record.value())
+                })
+                .collect()
+        })?;
+        Ok(Some(frames))
+    }
+
+    pub(in crate::rocks) fn stage_state_nodes(
+        &self,
+        batch: &mut WriteBatch,
+        records: &[StateWrite],
+        frames: Option<&[Vec<u8>]>,
+    ) -> Result<(), StoreError> {
+        let column = self.cf(schema::CF_STATE_NODE)?;
+        match (frames, self.masked_values.is_some()) {
+            (Some(frames), true) if frames.len() == records.len() => {
+                for (record, frame) in records.iter().zip(frames) {
+                    batch.put_cf(&column, record.key().as_bytes(), frame);
+                }
+            }
+            (None, false) => {
+                for record in records {
+                    batch.put_cf(&column, record.key().as_bytes(), record.value());
+                }
+            }
+            _ => return Err(StoreError::LocalMaskedValue),
+        }
+        Ok(())
+    }
+
+    fn frame_state_node(
+        values: &LocalMaskedValues,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        if masked_values::is_consensus_state_node(key, value) {
+            values.frame_state_node(key, value)
+        } else {
+            values.frame_value(schema::CF_STATE_NODE, key, value)
+        }
+        .map_err(StoreError::from)
+    }
+
+    #[cfg(test)]
+    pub(in crate::rocks) fn put_state_node(
         &self,
         batch: &mut WriteBatch,
         key: &[u8],
@@ -166,12 +218,7 @@ impl TraiDagStore {
             batch.put_cf(&column, key, value);
             return Ok(());
         };
-        let framed = if masked_values::is_consensus_state_node(key, value) {
-            values.frame_state_node(key, value)
-        } else {
-            values.frame_value(schema::CF_STATE_NODE, key, value)
-        }
-        .map_err(StoreError::from)?;
+        let framed = Self::frame_state_node(values, key, value)?;
         batch.put_cf(&column, key, framed);
         Ok(())
     }

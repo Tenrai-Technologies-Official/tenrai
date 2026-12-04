@@ -309,6 +309,8 @@ impl CertifiedCutInstallOutcome {
 pub enum CertifiedCutInstallError {
     #[error("certified-cut installer lock was poisoned")]
     InstallLockPoisoned,
+    #[error("the checked cut belongs to another open store")]
+    CheckedStoreMismatch,
     #[error(transparent)]
     Storage(#[from] StoreError),
     #[error(transparent)]

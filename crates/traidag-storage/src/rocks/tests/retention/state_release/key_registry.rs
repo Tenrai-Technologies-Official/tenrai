@@ -130,13 +130,8 @@ impl Keys {
             Vec::new(),
         );
         if height.is_multiple_of(2) {
-            let checked = self
-                .store()
-                .check_certified_cut(&install, limits())
-                .unwrap();
-            self.store()
-                .install_checked_certified_cut(&install, limits(), &checked)
-                .unwrap();
+            let checked = self.store().check_certified_cut(install, limits()).unwrap();
+            self.store().install_checked_cut(&checked).unwrap();
         } else {
             self.store()
                 .install_certified_cut(&install, limits())

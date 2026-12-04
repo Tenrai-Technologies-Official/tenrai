@@ -25,26 +25,10 @@ use tenrai_traidag::{
 use thiserror::Error;
 
 use super::super::schema;
-use super::super::state_release::StateReleasePlan;
+pub use super::apply::CheckedCutInstall;
 
 mod availability;
 use availability::*;
-
-/// A validated cut whose install checks passed on the head it extends; only that head may
-/// write it.
-pub struct CheckedCutInstall {
-    install: CertifiedCutInstall,
-    limits: CertifiedCutInstallLimits,
-    release: StateReleasePlan,
-}
-
-impl CheckedCutInstall {
-    /// The state nodes this install writes, so the prefix of the cut after it can run on them
-    /// before they are written.
-    pub fn state_nodes(&self) -> &[StateWrite] {
-        self.install.state_nodes()
-    }
-}
 
 /// Opaque consensus output accepted by the durable finalized-cut installer.
 #[derive(Clone, Debug, Eq, PartialEq)]

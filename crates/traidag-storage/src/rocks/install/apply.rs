@@ -9,8 +9,12 @@ use crate::{
     CommitClass, FinalizedStateLocator, FinalizedStateStoreError, RawCertifiedCutRecord,
     RocksEpochSnapshotResolver,
 };
-use rocksdb::WriteBatch;
-use std::{cmp::Ordering, collections::BTreeMap};
+use rocksdb::{DB, WriteBatch};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 use tenrai_primitives::{Hash384, params::staking::MAX_VALIDATOR_RECORDS};
 use tenrai_traidag::{
     AvailabilityQueue, ConsensusCutVerifier, DecodedFinalizedHeadRecord,
@@ -40,8 +44,23 @@ struct PreparedInstall<'a> {
     execution_record: Vec<u8>,
     head: [u8; FINALIZED_HEAD_RECORD_BYTES],
     finalized_transactions: PreparedTransactionLocationRecords,
-    state_nodes: Vec<StateWrite>,
+    state_nodes: &'a [StateWrite],
     usage: CommitBudgetUsage,
+}
+
+/// A checked write bound to the store that verified and framed its records.
+pub struct CheckedCutInstall {
+    install: CertifiedCutInstall,
+    limits: CertifiedCutInstallLimits,
+    release: StateReleasePlan,
+    frames: Option<Vec<Vec<u8>>>,
+    store: Weak<DB>,
+}
+
+impl CheckedCutInstall {
+    pub fn state_nodes(&self) -> &[StateWrite] {
+        self.install.state_nodes()
+    }
 }
 
 impl<'a> PreparedInstall<'a> {
@@ -139,7 +158,7 @@ impl<'a> PreparedInstall<'a> {
             limits.maximum_execution_work_ids(),
         )?;
         let execution_record = request.execution().encode();
-        validate_records(request, &state_nodes, limits.records())?;
+        validate_records(request, state_nodes, limits.records())?;
         let finalized_transactions = prepare_new_install_records(
             store,
             request.finalized_transactions(),
@@ -152,7 +171,7 @@ impl<'a> PreparedInstall<'a> {
             &raw_record,
             &execution_record,
             &finalized_transactions,
-            &state_nodes,
+            state_nodes,
             limits.commit_budget(),
         )?;
         Ok(Self {
@@ -200,51 +219,68 @@ impl TraiDagStore {
         let prechecked = self.take_prechecked(&prepared, current);
         self.assert_new_records(&prepared, prechecked.is_some())?;
         let release = self.plan_install_release(&prepared, current, prechecked)?;
-        self.write_install(prepared, current, &release)
+        let frames = self.frame_state_nodes(prepared.state_nodes)?;
+        self.write_install(prepared, current, &release, frames.as_deref())
     }
 
     /// Every check of `install_certified_cut` without the write, so callers can run the slow
     /// reads before they take their own locks. The release plan holds only on this same head.
     pub(crate) fn check_certified_cut(
         &self,
-        request: &CertifiedCutInstall,
+        request: CertifiedCutInstall,
         limits: CertifiedCutInstallLimits,
-    ) -> Result<StateReleasePlan, CertifiedCutInstallError> {
+    ) -> Result<CheckedCutInstall, CertifiedCutInstallError> {
         let asked = std::time::Instant::now();
-        let _guard = self.lock_install()?;
+        let guard = self.lock_install()?;
         let started = std::time::Instant::now();
-        let (prepared, current) = self.prepare_on_head(request, limits)?;
+        let (prepared, current) = self.prepare_on_head(&request, limits)?;
         let prepare = started.elapsed();
         let prechecked = self.take_prechecked(&prepared, current);
         self.assert_new_records(&prepared, prechecked.is_some())?;
         let records = started.elapsed();
         let release = self.plan_install_release(&prepared, current, prechecked)?;
+        let releases = started.elapsed();
+        let height = prepared.height();
+        drop(guard);
+        let frames = self.frame_state_nodes(request.state_nodes())?;
         tracing::debug!(
-            height = prepared.height(),
+            height,
             lock_us = started.saturating_duration_since(asked).as_micros(),
             prepare = prepare.as_millis(),
             records = records.saturating_sub(prepare).as_millis(),
-            releases = started.elapsed().saturating_sub(records).as_millis(),
+            releases = releases.saturating_sub(records).as_millis(),
+            state_frames_us = started.elapsed().saturating_sub(releases).as_micros(),
             "store prepared a cut check"
         );
-        Ok(release)
+        Ok(CheckedCutInstall {
+            install: request,
+            limits,
+            release,
+            frames,
+            store: Arc::downgrade(&self.db),
+        })
     }
 
-    /// Writes a cut that passed `check_certified_cut`. Every install moves the head, so finding
-    /// the same head again means nothing those checks read has changed.
-    pub(crate) fn install_checked_certified_cut(
+    /// Writes a checked cut after confirming that its durable predecessor is still current.
+    pub fn install_checked_cut(
         &self,
-        request: &CertifiedCutInstall,
-        limits: CertifiedCutInstallLimits,
-        release: &StateReleasePlan,
+        checked: &CheckedCutInstall,
     ) -> Result<CertifiedCutInstallOutcome, CertifiedCutInstallError> {
+        if checked.store.as_ptr() != Arc::as_ptr(&self.db) {
+            return Err(CertifiedCutInstallError::CheckedStoreMismatch);
+        }
         let asked = std::time::Instant::now();
         let _guard = self.lock_install()?;
         let started = std::time::Instant::now();
-        let (prepared, current) = self.prepare_on_head(request, limits)?;
+        let (prepared, current) = self.prepare_on_head(&checked.install, checked.limits)?;
         let prepare = started.elapsed();
         let height = prepared.height();
-        let outcome = self.write_install(prepared, current, release)?;
+        let outcome = self.write_install(
+            prepared,
+            current,
+            &checked.release,
+            checked.frames.as_deref(),
+        )?;
         tracing::debug!(
             height,
             lock = started.saturating_duration_since(asked).as_millis(),
@@ -351,7 +387,7 @@ impl TraiDagStore {
         prechecked: Option<PrecheckedState>,
     ) -> Result<StateReleasePlan, CertifiedCutInstallError> {
         let after = StateCommitment::from_bytes(prepared.request.state_commitment())?;
-        Ok(self.plan_state_release(current, &after, &prepared.state_nodes, prechecked)?)
+        Ok(self.plan_state_release(current, &after, prepared.state_nodes, prechecked)?)
     }
 
     /// Check node conflicts and releases while the votes arrive. Reuse the result
@@ -413,6 +449,7 @@ impl TraiDagStore {
         prepared: PreparedInstall<'_>,
         current: DecodedFinalizedHeadRecord,
         release: &StateReleasePlan,
+        frames: Option<&[Vec<u8>]>,
     ) -> Result<CertifiedCutInstallOutcome, CertifiedCutInstallError> {
         let finalized = FinalizedHead::decode_record(&prepared.head)?;
         // An archive needs every state, so the first deleted node ends its claim.
@@ -420,23 +457,14 @@ impl TraiDagStore {
             .next_archive_checkpoint(current, finalized, prepared.request.has_complete_history())?
             .filter(|_| !release.deletes_nodes());
         let batching = std::time::Instant::now();
-        let batch = self.install_batch(&prepared, archive_checkpoint, release)?;
+        let batch = self.install_batch(&prepared, archive_checkpoint, release, frames)?;
         let syncing = std::time::Instant::now();
         self.write_sync(batch)?;
+        let synced = std::time::Instant::now();
         self.note_state_release(release);
         let deferring = std::time::Instant::now();
-        self.defer_expiry_with(&prepared.state_nodes, release);
+        self.defer_expiry_with(prepared.state_nodes, release);
         let caching = std::time::Instant::now();
-        tracing::debug!(
-            height = prepared.height(),
-            batch = syncing.saturating_duration_since(batching).as_millis(),
-            sync = caching.saturating_duration_since(syncing).as_millis(),
-            deferred_us = caching.saturating_duration_since(deferring).as_micros(),
-            released = release.released(),
-            taken_back = release.taken_back(),
-            deleted = release.deleted(),
-            "store wrote a cut"
-        );
         self.nodes().forget(release.released_ids());
         // A read can cache a released node during the history window.
         // Evict it when the store deletes it.
@@ -446,6 +474,18 @@ impl TraiDagStore {
                 .state_nodes
                 .iter()
                 .map(|record| (record.key(), record.value())),
+        );
+        tracing::debug!(
+            height = prepared.height(),
+            batch = syncing.saturating_duration_since(batching).as_millis(),
+            sync = synced.saturating_duration_since(syncing).as_millis(),
+            release_us = deferring.saturating_duration_since(synced).as_micros(),
+            deferred_us = caching.saturating_duration_since(deferring).as_micros(),
+            cache_us = caching.elapsed().as_micros(),
+            released = release.released(),
+            taken_back = release.taken_back(),
+            deleted = release.deleted(),
+            "store wrote a cut"
         );
         Ok(CertifiedCutInstallOutcome::new(
             prepared.cut_id(),

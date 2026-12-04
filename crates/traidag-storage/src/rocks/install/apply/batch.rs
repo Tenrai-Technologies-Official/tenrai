@@ -6,6 +6,7 @@ impl TraiDagStore {
         prepared: &PreparedInstall<'_>,
         archive_checkpoint: Option<ArchiveVerificationCheckpoint>,
         release: &StateReleasePlan,
+        frames: Option<&[Vec<u8>]>,
     ) -> Result<WriteBatch, CertifiedCutInstallError> {
         let cut_id = prepared.cut_id();
         let mut batch = WriteBatch::default();
@@ -161,9 +162,7 @@ impl TraiDagStore {
         );
         // Apply deletions first so new writes to the same keys survive.
         self.stage_state_release(&mut batch, release)?;
-        for record in &prepared.state_nodes {
-            self.put_state_node(&mut batch, record.key().as_bytes(), record.value())?;
-        }
+        self.stage_state_nodes(&mut batch, prepared.state_nodes, frames)?;
         let height = prepared.height();
         for record in prepared.request.state_values() {
             self.put_value(
@@ -377,10 +376,9 @@ impl ApplicationColumn {
     }
 }
 
-/// The state nodes of one cut in strictly ascending key order, as one atomic write takes them.
 pub(super) fn ordered_state_nodes(
     supplied: &[StateWrite],
-) -> Result<Vec<StateWrite>, CertifiedCutInstallError> {
+) -> Result<&[StateWrite], CertifiedCutInstallError> {
     let mut previous = None;
     for record in supplied {
         if previous.is_some_and(|key| key >= record.key()) {
@@ -388,7 +386,7 @@ pub(super) fn ordered_state_nodes(
         }
         previous = Some(record.key());
     }
-    Ok(supplied.to_vec())
+    Ok(supplied)
 }
 
 pub(super) fn validate_records(

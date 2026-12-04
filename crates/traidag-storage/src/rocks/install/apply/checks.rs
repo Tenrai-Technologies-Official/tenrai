@@ -149,7 +149,7 @@ impl TraiDagStore {
         if !state_nodes_checked {
             self.assert_state_records(
                 schema::CF_STATE_NODE,
-                &prepared.state_nodes,
+                prepared.state_nodes,
                 CertifiedCutInstallError::StateNodeConflict,
             )?;
         }
@@ -420,7 +420,7 @@ impl TraiDagStore {
         {
             return Err(CertifiedCutInstallError::ReplayConflict);
         }
-        for record in &prepared.state_nodes {
+        for record in prepared.state_nodes {
             if !self.record_matches(
                 schema::CF_STATE_NODE,
                 record.key().as_bytes(),
