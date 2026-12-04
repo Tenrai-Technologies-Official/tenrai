@@ -70,7 +70,7 @@ impl CutEngine {
             wire_bytes,
             mass,
             fee,
-            self.work_anchor.map(|anchor| anchor.work_ref()),
+            self.work_anchor().map(|anchor| anchor.work_ref()),
             Arrival::now(submitted_here),
         )?;
         let transaction_id = admission.transaction_id();
@@ -87,7 +87,15 @@ impl CutEngine {
 
     /// The anchor miners build the next work against.
     pub const fn work_anchor(&self) -> Option<FinalizedAnchorDescriptor> {
+        match self.work_anchor {
+            Some(anchor) => Some(anchor.descriptor),
+            None => None,
+        }
+    }
+
+    pub(in crate::chain) fn mining_anchor(&self) -> Option<(FinalizedAnchorDescriptor, Hash384)> {
         self.work_anchor
+            .map(|anchor| (anchor.descriptor, anchor.epoch_state_root))
     }
 
     pub(in crate::chain) const fn admission_contexts(

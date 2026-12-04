@@ -148,7 +148,7 @@ fn a_prepared_anchor_publishes_the_next_upgrade_limits_without_reloading_the_hea
     };
     let prepared = node.build_candidate().unwrap();
     let expected_head = *prepared.head();
-    let expected_anchor = prepared.work_anchor.descriptor;
+    let expected_anchor = prepared.work_anchor.anchor.descriptor;
     let prepared_daa = prepared.work_anchor.successor_daa;
     assert!(matches!(
         node.prepare_work_anchor(&prepared.certified, predecessor_daa),

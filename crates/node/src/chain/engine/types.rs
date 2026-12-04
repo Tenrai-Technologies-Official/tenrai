@@ -232,7 +232,7 @@ pub struct CutEngine {
     pub(super) anchor_states: BTreeMap<Hash384, FinalizedStateLocator>,
     pub(super) served_cut_ids: BTreeMap<u64, Hash384>,
     pub(super) served_cut_heights: HashMap<Hash384, u64>,
-    pub(super) work_anchor: Option<FinalizedAnchorDescriptor>,
+    pub(super) work_anchor: Option<MiningAnchor>,
     pub(in crate::chain) staged_cut: Option<CutWorkStage>,
     pub(in crate::chain) tips: super::super::tips::WorkTips,
     pub(super) settles_work: bool,

@@ -323,10 +323,16 @@ fn work_settle_time(profile: ConsensusProfile) -> Duration {
     Duration::from_millis(u64::from(cut_millis)) * 2 / 5
 }
 
+#[derive(Clone, Copy)]
+struct MiningAnchor {
+    descriptor: FinalizedAnchorDescriptor,
+    epoch_state_root: Hash384,
+}
+
 /// Work admission metadata derived and checked before the cut becomes durable.
 #[derive(Clone, Copy)]
 struct PreparedWorkAnchor {
-    descriptor: tenrai_traidag::FinalizedAnchorDescriptor,
+    anchor: MiningAnchor,
     locator: FinalizedStateLocator,
     successor_daa: tenrai_traidag::DaaControllerState,
     upgrade: Option<(ConsensusProfile, TransactionFit)>,

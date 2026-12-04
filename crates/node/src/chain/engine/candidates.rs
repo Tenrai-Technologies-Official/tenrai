@@ -667,7 +667,7 @@ impl CutEngine {
         // Copy only retained anchor metadata, including historical entries restored since prepare.
         // Detect a local publication conflict before the durable head can advance.
         let mut anchors = self.pool.anchors().clone();
-        anchors.install(&prepared.certified, prepared.work_anchor.descriptor)?;
+        anchors.install(&prepared.certified, prepared.work_anchor.anchor.descriptor)?;
         steps.done("checks");
         let installed = self.chain.store().install_checked_cut(&prepared.install)?;
         // Clear the stage atomically with the durable head.

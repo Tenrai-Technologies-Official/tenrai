@@ -185,7 +185,7 @@ impl CutEngine {
 
         for entry in &queued {
             let expected = entry.registered();
-            let descriptor = self.restore_anchor_at(expected.anchor_height())?;
+            let descriptor = self.restore_anchor_at(expected.anchor_height())?.descriptor;
             if descriptor.work_ref() != expected.work_ref() {
                 return Err(CutEngineError::RetainedRegistrationMismatch);
             }
@@ -316,10 +316,7 @@ impl CutEngine {
     }
 
     /// Restores one anchor required by active work or a durable queue entry.
-    fn restore_anchor_at(
-        &mut self,
-        height: u64,
-    ) -> Result<FinalizedAnchorDescriptor, CutEngineError> {
+    fn restore_anchor_at(&mut self, height: u64) -> Result<MiningAnchor, CutEngineError> {
         let rules = self.chain.rules();
         let genesis = self.chain.genesis();
         let store = self.chain.store();
@@ -333,7 +330,10 @@ impl CutEngine {
             .anchors_mut()
             .restore(historical.head(), descriptor)?;
         self.anchor_states.insert(descriptor.work_ref(), locator);
-        Ok(descriptor)
+        Ok(MiningAnchor {
+            descriptor,
+            epoch_state_root: historical.state().epoch_state_root(),
+        })
     }
 
     fn restore_anchor_by_work_ref(

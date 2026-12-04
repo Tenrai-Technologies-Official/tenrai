@@ -4,6 +4,7 @@
 
 use super::*;
 use tenrai_primitives::lock::MLDSA65_PUBLIC_KEY_BYTES;
+use tenrai_traidag::RuleSetId;
 
 /// One seat of a committee of `members` validators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,11 +30,18 @@ impl TemplateSlot {
     }
 }
 
-/// The validator this node mines for, and its seat at the last head that was asked about.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct TemplateSlotContext {
+    pub(crate) epoch_state_root: Hash384,
+    pub(crate) successor_epoch: u64,
+    pub(crate) rules: RuleSetId,
+}
+
+/// The validator this node mines for and its last verified seat.
 #[derive(Default)]
 pub(super) struct SlotState {
     member: Option<Box<[u8; MLDSA65_PUBLIC_KEY_BYTES]>>,
-    seat: Option<(u64, Option<TemplateSlot>)>,
+    seat: Option<(TemplateSlotContext, Option<TemplateSlot>)>,
 }
 
 /// Where a candidate of one fee level goes in a template's draw.
@@ -79,10 +87,10 @@ impl Mempool {
         }
     }
 
-    /// The member's seat at `height`; `find` looks it up once a height.
+    /// Reuse a seat only while the authenticated committee inputs match.
     pub(crate) fn template_slot<E>(
         &self,
-        height: u64,
+        context: TemplateSlotContext,
         find: impl FnOnce(&[u8; MLDSA65_PUBLIC_KEY_BYTES]) -> Result<Option<TemplateSlot>, E>,
     ) -> Result<Option<TemplateSlot>, E> {
         let member = {
@@ -90,7 +98,7 @@ impl Mempool {
                 return Ok(None);
             };
             if let Some((at, seat)) = templates.slots.seat
-                && at == height
+                && at == context
             {
                 return Ok(seat);
             }
@@ -100,8 +108,10 @@ impl Mempool {
             member
         };
         let seat = find(&member)?;
-        if let Ok(mut templates) = self.templates.lock() {
-            templates.slots.seat = Some((height, seat));
+        if let Ok(mut templates) = self.templates.lock()
+            && templates.slots.member.as_deref() == Some(member.as_ref())
+        {
+            templates.slots.seat = Some((context, seat));
         }
         Ok(seat)
     }

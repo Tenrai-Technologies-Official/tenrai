@@ -25,8 +25,8 @@ mod admission;
 pub use admission::*;
 mod evictions;
 mod slots;
-pub(crate) use slots::TemplateSlot;
 use slots::{SlotState, Tier, tier};
+pub(crate) use slots::{TemplateSlot, TemplateSlotContext};
 
 const MAX_STATEFUL_TRANSACTIONS: usize = 128;
 const MAX_STATEFUL_SIGNATURE_CHECKS: u32 = 128;

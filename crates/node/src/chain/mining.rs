@@ -1,6 +1,8 @@
 use super::{
     engine::CutEngine,
-    mempool::{TemplateLease, TemplateRequest, TemplateSlot, template_scheduling},
+    mempool::{
+        TemplateLease, TemplateRequest, TemplateSlot, TemplateSlotContext, template_scheduling,
+    },
 };
 use serde::{Deserialize, Serialize};
 use tenrai_primitives::{AuthProfile, Hash384, SpendLock, sha384_domain_hash};
@@ -143,7 +145,7 @@ impl CutEngine {
         let slot = if limit == 0 || self.mempool().is_empty() {
             None
         } else {
-            self.template_slot(anchor.finalized_height())?
+            self.template_slot()?
         };
         let parents = self.tips.parents(
             anchor.finalized_height().saturating_add(1),
@@ -175,13 +177,33 @@ impl CutEngine {
 impl CutEngine {
     /// This node's validator seat in the committee after the anchor at `height`, which decides
     /// the waiting transactions its templates take first; none when it does not validate.
-    fn template_slot(&self, height: u64) -> Result<Option<TemplateSlot>, MiningError> {
+    fn template_slot(&self) -> Result<Option<TemplateSlot>, MiningError> {
+        let (anchor, epoch_state_root) = self.mining_anchor().ok_or(MiningError::NoAnchor)?;
+        let height = anchor
+            .finalized_height()
+            .checked_add(1)
+            .ok_or(MiningError::State(
+                FinalizedStateStoreError::SuccessorHeightOverflow,
+            ))?;
+        let chain = self.chain();
+        let rules = chain.rules();
+        let context = TemplateSlotContext {
+            epoch_state_root,
+            successor_epoch: rules
+                .at(height)
+                .epoch_rules()
+                .epoch_at_finalized_height(height),
+            rules: rules.id_at(height),
+        };
         self.mempool()
-            .template_slot(height, |member| -> Result<_, FinalizedStateStoreError> {
-                let chain = self.chain();
-                let view = chain
-                    .store()
-                    .try_finalized_state(chain.genesis(), chain.rules())?;
+            .template_slot(context, |member| -> Result<_, FinalizedStateStoreError> {
+                let view = chain.store().try_finalized_state(chain.genesis(), rules)?;
+                if view.head().height() != anchor.finalized_height()
+                    || view.head().cut_id() != anchor.cut_id()
+                    || view.state().epoch_state_root() != epoch_state_root
+                {
+                    return Err(FinalizedStateStoreError::Busy);
+                }
                 let committee = view.successor_committee()?;
                 let validators = committee.active();
                 Ok(validators

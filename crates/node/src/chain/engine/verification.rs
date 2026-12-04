@@ -617,7 +617,10 @@ impl CutEngine {
             })
             .transpose()?;
         Ok(PreparedWorkAnchor {
-            descriptor,
+            anchor: MiningAnchor {
+                descriptor,
+                epoch_state_root: state.state().epoch_state_root(),
+            },
             locator,
             successor_daa,
             upgrade,
@@ -632,8 +635,8 @@ impl CutEngine {
     ) {
         *self.pool.anchors_mut() = anchors;
         self.anchor_states
-            .insert(prepared.descriptor.work_ref(), prepared.locator);
-        self.work_anchor = Some(prepared.descriptor);
+            .insert(prepared.anchor.descriptor.work_ref(), prepared.locator);
+        self.work_anchor = Some(prepared.anchor);
         if let Some((profile, fit)) = prepared.upgrade {
             self.enter_rules(profile, fit);
         }
