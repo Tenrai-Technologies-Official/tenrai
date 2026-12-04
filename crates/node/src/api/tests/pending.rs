@@ -4,7 +4,7 @@ use crate::api::{
     pending::{PendingTracker, removal},
     snapshot,
 };
-use crate::chain::engine::EngineLock;
+use crate::chain::engine::{CutEngine, EngineLock};
 use crate::chain::{
     api_limits::RpcLimits,
     engine::tests::{directory, engine},
@@ -41,6 +41,11 @@ pub(super) fn pooled(label: &str) -> (NodeHost, Hash384, std::path::PathBuf) {
     let path = directory(label);
     let mut node = engine(&path);
     node.advance().unwrap();
+    let id = admit_payment(&mut node);
+    (NodeHost::new(Arc::new(EngineLock::new(node))), id, path)
+}
+
+pub(super) fn admit_payment(node: &mut CutEngine) -> Hash384 {
     let rules = node.chain().rules().genesis().execution_rules();
     let body = TransactionBody::new(
         rules.protocol_version(),
@@ -75,16 +80,14 @@ pub(super) fn pooled(label: &str) -> (NodeHost, Hash384, std::path::PathBuf) {
     .unwrap();
     let bytes = transaction.canonical_bytes();
     let mass = rules.ledger().mass_rules().mass(&transaction).unwrap();
-    let id = node
-        .accept_admitted_transaction(
-            transaction,
-            bytes.len(),
-            mass,
-            MempoolFee::new(1, mass),
-            false,
-        )
-        .unwrap();
-    (NodeHost::new(Arc::new(EngineLock::new(node))), id, path)
+    node.accept_admitted_transaction(
+        transaction,
+        bytes.len(),
+        mass,
+        MempoolFee::new(1, mass),
+        false,
+    )
+    .unwrap()
 }
 
 fn drain(events: &mut tokio::sync::broadcast::Receiver<SocketEvent>) -> Vec<SocketEvent> {

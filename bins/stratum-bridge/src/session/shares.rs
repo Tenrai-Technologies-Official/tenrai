@@ -55,6 +55,7 @@ where
                         .enqueue(&login, &address, &worker, job, header)
                     {
                         CandidateEnqueue::Queued => {
+                            self.found_block = true;
                             replace_work = self
                                 .work
                                 .as_ref()
@@ -81,13 +82,10 @@ where
                 self.bridge
                     .stats
                     .share(&login, self.protocol, Share::Valid(accepted.difficulty));
-                if replace_work {
-                    self.request_work();
-                }
                 self.send(ServerMessage::reply(id, Value::Bool(true)))
                     .await?;
                 if replace_work {
-                    self.fill().await?;
+                    self.replace_work().await?;
                 }
             }
             Err(reason) => {

@@ -1,4 +1,5 @@
 mod support;
+mod templates;
 
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
@@ -41,11 +42,15 @@ async fn solo(label: &str, devices: &[&str], tag: &str) {
 }
 
 async fn start_bridge(node: &Node, listen_flag: &str, extra: &[&str]) -> String {
+    start_bridge_at(&node.mining_url, listen_flag, extra)
+}
+
+fn start_bridge_at(node_url: &str, listen_flag: &str, extra: &[&str]) -> String {
     let listen = free_address().to_string();
     let mut args = vec![
         "tenrai-stratum-bridge",
         "--node",
-        &node.mining_url,
+        node_url,
         listen_flag,
         &listen,
         "--tenq-mode",

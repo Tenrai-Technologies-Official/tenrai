@@ -38,17 +38,30 @@ pub struct TemplateFeed {
     not_before: Option<Instant>,
 }
 
-/// The last job the miner found a block of; its transactions travel with that block.
+/// The last job on which the miner found a block.
 #[derive(Clone, Default)]
 pub struct Carried {
-    last: Arc<Mutex<Option<Hash384>>>,
+    last: Arc<Mutex<CarriedJobs>>,
     found: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct CarriedJobs {
+    transactions: Option<Hash384>,
+    empty: Option<Hash384>,
 }
 
 impl Carried {
     pub fn mark(&self, job: Hash384) {
         if let Ok(mut last) = self.last.lock() {
-            *last = Some(job);
+            last.transactions = Some(job);
+        }
+        self.found.notify_one();
+    }
+
+    pub fn mark_empty(&self, job: Hash384) {
+        if let Ok(mut last) = self.last.lock() {
+            last.empty = Some(job);
         }
         self.found.notify_one();
     }
@@ -60,7 +73,9 @@ impl Carried {
     }
 
     fn contains(&self, job: Hash384) -> bool {
-        self.last.lock().is_ok_and(|last| *last == Some(job))
+        self.last
+            .lock()
+            .is_ok_and(|last| last.transactions == Some(job) || last.empty == Some(job))
     }
 }
 
@@ -105,12 +120,7 @@ impl TemplateFeed {
                 continue;
             }
             let asked = Instant::now();
-            let template = match self
-                .node
-                .mining_template(&self.chain, &self.payout, &self.tag)
-                .await
-            {
-                Ok(template) if self.spent_again(&template) => self.empty_or(template).await,
+            let template = match self.fetch_work().await {
                 Ok(template) => {
                     tracing::debug!("the node answered in {} ms", asked.elapsed().as_millis());
                     template
@@ -134,11 +144,7 @@ impl TemplateFeed {
                     waited(failed)
                 );
             }
-            if self
-                .latest
-                .as_ref()
-                .is_some_and(|latest| latest.same_work(&template))
-            {
+            if !self.is_new_work(&template) {
                 continue;
             }
             let height = template.registration_height() - 1;
@@ -157,14 +163,40 @@ impl TemplateFeed {
         }
     }
 
-    /// The node answers with work whose block is found while that block still waits for its cut.
+    async fn fetch_work(&self) -> Result<MiningTemplate, NodeError> {
+        let template = self
+            .node
+            .mining_template(&self.chain, &self.payout, &self.tag)
+            .await?;
+        if !self.spent_again(&template) {
+            return Ok(template);
+        }
+        let next = self
+            .node
+            .mining_template(&self.chain, &self.payout, &self.tag)
+            .await?;
+        if self.spent_again(&next) {
+            return Ok(self.empty_or(next).await);
+        }
+        Ok(next)
+    }
+
     fn spent_again(&self, template: &MiningTemplate) -> bool {
-        self.latest.as_ref().is_some_and(|latest| {
-            latest.same_work(template) && self.carried.contains(latest.job_id())
+        !template.body().transactions().is_empty()
+            && self.latest.as_ref().is_some_and(|latest| {
+                latest.same_work(template) && self.carried.contains(latest.job_id())
+            })
+    }
+
+    fn is_new_work(&self, template: &MiningTemplate) -> bool {
+        self.latest.as_ref().is_none_or(|latest| {
+            !latest.same_work(template)
+                || (latest.body().transactions().is_empty()
+                    && self.carried.contains(latest.job_id())
+                    && latest.header().extranonce() != template.header().extranonce())
         })
     }
 
-    /// An empty template keeps the miner busy until the node offers new transactions.
     async fn empty_or(&self, spent: MiningTemplate) -> MiningTemplate {
         match self
             .node

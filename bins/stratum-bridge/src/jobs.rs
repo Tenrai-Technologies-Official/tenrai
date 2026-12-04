@@ -133,6 +133,10 @@ impl Job {
         self.template.body()
     }
 
+    pub(crate) fn same_work(&self, other: &Self) -> bool {
+        self.template.same_work(&other.template)
+    }
+
     pub(crate) fn notice(&self, share_target: [u8; 32]) -> JobNotice {
         JobNotice {
             job_id: self.id().to_hex(),

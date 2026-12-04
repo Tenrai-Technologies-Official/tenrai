@@ -127,7 +127,7 @@ pub(crate) async fn run(
                     if work.is_current_serial(solution.serial) {
                         work.publish(None);
                         found_at = Some(Instant::now());
-                        carried.refresh();
+                        carried.mark_empty(template.job_id());
                     }
                 } else {
                     let job = template.job_id();

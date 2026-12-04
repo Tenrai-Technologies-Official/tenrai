@@ -244,6 +244,13 @@ async fn why(node: &NodeClient, error: &anyhow::Error) -> String {
 }
 
 impl WorkRequest {
+    pub(crate) fn try_ready(&mut self) -> Option<std::result::Result<Job, String>> {
+        if TokioInstant::now() >= self.deadline {
+            return None;
+        }
+        self.response.try_recv().ok()
+    }
+
     pub(crate) async fn wait(&mut self) -> std::result::Result<Job, String> {
         match timeout_at(self.deadline, &mut self.response).await {
             Ok(Ok(job)) => job,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::TemplateFeed;
 use axum::{
     Json, Router,
     body::Body,
@@ -55,6 +56,61 @@ async fn serve(router: Router) -> NodeClient {
         let _ = axum::serve(listener, router).await;
     });
     NodeClient::new(&url).unwrap()
+}
+
+#[tokio::test]
+async fn a_mined_empty_template_is_replaced_without_waiting_for_a_cut() {
+    let (header, body) = work();
+    let chain = NodeChain {
+        network: ApiNetwork::Development,
+        chain_id: header.chain_id(),
+        height: 0,
+    };
+    let payout = Address::new(header.reward_lock());
+    let calls = Arc::new(AtomicU32::new(0));
+    let client = serve(Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| {
+            let calls = Arc::clone(&calls);
+            let body_hex = hex::encode(body.encode());
+            async move {
+                assert_eq!(request["max_transactions"], WORK_TRANSACTIONS);
+                let issue = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({
+                    "job_id": Hash384([u8::try_from(issue).unwrap(); 48]).to_hex(),
+                    "chain_id": header.chain_id().to_hex(),
+                    "pow_algorithm_id": tenrai_traidag::TENQ_ALGORITHM_ID,
+                    "spec_revision": tenrai_traidag::TENQ_SPEC_REVISION,
+                    "work_ref": header.work_ref().to_hex(),
+                    "target": hex::encode([u8::MAX; 32]),
+                    "registration_height": 1,
+                    "registration_window_end": 5,
+                    "parents_root": header.parents_root().to_hex(),
+                    "payload_root": header.payload_root().to_hex(),
+                    "payload_length": header.payload_length(),
+                    "payload_mass": header.payload_mass(),
+                    "reward_lock": hex::encode(header.reward_lock().as_bytes()),
+                    "body_hex": body_hex,
+                }))
+            }
+        }),
+    ))
+    .await;
+    let mut feed = TemplateFeed::new(client, chain, payout, "test".into());
+    let carried = feed.carried();
+    carried.refresh();
+    let first = tokio::time::timeout(Duration::from_secs(2), feed.next())
+        .await
+        .unwrap()
+        .unwrap();
+    carried.mark_empty(first.job_id());
+    let next = tokio::time::timeout(Duration::from_secs(2), feed.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.same_work(&next));
+    assert_ne!(first.header().extranonce(), next.header().extranonce());
+    assert_ne!(first.job_id(), next.job_id());
 }
 
 fn error(message: &str, retry: Option<u64>) -> Json<Value> {

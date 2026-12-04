@@ -37,6 +37,33 @@ async fn an_idle_mempool_is_reported_only_for_opted_in_active_templates() {
 }
 
 #[tokio::test]
+async fn a_payment_admitted_after_empty_work_is_included_on_the_same_anchor() {
+    let (_, mining, node, _, path) = api_routers_with_node(
+        "api-template-new-payment",
+        1,
+        RpcLimits::default(),
+        PublicApi::default(),
+    );
+    node.allow_unsynced_mining(true);
+    let request = template_request(&node);
+    let (status, empty) = post(&mining, "/v1/mining/templates", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    let id = crate::api::tests::pending::admit_payment(&mut node.shared_engine().write().unwrap());
+    let (status, filled) = post(&mining, "/v1/mining/templates", request).await;
+    assert_eq!(status, StatusCode::OK, "{filled}");
+    assert_eq!(empty["work_ref"], filled["work_ref"]);
+    let rules = node.rules().unwrap();
+    let profile = rules.at(filled["registration_height"].as_u64().unwrap());
+    let bytes = hex::decode(filled["body_hex"].as_str().unwrap()).unwrap();
+    let body = tenrai_traidag::WorkBody::from_bytes(&bytes, profile.execution_rules().work_body())
+        .unwrap();
+    assert_eq!(body.transactions().len(), 1);
+    assert_eq!(body.transactions()[0].transaction_id(), id);
+    drop((mining, node));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn an_empty_template_from_a_busy_mempool_does_not_report_idle() {
     let (node, _, path) = crate::api::tests::pending::pooled("api-template-busy-mempool");
     node.allow_unsynced_mining(true);

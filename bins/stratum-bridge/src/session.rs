@@ -32,6 +32,7 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use wire::{Inbound, Wire};
+use work::PreparedWork;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -55,6 +56,9 @@ struct Session<'a, S> {
     work_since: Instant,
     current_job_id: Option<Hash384>,
     pending_work: Option<WorkRequest>,
+    pending_successor: Option<(Hash384, Instant)>,
+    successor: Option<PreparedWork>,
+    found_block: bool,
     /// The template without transactions this session found its last block on; it gets no other
     /// block from it, so one empty template cannot fill block after block.
     spent_empty: Option<Hash384>,
@@ -237,6 +241,9 @@ where
             work_since: now,
             current_job_id: None,
             pending_work: None,
+            pending_successor: None,
+            successor: None,
+            found_block: false,
             spent_empty: None,
             vardiff: Vardiff::new(bridge.vardiff.clone(), now),
             shares: TokenBucket::per_minute(
