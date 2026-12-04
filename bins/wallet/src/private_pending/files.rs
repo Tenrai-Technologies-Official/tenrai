@@ -184,26 +184,12 @@ impl Journal<'_> {
             mode == "delete",
             "private journal requires DELETE journal mode"
         );
-        let bytes = std::env::var("TENRAI_PRIVATE_JOURNAL_MAX_BYTES")
-            .ok()
-            .map(|v| v.parse::<u64>())
-            .transpose()?
-            .unwrap_or(4 * 1024 * 1024 * 1024);
-        ensure!(
-            bytes >= 16 * 1024 * 1024 && bytes <= i64::MAX as u64,
-            "private journal disk budget must be between 16 MiB and i64::MAX bytes"
-        );
-        let page: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-        let pages = bytes / page;
-        let actual: u64 = if read_only {
-            db.query_row("PRAGMA page_count", [], |r| r.get(0))?
-        } else {
-            db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?
+        let configured_budget = match std::env::var("TENRAI_PRIVATE_JOURNAL_MAX_BYTES") {
+            Ok(value) => Some(value.parse::<u64>()?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
         };
-        ensure!(
-            actual <= pages,
-            "private request archive exceeds its configured disk budget; increase TENRAI_PRIVATE_JOURNAL_MAX_BYTES or move the complete archive"
-        );
+        apply_disk_budget(&db, read_only, configured_budget)?;
         Ok(db)
     }
     pub(super) fn with_db<T>(
@@ -268,6 +254,7 @@ impl Journal<'_> {
                     marker.is_none(),
                     "private request archive is missing; restore it with this wallet"
                 );
+                self.write_headroom(0)?;
                 let file = tenrai_platform::create_private_file(&self.path)?;
                 file.sync_all()?;
                 drop(file);
@@ -369,5 +356,54 @@ impl Journal<'_> {
             "injected post-commit marker failure"
         );
         atomic(&self.mark, &self.seal(metadata, MAX_GLOBAL)?)
+    }
+}
+
+fn apply_disk_budget(db: &Connection, read_only: bool, bytes: Option<u64>) -> Result<()> {
+    let Some(bytes) = bytes else { return Ok(()) };
+    ensure!(
+        bytes >= 16 * 1024 * 1024 && bytes <= i64::MAX as u64,
+        "private journal disk budget must be between 16 MiB and i64::MAX bytes"
+    );
+    let page: u64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let pages = bytes / page;
+    let actual: u64 = if read_only {
+        db.query_row("PRAGMA page_count", [], |row| row.get(0))?
+    } else {
+        db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |row| {
+            row.get(0)
+        })?
+    };
+    ensure!(
+        actual <= pages,
+        "private request archive exceeds its configured disk budget; increase TENRAI_PRIVATE_JOURNAL_MAX_BYTES or move the complete archive"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_uses_sqlite_capacity_unless_the_operator_sets_a_budget() {
+        let db = Connection::open_in_memory().unwrap();
+        let maximum_pages = || {
+            db.query_row("PRAGMA max_page_count", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        let page_size: u64 = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+
+        apply_disk_budget(&db, false, None).unwrap();
+        assert!(maximum_pages() * page_size > 4_u64 << 30);
+
+        let budget = 32_u64 << 20;
+        apply_disk_budget(&db, true, Some(budget)).unwrap();
+        assert!(maximum_pages() * page_size > budget);
+        apply_disk_budget(&db, false, Some(budget)).unwrap();
+        assert_eq!(maximum_pages() * page_size, budget);
+        assert!(apply_disk_budget(&db, false, Some(15 << 20)).is_err());
     }
 }

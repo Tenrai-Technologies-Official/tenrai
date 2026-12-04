@@ -351,6 +351,10 @@ and any SQLite rollback journal. Keep owner-only access controls. After
 restoring an older backup, reconcile later withdrawals before restarting
 automation.
 
+The request archive keeps completed receipts for safe retries. By default it
+can grow while the wallet volume has free space above its write reserve.
+Set `TENRAI_PRIVATE_JOURNAL_MAX_BYTES` to enforce an explicit database quota.
+
 Require `durable_request_ids: true` in the daemon's `status` before
 automating `send`, `send_many`, `sweep` or `burn`. Private operations
 identify retries by statement digest.
