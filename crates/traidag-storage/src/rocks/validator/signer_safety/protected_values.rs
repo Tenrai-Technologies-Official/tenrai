@@ -1,6 +1,7 @@
 //! The two protected values and their view cursor form one durable recovery record.
 
 use super::*;
+use crate::{AvailabilitySignerSafetyStoreError, AvailabilityViewRetention};
 use std::collections::BTreeSet;
 use tenrai_traidag::{
     ActiveCommittee, Certificate, CertificateError, ProposalEnvelope, ProposalEnvelopeError,
@@ -25,6 +26,8 @@ pub struct ProtectedRoundValueProof {
 pub enum ProtectedRoundValueStoreError {
     #[error(transparent)]
     Journal(#[from] SignerSafetyStoreError),
+    #[error(transparent)]
+    Availability(#[from] AvailabilitySignerSafetyStoreError),
     #[error(transparent)]
     Storage(#[from] StoreError),
     #[error(transparent)]
@@ -138,12 +141,47 @@ impl TraiDagStore {
         proofs: &[ProtectedRoundValueProof],
         limits: ProposalEnvelopeLimits,
     ) -> Result<(), ProtectedRoundValueStoreError> {
+        self.store_round_recovery_with_availability(
+            signer_index,
+            state,
+            previous_cut_id,
+            proofs,
+            limits,
+            None,
+        )
+    }
+
+    /// Commits the round proofs and the availability signing floor with one WAL sync.
+    pub fn store_round_recovery_with_availability(
+        &self,
+        signer_index: u32,
+        state: &RoundRecoveryState,
+        previous_cut_id: Hash384,
+        proofs: &[ProtectedRoundValueProof],
+        limits: ProposalEnvelopeLimits,
+        retention: Option<AvailabilityViewRetention>,
+    ) -> Result<(), ProtectedRoundValueStoreError> {
         if state.context().chain_id() != self.identity.chain_id() {
             return Err(ProtectedRoundValueStoreError::WrongContext);
         }
         validate_references(state, previous_cut_id, proofs)?;
         let recovery = round_recovery_record(state)?;
         let values = encode_values(state, previous_cut_id, proofs, limits)?;
+        // Availability retention takes these locks in the same order.
+        let _availability_guard = if let Some(retention) = retention {
+            if retention.round_context(self)? != state.context()
+                || retention.context.predecessor_cut_id() != previous_cut_id
+            {
+                return Err(ProtectedRoundValueStoreError::WrongContext);
+            }
+            Some(
+                self.availability_journal_lock
+                    .lock()
+                    .map_err(|_| AvailabilitySignerSafetyStoreError::LockPoisoned)?,
+            )
+        } else {
+            None
+        };
         let _guard = self
             .validator_journal_lock
             .lock()
@@ -179,6 +217,9 @@ impl TraiDagStore {
                 values_key(signer_index, self.identity.chain_id()),
                 values,
             );
+        }
+        if let Some(retention) = retention {
+            self.stage_availability_view_floor(&mut batch, signer_index, state, retention)?;
         }
         // Even identical visible bytes need a successful barrier: a preceding sync may
         // have failed after RocksDB applied its batch in memory.

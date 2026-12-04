@@ -36,10 +36,13 @@ fn an_unchanged_round_checkpoint_does_not_repeat_the_durable_write() {
     let path = directory("round-recovery-repeated-checkpoint");
     let (shared, mut finality) = make_finality(&path);
     let chain = finality.chain().unwrap();
+    TraiDagStore::before_durable_write_for_test(|| {
+        TraiDagStore::before_durable_write_for_test(|| Err(StoreError::DurabilityLockPoisoned));
+        Ok(())
+    });
     finality.persist_view_recovery().unwrap();
     let first = finality.round().recovery_state();
     let signer = finality.seat.signer_index;
-    TraiDagStore::before_durable_write_for_test(|| Err(StoreError::DurabilityLockPoisoned));
 
     let unchanged = finality.persist_view_recovery();
     advance_empty_view(&mut finality);

@@ -242,7 +242,7 @@ pub use availability_proposal_safety::{
     MAX_AVAILABILITY_PROPOSAL_INTENT_PAYLOAD_BYTES,
 };
 pub use availability_signer_safety::{
-    AvailabilitySignerSafetyStoreError, AvailabilityVoteIntentSlot,
+    AvailabilitySignerSafetyStoreError, AvailabilityViewRetention, AvailabilityVoteIntentSlot,
     MAX_AVAILABILITY_SIGNER_SAFETY_PRUNE_RECORDS,
 };
 pub use body_pruning::{BodyPruningApply, BodyPruningStoreError};

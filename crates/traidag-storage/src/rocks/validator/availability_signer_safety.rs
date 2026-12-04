@@ -10,7 +10,7 @@ use rocksdb::{Direction, IteratorMode, WriteBatch};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
     AVAILABILITY_VOTE_BODY_BYTES, AvailabilityOutcome, AvailabilityOutcomeContext,
-    AvailabilityVoteBody, AvailabilityVotePhase, RoundContext, RuleSetId,
+    AvailabilityVoteBody, AvailabilityVotePhase, RoundContext, RoundRecoveryState, RuleSetId,
 };
 use thiserror::Error;
 
@@ -83,6 +83,39 @@ pub enum AvailabilitySignerSafetyStoreError {
     MalformedViewFloor,
     #[error(transparent)]
     Recovery(#[from] super::SignerSafetyStoreError),
+}
+
+#[derive(Clone, Copy)]
+pub struct AvailabilityViewRetention {
+    pub rules: RuleSetId,
+    pub context: AvailabilityOutcomeContext,
+    pub exclusive_view: u64,
+    pub maximum_records: usize,
+}
+
+impl AvailabilityViewRetention {
+    pub(in crate::rocks) fn round_context(
+        self,
+        store: &TraiDagStore,
+    ) -> Result<RoundContext, AvailabilitySignerSafetyStoreError> {
+        let context = self.context;
+        if context.chain_id() != store.identity.chain_id() {
+            return Err(AvailabilitySignerSafetyStoreError::WrongChain);
+        }
+        if context.protocol_version() != self.rules.protocol_version
+            || context.params_hash() != self.rules.params_hash
+        {
+            return Err(AvailabilitySignerSafetyStoreError::WrongParameters);
+        }
+        if context.predecessor_height().checked_add(1) != Some(context.target_height()) {
+            return Err(AvailabilitySignerSafetyStoreError::InvalidViewFloor);
+        }
+        Ok(RoundContext::new(
+            context.chain_id(),
+            context.protocol_version(),
+            context.target_height(),
+        ))
+    }
 }
 
 impl AvailabilityVoteIntentSlot {
@@ -293,35 +326,53 @@ impl TraiDagStore {
         exclusive_view: u64,
         maximum_records: usize,
     ) -> Result<usize, AvailabilitySignerSafetyStoreError> {
-        let maximum_records = maximum_records.min(MAX_AVAILABILITY_SIGNER_SAFETY_PRUNE_RECORDS);
         if maximum_records == 0 {
             return Ok(0);
         }
-        if context.chain_id() != self.identity.chain_id() {
-            return Err(AvailabilitySignerSafetyStoreError::WrongChain);
-        }
-        if context.protocol_version() != rules.protocol_version
-            || context.params_hash() != rules.params_hash
-        {
-            return Err(AvailabilitySignerSafetyStoreError::WrongParameters);
-        }
-        if context.predecessor_height().checked_add(1) != Some(context.target_height()) {
-            return Err(AvailabilitySignerSafetyStoreError::InvalidViewFloor);
-        }
-        // No caller takes validator_journal_lock while holding this lock in reverse order:
-        // checkpoint writers release their validator lock before entering availability pruning.
+        let retention = AvailabilityViewRetention {
+            rules,
+            context,
+            exclusive_view,
+            maximum_records,
+        };
+        let round_context = retention.round_context(self)?;
         let _guard = self
             .availability_journal_lock
             .lock()
             .map_err(|_| AvailabilitySignerSafetyStoreError::LockPoisoned)?;
-        let round_context = RoundContext::new(
-            context.chain_id(),
-            context.protocol_version(),
-            context.target_height(),
-        );
         let recovery = self
             .round_recovery(signer_index, round_context)?
             .ok_or(AvailabilitySignerSafetyStoreError::InvalidViewFloor)?;
+        let mut batch = WriteBatch::default();
+        let count =
+            self.stage_availability_view_floor(&mut batch, signer_index, &recovery, retention)?;
+        if batch.is_empty() {
+            // A previous failed write may have left these bytes visible.
+            self.sync_logged()?;
+        } else {
+            self.write_sync(batch)?;
+        }
+        Ok(count)
+    }
+
+    // Both callers hold the availability journal lock.
+    pub(in crate::rocks) fn stage_availability_view_floor(
+        &self,
+        batch: &mut WriteBatch,
+        signer_index: u32,
+        recovery: &RoundRecoveryState,
+        retention: AvailabilityViewRetention,
+    ) -> Result<usize, AvailabilitySignerSafetyStoreError> {
+        let AvailabilityViewRetention {
+            context,
+            exclusive_view,
+            maximum_records,
+            ..
+        } = retention;
+        let maximum_records = maximum_records.min(MAX_AVAILABILITY_SIGNER_SAFETY_PRUNE_RECORDS);
+        if maximum_records == 0 {
+            return Ok(0);
+        }
         if recovery.validator_set_id() != context.validator_set_id()
             || exclusive_view > recovery.view()
         {
@@ -391,14 +442,11 @@ impl TraiDagStore {
         }
         let floor = AvailabilityProposalIntentSlot::from_context(context, exclusive_view);
         if !needs_layout_marker && selected.is_empty() && previous_floor == Some(floor) {
-            // A failed write can leave a visible floor that still needs a WAL sync.
-            self.sync_logged()?;
             return Ok(0);
         }
 
-        let mut batch = WriteBatch::default();
         if needs_layout_marker {
-            add_availability_signer_safety_layout_marker(self, &mut batch)?;
+            add_availability_signer_safety_layout_marker(self, batch)?;
         }
         let mut floor_record = vec![VIEW_FLOOR_VERSION];
         floor_record.extend_from_slice(&proposal_slot_key(signer_index, floor));
@@ -410,7 +458,6 @@ impl TraiDagStore {
         for key in &selected {
             batch.delete_cf(&column, key);
         }
-        self.write_sync(batch)?;
         Ok(selected.len())
     }
 

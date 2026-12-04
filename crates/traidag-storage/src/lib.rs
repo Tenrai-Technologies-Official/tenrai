@@ -102,7 +102,7 @@ pub use rocks::{
     ArchiveHistoryStoreError, ArchiveVerificationCheckpointStoreError,
     AvailabilityHistoryRetirementApply, AvailabilityHistoryRetirementError,
     AvailabilityProposalIntent, AvailabilityProposalIntentSlot, AvailabilitySignerSafetyStoreError,
-    AvailabilityVoteIntentSlot, BodyPruningApply, BodyPruningStoreError,
+    AvailabilityViewRetention, AvailabilityVoteIntentSlot, BodyPruningApply, BodyPruningStoreError,
     BootstrapContinuationClosure, BootstrapContinuationExportError, BootstrapContinuationModel,
     BootstrapContinuationModelError, BootstrapInstallError, BootstrapRecoveryError,
     BootstrapRecoveryStreamError, BootstrapRecoveryStreamParts, BootstrapRecoveryStreamVerifier,

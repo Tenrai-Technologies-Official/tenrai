@@ -1,5 +1,6 @@
 use super::*;
 use std::ops::Bound::{Excluded, Unbounded};
+use tenrai_traidag_storage::AvailabilityViewRetention;
 
 impl FinalityActor {
     pub(super) fn defer_message(&mut self, message: ConsensusMessage) -> Result<(), FinalityError> {
@@ -115,32 +116,41 @@ impl FinalityActor {
             self.with_engine_read(|engine| engine.availability_receipt_context())?;
         let limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
         let parent = self.observed_head.cut_id();
+        let retention =
+            (availability_context.target_height() == height).then(|| AvailabilityViewRetention {
+                rules: chain.rules().id_at(height),
+                context: availability_context,
+                exclusive_view: minimum_view,
+                maximum_records: (FINALITY_VIEW_RETENTION * 3) as usize,
+            });
+        if retention.is_some()
+            && (availability_context.protocol_version() != recovery.context().protocol_version()
+                || availability_context.validator_set_id() != recovery.validator_set_id())
+        {
+            return Err(FinalityError::AvailabilityContext);
+        }
         if self.protected_values_context != Some((recovery.context(), parent))
             || self.durable_round_recovery.as_ref() != Some(&recovery)
         {
-            self.persist_recovery_checkpoint(&chain, &recovery, parent, limits)?;
+            self.persist_recovery_checkpoint(&chain, &recovery, parent, limits, retention)?;
+        } else if let Some(retention) = retention {
+            chain.store().prune_availability_intents_before_view(
+                retention.rules,
+                self.seat.signer_index,
+                retention.context,
+                retention.exclusive_view,
+                retention.maximum_records,
+            )?;
         } else {
             chain
                 .store()
                 .sync_logged()
                 .map_err(ProtectedRoundValueStoreError::from)?;
         }
-        if availability_context.target_height() != height {
+        if retention.is_none() {
             // Sync may install a cut after we read the round snapshot.
             return Ok(());
         }
-        if availability_context.protocol_version() != recovery.context().protocol_version()
-            || availability_context.validator_set_id() != recovery.validator_set_id()
-        {
-            return Err(FinalityError::AvailabilityContext);
-        }
-        chain.store().prune_availability_intents_before_view(
-            chain.rules().id_at(height),
-            self.seat.signer_index,
-            availability_context,
-            minimum_view,
-            usize::try_from(FINALITY_VIEW_RETENTION.saturating_mul(3)).unwrap_or(96),
-        )?;
         chain.store().prune_vote_intents_before_view(
             self.seat.signer_index,
             recovery.context(),
@@ -178,6 +188,7 @@ impl FinalityActor {
         recovery: &RoundRecoveryState,
         parent: Hash384,
         limits: ProposalEnvelopeLimits,
+        retention: Option<AvailabilityViewRetention>,
     ) -> Result<(), FinalityError> {
         let context = (recovery.context(), parent);
         let existing = if self.protected_values_context == Some(context) {
@@ -231,12 +242,13 @@ impl FinalityActor {
         }
         // A failed sync cannot qualify a later retry as durable.
         self.durable_round_recovery = None;
-        chain.store().store_round_recovery_with_values(
+        chain.store().store_round_recovery_with_availability(
             self.seat.signer_index,
             recovery,
             parent,
             &proofs,
             limits,
+            retention,
         )?;
         self.protected_values = proofs;
         self.protected_values_context = Some(context);
