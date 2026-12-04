@@ -45,7 +45,7 @@ use tenrai_traidag::{
     ProducedCutError, ProposalEnvelope, ProposerPriorityError, ProposerPriorityState, QueueEntry,
     RegistrationQueue, ResolvedWorkAnchor, RoundContext, RoundError, RoundLimits, RoundState,
     StakeAdmissionError, UtxoMap, Vote, VoteBody, VotePhase, WireTransaction, WorkRegistration,
-    derive_finalized_anchor, produce_cut, select_execution_prefix,
+    derive_finalized_anchor, produce_cut_observed, select_execution_prefix,
 };
 use tenrai_traidag_storage::{
     AvailabilityProposalIntentSlot, AvailabilitySignerSafetyStoreError, CertifiedCutInstallError,

@@ -424,11 +424,11 @@ impl CutEngine {
     ) -> Result<BTreeSet<OutPoint>, CutEngineError> {
         let mut inputs = BTreeSet::new();
         for work in receipts {
-            let raw = self.raw_work_for(candidate_id, work.block_id())?;
-            if raw.body.transactions().len() != work.receipts().len() {
+            let (_, body) = self.work_parts_for(candidate_id, work.block_id())?;
+            if body.transactions().len() != work.receipts().len() {
                 return Err(CutEngineError::ExecutionReceiptMismatch);
             }
-            for (transaction, receipt) in raw.body.transactions().iter().zip(work.receipts()) {
+            for (transaction, receipt) in body.transactions().iter().zip(work.receipts()) {
                 if transaction.transaction_id() != receipt.transaction_id() {
                     return Err(CutEngineError::ExecutionReceiptMismatch);
                 }

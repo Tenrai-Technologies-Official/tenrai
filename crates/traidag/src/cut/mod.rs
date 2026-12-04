@@ -139,8 +139,8 @@ pub use producer::{
     CutInputs, ExecutedPrefix, FeeSettlement, PaidStake, PaidWork, PrefixExecution, PrefixInputs,
     PrefixTimings, PrefixWork, PrivateCutInputs, ProducedCut, ProducedCutError,
     STAKE_REWARD_DOMAIN, StakePayouts, StakePoolClosure, StakeShare, WORK_REWARD_DOMAIN,
-    WorkRegistration, execute_prefix, produce_cut, settle_fees, stake_reward_outpoint,
-    work_reward_outpoint,
+    WorkRegistration, execute_prefix, produce_cut, produce_cut_observed, settle_fees,
+    stake_reward_outpoint, work_reward_outpoint,
 };
 #[cfg(test)]
 pub(crate) use queue::TestRegisteredWork;

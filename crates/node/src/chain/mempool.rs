@@ -358,6 +358,7 @@ struct TemplateLeases {
     next_issue: u64,
     active: BTreeMap<u64, LeaseEntry>,
     assigned: BTreeMap<Hash384, u64>,
+    ready: BTreeSet<PoolPriority>,
     random: SplitMix,
     stats: TemplateStats,
     slots: SlotState,

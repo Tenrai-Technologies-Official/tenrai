@@ -5,6 +5,7 @@ fn leases() -> TemplateLeases {
         next_issue: 1,
         active: BTreeMap::new(),
         assigned: BTreeMap::new(),
+        ready: BTreeSet::new(),
         random: SplitMix(1),
         stats: TemplateStats::default(),
         slots: SlotState::default(),
@@ -93,8 +94,8 @@ fn parking_never_changes_which_transactions_are_excluded() {
             }
             _ => {
                 now += Duration::from_millis(u64::from(pick(1)[0].0[0]) * 15);
-                parking.prune(now);
-                counting.prune(now);
+                parking.prune(now, &BTreeMap::new());
+                counting.prune(now, &BTreeMap::new());
             }
         }
         assert_eq!(parking.assigned, counting.assigned, "step {step}");

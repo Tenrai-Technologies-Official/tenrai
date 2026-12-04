@@ -47,6 +47,22 @@ pub fn produce_cut<R>(input: CutInputs<'_, R>) -> Result<ProducedCut, ProducedCu
 where
     R: NodeReader + OrderedIndexNodeReader + Sync,
 {
+    produce_cut_observed(input, None)
+}
+
+/// Builds a cut and reports phase boundaries when an observer is supplied.
+pub fn produce_cut_observed<R>(
+    input: CutInputs<'_, R>,
+    mut observe: Option<&mut dyn FnMut(&'static str)>,
+) -> Result<ProducedCut, ProducedCutError>
+where
+    R: NodeReader + OrderedIndexNodeReader + Sync,
+{
+    let mut phase = |name| {
+        if let Some(observe) = observe.as_mut() {
+            observe(name);
+        }
+    };
     let predecessor = input.predecessor;
     let previous = predecessor.state();
     let previous_head = predecessor.head();
@@ -103,6 +119,7 @@ where
     )?;
     verify_registration_selection(availability.selection(), &input.registrations, height)?;
     let availability_queue_root = availability.post_queue().root()?;
+    phase("produce_availability");
     let ran;
     let executed = match input.execution {
         PrefixExecution::Run(work) => {
@@ -123,6 +140,7 @@ where
         }
         PrefixExecution::Executed(executed) => executed,
     };
+    phase("produce_prefix");
     let execution_set = executed.execution_set.clone();
     let work_ids = execution_set.as_slice().to_vec();
     let work_receipts = &executed.receipts;
@@ -155,6 +173,7 @@ where
         profile.queue_limits(),
     )?;
 
+    phase("produce_registration");
     let previous_emission = input.predecessor_emission.state(profile.emission())?;
     let mut next_emission = previous_emission.clone();
     let reward = next_emission.next_cut_reward()?;
@@ -177,6 +196,7 @@ where
     }
     accounting.burn_slashed_principal(executed.slashed_principal)?;
     accounting.burn_outputs(executed.burned_outputs)?;
+    phase("produce_fees");
     let private_items = input
         .private
         .as_ref()
@@ -187,6 +207,7 @@ where
         .private
         .as_ref()
         .map_or_else(Vec::new, PrivateCutInputs::item_bytes);
+    phase("produce_private_encoding");
     let private_outcome = private_stage(
         profile,
         &previous,
@@ -219,6 +240,7 @@ where
             .ok_or(ProducedCutError::StakeArithmetic)?,
     )?;
 
+    phase("produce_private_stage");
     let (block_status, block_status_nodes) = advance_block_status(
         BlockStatus::from_root(previous.block_status_root()),
         input.reader,
@@ -228,6 +250,7 @@ where
         &fee_settlement,
     )?;
 
+    phase("produce_block_status");
     let anchor_registrations = anchor_registrations(profile, &registration)?;
     let (next_daa, closed_anchor) = predecessor_daa.apply_finalized_cut(FinalizedDaaCut::new(
         height,
@@ -253,6 +276,7 @@ where
         &input.stake_payouts,
     )?;
 
+    phase("produce_difficulty_and_stake");
     let mut staged = BTreeMap::new();
     merge_staged_nodes(&mut staged, prepared.state_nodes())?;
     merge_staged_nodes(&mut staged, attendance.state_nodes())?;
@@ -282,6 +306,7 @@ where
         )?,
         None => prepared.key_registry().clone(),
     };
+    phase("produce_stage_nodes");
     let settled = {
         let reader = StagedNodeReader::new(input.reader, &staged);
         settlement::settle(
@@ -328,6 +353,7 @@ where
         0,
     ))?;
 
+    phase("produce_settlement");
     let epoch_state_update = input.predecessor_epoch_state.advance(
         input.rules,
         predecessor,
@@ -424,6 +450,7 @@ where
         candidate,
         emission_record,
     )?;
+    phase("produce_state_commitments");
     let priority_write = finalization.priority_write();
     merge_staged_nodes(&mut staged, epoch_state_update.nodes())?;
     let mut state_nodes = compact_final_state_nodes(
@@ -440,6 +467,7 @@ where
         },
     )?;
 
+    phase("produce_compact_nodes");
     let mut state_values = [
         (priority_write.root(), priority_write.value().to_vec()),
         (
@@ -459,6 +487,7 @@ where
         }
         state_values.extend(outcome.state_values().iter().cloned());
     }
+    phase("produce_state_values");
     Ok(ProducedCut {
         candidate,
         parent_precommit_receipt,

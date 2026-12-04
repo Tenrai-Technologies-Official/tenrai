@@ -129,8 +129,8 @@ pub use cut::{
     VoteError, VotePhase, WORK_REWARD_DOMAIN, WorkRegistration, WorkRegistrationError,
     availability_nil_value, derive_finalized_anchor, entering_daa, execute_prefix,
     finality_source_height, next_snapshot_bridge_anchor_height, nil_value, no_transition_id,
-    polc_digest, produce_cut, quorum_weight, select_execution_prefix, settle_fees,
-    stake_reward_outpoint, validate_availability_admission, work_reward_outpoint,
+    polc_digest, produce_cut, produce_cut_observed, quorum_weight, select_execution_prefix,
+    settle_fees, stake_reward_outpoint, validate_availability_admission, work_reward_outpoint,
 };
 pub use daa::{
     AdmissionCapacityProfile, AdmissionQueueLimits, CapacityProfileError, ClosedDaaAnchor,

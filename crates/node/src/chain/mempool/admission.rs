@@ -55,6 +55,7 @@ impl Mempool {
                 next_issue: 1,
                 active: BTreeMap::new(),
                 assigned: BTreeMap::new(),
+                ready: BTreeSet::new(),
                 random: SplitMix::seeded(),
                 stats: TemplateStats::default(),
                 slots: SlotState::default(),
@@ -220,6 +221,11 @@ impl Mempool {
         }
         let inserted = self.priority.insert(priority);
         debug_assert!(inserted, "a transaction ID has one pool priority");
+        let templates = self
+            .templates
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        templates.offer(priority);
         let transaction = Arc::new(transaction);
         self.served.insert_transaction(id, Arc::clone(&transaction));
         self.entries.insert(
@@ -356,7 +362,7 @@ impl Mempool {
             .templates
             .lock()
             .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(now);
+        templates.prune(now, &self.entries);
         templates.stats.templates += 1;
         let requested = limit.min(body_limits.max_transactions as usize);
         if requested == 0 || self.entries.is_empty() || templates.counted() >= scheduling.leases {
@@ -401,15 +407,12 @@ impl Mempool {
         let mut later = Vec::new();
         let mut level_of = None;
         let mut candidates = 0_usize;
-        for priority in &self.priority {
+        let templates = &mut *templates;
+        for priority in &templates.ready {
             if candidates == window {
                 break;
             }
             let id = priority.transaction_id;
-            if templates.assigned.contains_key(&id) {
-                templates.stats.skipped_leased += 1;
-                continue;
-            }
             if held_transactions.contains_key(&id) {
                 templates.stats.skipped_held += 1;
                 continue;
@@ -471,11 +474,14 @@ impl Mempool {
         if !chosen.is_empty() {
             let ids = chosen
                 .iter()
-                .map(|entry| entry.priority.transaction_id)
+                .map(|entry| {
+                    templates.ready.remove(&entry.priority);
+                    entry.priority.transaction_id
+                })
                 .collect();
             templates.insert(issue, now, ids);
         }
-        let snapshot = self.template_snapshot(&templates, held_transactions, scheduling.leases);
+        let snapshot = self.template_snapshot(templates, held_transactions, scheduling.leases);
         templates.stats.report_due(now, snapshot);
         Ok(TemplateLease {
             issue,
@@ -518,9 +524,8 @@ impl Mempool {
     /// Pooled transactions that held blocks already carry, and in how many blocks altogether.
     /// They stay pooled until the cut that runs their block is final.
     pub(crate) fn carried_by(&self, held: &BTreeMap<Hash384, usize>) -> (usize, usize) {
-        self.entries
-            .keys()
-            .filter_map(|id| held.get(id))
+        held.iter()
+            .filter_map(|(id, blocks)| self.entries.contains_key(id).then_some(blocks))
             .fold((0, 0), |(carried, copies), blocks| {
                 (carried + 1, copies + blocks)
             })

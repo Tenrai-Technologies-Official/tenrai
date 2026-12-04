@@ -19,8 +19,6 @@ pub(super) struct TemplateStats {
     pub(super) empty_pool: u64,
     pub(super) lease_cap: u64,
     pub(super) none_chosen: u64,
-    /// Candidates another local template still holds.
-    pub(super) skipped_leased: u64,
     /// Candidates a block in the pool already carries.
     pub(super) skipped_held: u64,
     /// Stateful candidates checked at another anchor.
@@ -57,7 +55,6 @@ impl TemplateStats {
             empty_pool = self.empty_pool,
             lease_cap = self.lease_cap,
             none_chosen = self.none_chosen,
-            skipped_leased = self.skipped_leased,
             skipped_held = self.skipped_held,
             skipped_anchor = self.skipped_anchor,
             refused_limits = self.refused_limits,

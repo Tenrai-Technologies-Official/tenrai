@@ -26,11 +26,23 @@ impl CutEngine {
     ) -> Result<PreparedProposalCandidate, CutEngineError> {
         #[cfg(test)]
         PROPOSAL_RUNS.with(|runs| runs.set(runs.get() + 1));
+        let mut timing =
+            tracing::enabled!(target: "tenrai_node::cut_profile", tracing::Level::DEBUG)
+                .then(|| StepClock::new(std::time::Instant::now()));
         let registration_height = self.validate_follow_context(&envelope.candidate())?;
         let predecessor = self.chain.finalized_head()?;
+        if let Some(timing) = &mut timing {
+            timing.done("predecessor");
+        }
         let availability =
             self.build_proposal_availability_plan(envelope.availability_receipt())?;
+        if let Some(timing) = &mut timing {
+            timing.done("availability");
+        }
         self.verify_proposal_transition(&envelope)?;
+        if let Some(timing) = &mut timing {
+            timing.done("transition_proof");
+        }
         let mut announced = envelope.registration_ids().to_vec();
         announced.sort_unstable();
         let mut selected = availability
@@ -50,6 +62,9 @@ impl CutEngine {
             registration_height,
             registrations,
         )?;
+        if let Some(timing) = &mut timing {
+            timing.done("registrations");
+        }
         let produced = self.build_cut(
             &registrations,
             &availability,
@@ -62,6 +77,12 @@ impl CutEngine {
         }
         if self.chain.finalized_head()? != predecessor {
             return Err(CutEngineError::HeadMoved);
+        }
+        if let Some(mut timing) = timing {
+            timing.done("replay");
+            tracing::debug!(target: "tenrai_node::cut_profile",
+                height = registration_height, phases_ms = %timing.report(),
+                "cut proposal replay phases");
         }
         Ok(PreparedProposalCandidate {
             predecessor,
@@ -128,7 +149,7 @@ impl CutEngine {
         );
         block_ids.extend(prepared.availability.admission_ids());
         for block_id in block_ids {
-            self.raw_work_for(candidate_id, block_id)?;
+            self.work_parts_for(candidate_id, block_id)?;
         }
         Ok(())
     }
@@ -164,6 +185,9 @@ impl CutEngine {
         parent_precommit_receipt: ParentPrecommitReceipt,
         private_choice: super::super::private_stage::PrivateChoice<'_>,
     ) -> Result<ProducedCut, CutEngineError> {
+        let mut timing =
+            tracing::enabled!(target: "tenrai_node::cut_profile", tracing::Level::DEBUG)
+                .then(|| StepClock::new(std::time::Instant::now()));
         let rules = self.chain.rules();
         let genesis = self.chain.genesis();
         let store = self.chain.store();
@@ -183,8 +207,17 @@ impl CutEngine {
             .height()
             .checked_add(1)
             .ok_or(super::super::follow::FollowError::Height)?;
+        if let Some(timing) = &mut timing {
+            timing.done("predecessor");
+        }
         let stake_payouts = self.stake_payouts(evaluation_height)?;
+        if let Some(timing) = &mut timing {
+            timing.done("stake_payouts");
+        }
         let executed = self.executed_prefix(predecessor, &epoch_state, &stake)?;
+        if let Some(timing) = &mut timing {
+            timing.done("execution_prefix");
+        }
         super::warm_paths::warm_registered_blocks(
             &view.state_nodes(),
             view.state(),
@@ -194,6 +227,9 @@ impl CutEngine {
                 .collect(),
         );
 
+        if let Some(timing) = &mut timing {
+            timing.done("warm_registrations");
+        }
         let started = std::time::Instant::now();
         let nodes = view.state_nodes();
         let reader = timed_reader::TimedReader::new(&nodes);
@@ -208,6 +244,9 @@ impl CutEngine {
             None => None,
         };
         let private_pool = self.private.lock();
+        if let Some(timing) = &mut timing {
+            timing.done("private_state_and_lock");
+        }
         let private = match private_rules {
             Some(_) => Some(super::super::private_stage::private_cut_inputs(
                 &private_pool,
@@ -224,37 +263,58 @@ impl CutEngine {
             None if private_choice.names_items() => return Err(CutEngineError::PrivateInactive),
             None => None,
         };
-        let produced = {
-            produce_cut(CutInputs {
-                rules,
-                predecessor,
-                predecessor_daa: view.daa_record()?,
-                predecessor_emission: view.emission_record()?,
-                predecessor_accounting: view.emission_accounting_record()?,
-                predecessor_settlement: view.settlement_record()?,
-                stake_payouts: stake_payouts.clone(),
-                predecessor_epoch_state: epoch_state,
-                predecessor_stake: stake,
-                predecessor_priority: view.proposer_priority_state()?,
-                outgoing_committee: &outgoing_committee,
-                incoming_committee: &incoming_committee,
-                transition_proof,
-                parent_precommit_receipt,
-                queue: &self.queue,
-                predecessor_availability_queue: &self.availability_queue,
-                availability_admitted: availability.transition.admitted(),
-                availability_queue: availability.transition.post_queue(),
-                availability_outcome_id: availability.outcome_id(),
-                availability_certificate_id: availability.certificate_id(),
-                anchors: self.pool.anchors(),
-                execution: PrefixExecution::Executed(&executed),
-                registrations: registrations.to_vec(),
-                private,
-                reader: &reader,
-            })?
+        if let Some(timing) = &mut timing {
+            timing.done("private_inputs");
+        }
+        let inputs = CutInputs {
+            rules,
+            predecessor,
+            predecessor_daa: view.daa_record()?,
+            predecessor_emission: view.emission_record()?,
+            predecessor_accounting: view.emission_accounting_record()?,
+            predecessor_settlement: view.settlement_record()?,
+            stake_payouts: stake_payouts.clone(),
+            predecessor_epoch_state: epoch_state,
+            predecessor_stake: stake,
+            predecessor_priority: view.proposer_priority_state()?,
+            outgoing_committee: &outgoing_committee,
+            incoming_committee: &incoming_committee,
+            transition_proof,
+            parent_precommit_receipt,
+            queue: &self.queue,
+            predecessor_availability_queue: &self.availability_queue,
+            availability_admitted: availability.transition.admitted(),
+            availability_queue: availability.transition.post_queue(),
+            availability_outcome_id: availability.outcome_id(),
+            availability_certificate_id: availability.certificate_id(),
+            anchors: self.pool.anchors(),
+            execution: PrefixExecution::Executed(&executed),
+            registrations: registrations.to_vec(),
+            private,
+            reader: &reader,
         };
+        let mut observe = timing.as_mut().map(|timing| {
+            timing.done("producer_inputs");
+            |phase| timing.done(phase)
+        });
+        let produced = produce_cut_observed(
+            inputs,
+            observe
+                .as_mut()
+                .map(|trace| trace as &mut dyn FnMut(&'static str)),
+        )?;
         drop(private_pool);
         let took = started.elapsed();
+        if let Some(mut timing) = timing {
+            timing.done("produce_finish");
+            tracing::debug!(target: "tenrai_node::cut_profile",
+                height = evaluation_height, phases_ms = %timing.report(),
+                reads = reader.reads(), read_millis = reader.waited().as_millis(),
+                storage_reads = reader.storage_reads(),
+                storage_millis = reader.storage_waited().as_millis(),
+                slow_reads = reader.slow_reads(),
+                "cut transition phases");
+        }
         if took >= SLOW_CUT_BUILD {
             tracing::debug!(
                 height = evaluation_height,

@@ -248,11 +248,20 @@ impl CutEngine {
         candidate_id: Hash384,
         block_id: Hash384,
     ) -> Result<RawWorkPayload, CutEngineError> {
+        let (header, body) = self.work_parts_for(candidate_id, block_id)?;
+        Ok(RawWorkPayload {
+            header: header.clone(),
+            body: body.clone(),
+        })
+    }
+
+    pub(in crate::chain) fn work_parts_for(
+        &self,
+        candidate_id: Hash384,
+        block_id: Hash384,
+    ) -> Result<(&WorkHeader, &WorkBody), CutEngineError> {
         if let Some(held) = self.pool().get(block_id) {
-            return Ok(RawWorkPayload {
-                header: held.header.clone(),
-                body: held.body.clone(),
-            });
+            return Ok((&held.header, &held.body));
         }
         let staged = self
             .staged_cut
@@ -260,10 +269,7 @@ impl CutEngine {
             .filter(|stage| stage.candidate_id() == candidate_id)
             .and_then(|stage| stage.raw(block_id))
             .ok_or(WorkPoolError::MissingArtifact)?;
-        Ok(RawWorkPayload {
-            header: staged.header.clone(),
-            body: staged.body.clone(),
-        })
+        Ok((&staged.header, &staged.body))
     }
 
     pub(super) fn validate_raw_work(

@@ -8,6 +8,11 @@ impl Mempool {
             };
             self.served.remove_transaction(id);
             self.priority.remove(&entry.priority);
+            self.templates
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready
+                .remove(&entry.priority);
             self.wire_bytes = self.wire_bytes.saturating_sub(entry.wire_bytes);
             self.mass = self.mass.saturating_sub(entry.mass);
             if self.stateful_ids.remove(id) {
@@ -70,7 +75,7 @@ impl Mempool {
             .templates
             .lock()
             .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(Instant::now());
+        templates.prune(Instant::now(), &self.entries);
 
         let mut evicted = Vec::new();
         for priority in self.priority.iter().rev() {
@@ -144,7 +149,7 @@ impl Mempool {
             .templates
             .lock()
             .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(Instant::now());
+        templates.prune(Instant::now(), &self.entries);
 
         let mut released = 0_u32;
         let mut removed = 0_usize;
@@ -331,15 +336,21 @@ impl Mempool {
         // Remove entries and their leases using their OLD masses. Updating
         // counters piecemeal after repricing could saturate and lose accounting.
         self.release(refused.iter().copied());
+        let templates = self
+            .templates
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (priority, mass) in reweighed {
             let entry = self
                 .entries
                 .get_mut(&priority.transaction_id)
                 .expect("retained repriced entry exists");
             self.priority.remove(&entry.priority);
+            templates.ready.remove(&entry.priority);
             entry.mass = mass;
             entry.priority = priority;
             self.priority.insert(entry.priority);
+            templates.offer(entry.priority);
         }
         self.mass = u64::try_from(total_mass).expect("retained mass is within the u64 pool bound");
         refused
@@ -370,14 +381,31 @@ impl TemplateLeases {
         }
     }
 
-    pub(super) fn prune(&mut self, now: Instant) {
+    pub(super) fn offer(&mut self, priority: PoolPriority) {
+        if !self.assigned.contains_key(&priority.transaction_id) {
+            self.ready.insert(priority);
+        }
+    }
+
+    pub(super) fn prune(&mut self, now: Instant, entries: &BTreeMap<Hash384, PooledTransaction>) {
         let expired = self
             .active
             .iter()
             .filter_map(|(issue, lease)| (lease.expires_at <= now).then_some(*issue))
             .collect::<Vec<_>>();
         for issue in expired {
-            self.remove(issue);
+            let lease = self
+                .active
+                .remove(&issue)
+                .expect("the expired lease was found");
+            for id in lease.transaction_ids {
+                if self.assigned.get(&id) == Some(&issue) {
+                    self.assigned.remove(&id);
+                    if let Some(entry) = entries.get(&id) {
+                        self.ready.insert(entry.priority);
+                    }
+                }
+            }
         }
     }
 
@@ -410,17 +438,6 @@ impl TemplateLeases {
     /// Leases that count against the cap.
     pub(super) fn counted(&self) -> usize {
         self.active.values().filter(|lease| !lease.parked).count()
-    }
-
-    pub(super) fn remove(&mut self, issue: u64) {
-        let Some(lease) = self.active.remove(&issue) else {
-            return;
-        };
-        for id in lease.transaction_ids {
-            if self.assigned.get(&id) == Some(&issue) {
-                self.assigned.remove(&id);
-            }
-        }
     }
 
     pub(super) fn release(&mut self, ids: &[Hash384]) {
