@@ -73,9 +73,18 @@ impl TraiDagStore {
         let mut staged_history = BTreeMap::new();
         if let Some(artifacts) = prepared.request.availability_artifacts() {
             let selected = artifacts.record().selected_block_ids();
-            for work in artifacts.work() {
-                let key = work.block_id();
-                if !selected.contains(&key) {
+            let work_ids = artifacts
+                .work()
+                .iter()
+                .map(|work| work.block_id())
+                .collect::<Vec<_>>();
+            let keys = work_ids
+                .iter()
+                .map(|id| id.as_bytes().as_slice())
+                .collect::<Vec<_>>();
+            let history = self.get_values(schema::CF_WORK_AVAILABILITY_HISTORY, &keys)?;
+            for ((work, key), existing) in artifacts.work().iter().zip(work_ids).zip(history) {
+                if selected.binary_search(&key).is_err() {
                     self.put_value(
                         &mut batch,
                         schema::CF_WORK_AVAILABILITY,
@@ -83,9 +92,7 @@ impl TraiDagStore {
                         &work.encode(),
                     )?;
                 }
-                let encoded = match self
-                    .get_value(schema::CF_WORK_AVAILABILITY_HISTORY, key.as_bytes())?
-                {
+                let encoded = match existing {
                     Some(existing)
                         if AvailabilityHistoryRecord::is_retained_reference(&existing)
                             .map_err(|_| CertifiedCutInstallError::AvailabilityHistoryRecord)? =>

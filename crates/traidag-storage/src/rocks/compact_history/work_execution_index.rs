@@ -29,6 +29,7 @@ fn decode_work_execution_height(bytes: &[u8]) -> Result<u64, StoreError> {
 }
 
 impl TraiDagStore {
+    #[cfg(test)]
     pub(in crate::rocks) fn work_execution_height(
         &self,
         id: Hash384,
@@ -53,18 +54,24 @@ impl TraiDagStore {
         value[0] = 1;
         value[1..].copy_from_slice(&height.to_be_bytes());
         let mut writes = 0;
-        for id in ids {
-            match self.work_execution_height(*id)? {
+        let keys = ids
+            .iter()
+            .copied()
+            .map(work_execution_key)
+            .collect::<Vec<_>>();
+        let key_refs = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let existing = self.get_values(schema::CF_WORK_FINALITY, &key_refs)?;
+        for (key, stored) in keys.into_iter().zip(existing) {
+            match stored
+                .as_deref()
+                .map(decode_work_execution_height)
+                .transpose()?
+            {
                 Some(existing) if existing == height => continue,
                 Some(_) => return Err(StoreError::Corrupt),
                 None => {}
             }
-            self.put_value(
-                batch,
-                schema::CF_WORK_FINALITY,
-                &work_execution_key(*id),
-                &value,
-            )?;
+            self.put_value(batch, schema::CF_WORK_FINALITY, &key, &value)?;
             writes += 1;
         }
         let cursor = self.work_execution_cursor()?;
