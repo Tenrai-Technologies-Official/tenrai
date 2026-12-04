@@ -24,20 +24,22 @@ fn a_lease_whose_block_is_held_stops_counting_and_still_keeps_its_transactions_o
     let second = lease_with_capacity(&pool, &held, 2, 10, now);
     assert!(
         lease_with_capacity(&pool, &held, 2, 10, now)
-            .transactions
+            .body
+            .transactions()
             .is_empty()
     );
 
     pool.park_template_leases(&listed(&first));
     let third = lease_with_capacity(&pool, &held, 2, 10, now);
-    assert_eq!(third.transactions.len(), 10);
+    assert_eq!(third.body.transactions().len(), 10);
     assert!(ids(&third).is_disjoint(&ids(&first)));
     assert!(ids(&third).is_disjoint(&ids(&second)));
 
     pool.park_template_leases(&listed(&second));
     assert!(
         lease_with_capacity(&pool, &held, 2, 10, now)
-            .transactions
+            .body
+            .transactions()
             .is_empty(),
         "the parked leases still hold the rest"
     );
@@ -123,7 +125,7 @@ fn a_parked_lease_keeps_its_transactions_out_after_its_block_leaves_the_pool() {
 
     // Displaced, past its window or refused: the block is gone, its lease still runs.
     let displaced = lease_with_capacity(&pool, &BTreeMap::new(), 4, 10, now);
-    assert!(displaced.transactions.is_empty());
+    assert!(displaced.body.transactions().is_empty());
 
     let expired = now + TEMPLATE_LEASE_TTL + Duration::from_nanos(1);
     let mut free = BTreeSet::new();
@@ -239,7 +241,7 @@ fn templates_and_parking_on_many_threads_never_share_a_transaction() {
                     let mut found = Vec::new();
                     for _ in 0..100 {
                         let lease = lease_with_capacity(&pool, &held, 8, 10, now);
-                        if !lease.transactions.is_empty() {
+                        if !lease.body.transactions().is_empty() {
                             pool.park_template_leases(&listed(&lease));
                         }
                         found.push(lease);
@@ -262,7 +264,7 @@ fn templates_and_parking_on_many_threads_never_share_a_transaction() {
     assert_eq!(seen.len(), 2_000);
     let filled = leases
         .iter()
-        .filter(|lease| !lease.transactions.is_empty())
+        .filter(|lease| !lease.body.transactions().is_empty())
         .count();
     assert_eq!(filled, 200);
 }

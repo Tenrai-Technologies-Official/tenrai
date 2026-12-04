@@ -342,7 +342,8 @@ pub(crate) struct TemplateRequest<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct TemplateLease {
     pub(crate) issue: u64,
-    pub(crate) transactions: Vec<WireTransaction>,
+    pub(crate) body: WorkBody,
+    pub(crate) payload_mass: u64,
 }
 
 struct LeaseEntry {

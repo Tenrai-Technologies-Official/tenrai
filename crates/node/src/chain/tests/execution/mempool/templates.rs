@@ -130,8 +130,8 @@ fn consecutive_templates_cover_distinct_available_transactions() {
     let first_ids = ids(&first);
     let second_ids = ids(&second);
 
-    assert_eq!(first.transactions.len(), 10);
-    assert_eq!(second.transactions.len(), 10);
+    assert_eq!(first.body.transactions().len(), 10);
+    assert_eq!(second.body.transactions().len(), 10);
     assert!(first_ids.is_disjoint(&second_ids));
     assert_ne!(first.issue, second.issue);
     assert_eq!(first_ids.union(&second_ids).count(), 20);
@@ -246,7 +246,8 @@ fn native_operations_require_a_current_anchor_check() {
             second_anchor,
             now + TEMPLATE_LEASE_TTL + Duration::from_nanos(1),
         )
-        .transactions
+        .body
+        .transactions()
         .is_empty()
     );
 
@@ -391,7 +392,7 @@ fn a_template_carries_one_evidence_transaction() {
     let lease = lease_at_anchor(&pool, &BTreeMap::new(), anchor, Instant::now());
 
     assert_eq!(
-        lease.transactions.len(),
+        lease.body.transactions().len(),
         1,
         "the other reports wait for later blocks"
     );
@@ -404,7 +405,7 @@ fn assert_cut_template_coverage(work_blocks: usize) {
     let mut covered = BTreeSet::new();
     for _ in 0..work_blocks {
         let template = lease(&pool, &held, now);
-        assert_eq!(template.transactions.len(), 10);
+        assert_eq!(template.body.transactions().len(), 10);
         covered.extend(ids(&template));
     }
     assert_eq!(covered.len(), work_blocks * 10);
@@ -521,8 +522,8 @@ fn scheduler_backpressure_keeps_all_unexpired_testnet100_assignments() {
 
     for _ in 0..capacity {
         let lease = lease_with_capacity(&pool, &held, capacity, 10, now);
-        assert_eq!(lease.transactions.len(), 10);
-        for transaction in lease.transactions {
+        assert_eq!(lease.body.transactions().len(), 10);
+        for transaction in lease.body.transactions() {
             assert!(assigned.insert(transaction.transaction_id()));
         }
     }
@@ -542,7 +543,7 @@ fn scheduler_backpressure_keeps_all_unexpired_testnet100_assignments() {
             now,
         )
         .expect("a full lease window still hands out work");
-    assert!(overflow.transactions.is_empty());
+    assert!(overflow.body.transactions().is_empty());
     assert_eq!(pool.len(), transaction_count + 1);
     assert_eq!(pool.wire_bytes(), wire_bytes);
     assert_eq!(pool.mass(), mass);
@@ -562,15 +563,16 @@ fn an_expired_template_releases_its_unmined_selection() {
     let now = Instant::now();
     let held = BTreeMap::new();
     let first = lease(&pool, &held, now);
-    assert_eq!(first.transactions.len(), 1);
-    assert!(lease(&pool, &held, now).transactions.is_empty());
+    assert_eq!(first.body.transactions().len(), 1);
+    assert!(lease(&pool, &held, now).body.transactions().is_empty());
     assert_eq!(
         lease(
             &pool,
             &held,
             now + TEMPLATE_LEASE_TTL + Duration::from_nanos(1)
         )
-        .transactions
+        .body
+        .transactions()
         .len(),
         1
     );
@@ -581,7 +583,7 @@ fn held_work_remains_excluded_after_its_template_lease_expires() {
     let pool = pool(1);
     let now = Instant::now();
     let first = lease(&pool, &BTreeMap::new(), now);
-    let id = first.transactions[0].transaction_id();
+    let id = first.body.transactions()[0].transaction_id();
     let held = BTreeMap::from([(id, 1_usize)]);
 
     assert!(
@@ -590,7 +592,8 @@ fn held_work_remains_excluded_after_its_template_lease_expires() {
             &held,
             now + TEMPLATE_LEASE_TTL + Duration::from_nanos(1),
         )
-        .transactions
+        .body
+        .transactions()
         .is_empty()
     );
 }
@@ -600,8 +603,13 @@ fn releasing_a_finalized_transaction_clears_its_template_assignment() {
     let mut pool = pool(1);
     let now = Instant::now();
     let first = lease(&pool, &BTreeMap::new(), now);
-    let id = first.transactions[0].transaction_id();
+    let id = first.body.transactions()[0].transaction_id();
     pool.release([id]);
 
-    assert!(lease(&pool, &BTreeMap::new(), now).transactions.is_empty());
+    assert!(
+        lease(&pool, &BTreeMap::new(), now)
+            .body
+            .transactions()
+            .is_empty()
+    );
 }

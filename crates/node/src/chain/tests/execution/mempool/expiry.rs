@@ -39,7 +39,7 @@ fn finalized_input_eviction_releases_the_local_conflict_and_its_lease() {
     )
     .unwrap();
     let lease = lease(&pool, &BTreeMap::new(), Instant::now());
-    assert_eq!(lease.transactions.len(), 1);
+    assert_eq!(lease.body.transactions().len(), 1);
 
     assert_eq!(
         pool.remove_conflicting_inputs(&consumed_inputs),
@@ -58,7 +58,8 @@ fn a_higher_fee_density_wins_template_selection() {
     let lease = lease(&pool, &BTreeMap::new(), Instant::now());
 
     let ids = lease
-        .transactions
+        .body
+        .transactions()
         .iter()
         .map(WireTransaction::transaction_id)
         .collect::<Vec<_>>();
@@ -73,7 +74,8 @@ fn equal_fee_density_preserves_arrival_order() {
     let lease = lease(&pool, &BTreeMap::new(), Instant::now());
 
     let ids = lease
-        .transactions
+        .body
+        .transactions()
         .iter()
         .map(WireTransaction::transaction_id)
         .collect::<Vec<_>>();
@@ -104,7 +106,8 @@ fn releasing_a_transaction_removes_its_fee_priority() {
     let lease = lease(&pool, &BTreeMap::new(), Instant::now());
     assert_eq!(
         lease
-            .transactions
+            .body
+            .transactions()
             .iter()
             .map(WireTransaction::transaction_id)
             .collect::<Vec<_>>(),
@@ -542,7 +545,7 @@ fn a_template_draws_only_from_the_oldest_candidates() {
         )
         .unwrap();
 
-    assert_eq!(lease.transactions.len(), 10);
+    assert_eq!(lease.body.transactions().len(), 10);
     assert!(ids(&lease).is_subset(&oldest));
 }
 
@@ -557,9 +560,10 @@ fn a_higher_fee_rate_fills_a_template_first() {
         .collect::<Vec<_>>();
     let lease = lease(&pool, &BTreeMap::new(), Instant::now());
 
-    assert_eq!(lease.transactions.len(), 10);
+    assert_eq!(lease.body.transactions().len(), 10);
     let first = lease
-        .transactions
+        .body
+        .transactions()
         .iter()
         .take(3)
         .map(WireTransaction::transaction_id)
@@ -592,7 +596,7 @@ fn a_mass_rule_upgrade_evicts_lowest_new_priorities_and_their_leases_to_keep_the
         );
     }
     let issued = lease(&pool, &BTreeMap::new(), Instant::now());
-    assert_eq!(issued.transactions.len(), 3);
+    assert_eq!(issued.body.transactions().len(), 3);
     assert_eq!(pool.enter_rules(fit(), |_, _| Some(mass * 2)), vec![ids[0]]);
     assert_eq!(pool.len(), 2);
     assert_eq!(pool.mass(), mass * 4);

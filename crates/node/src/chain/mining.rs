@@ -1,10 +1,12 @@
 use super::{
     engine::CutEngine,
-    mempool::{TemplateRequest, TemplateSlot, template_scheduling},
+    mempool::{TemplateLease, TemplateRequest, TemplateSlot, template_scheduling},
 };
 use serde::{Deserialize, Serialize};
 use tenrai_primitives::{AuthProfile, Hash384, SpendLock, sha384_domain_hash};
-use tenrai_traidag::{RewardLock, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION, WorkBody};
+use tenrai_traidag::{
+    FinalizedAnchorDescriptor, RewardLock, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION,
+};
 use tenrai_traidag_storage::FinalizedStateStoreError;
 use thiserror::Error;
 
@@ -27,6 +29,49 @@ pub struct WorkTemplate {
     pub payload_mass: u64,
     pub reward_lock: String,
     pub body_hex: String,
+}
+
+pub(crate) struct PreparedWorkTemplate {
+    anchor: FinalizedAnchorDescriptor,
+    chain_id: Hash384,
+    payout: SpendLock,
+    reward_lock: RewardLock,
+    lease: TemplateLease,
+}
+
+impl PreparedWorkTemplate {
+    pub(crate) fn encode(self) -> WorkTemplate {
+        let Self {
+            anchor,
+            chain_id,
+            payout,
+            reward_lock,
+            lease,
+        } = self;
+        let body = lease.body;
+        let payload_root = body.payload_root();
+        let encoded = body.encode();
+        WorkTemplate {
+            job_id: hex::encode(
+                job_id(anchor.work_ref(), payload_root, payout, lease.issue).as_bytes(),
+            ),
+            chain_id: hex::encode(chain_id.as_bytes()),
+            pow_algorithm_id: TENQ_ALGORITHM_ID,
+            spec_revision: TENQ_SPEC_REVISION,
+            work_ref: hex::encode(anchor.work_ref().as_bytes()),
+            target: hex::encode(anchor.daa_target().to_be_bytes()),
+            registration_height: anchor.finalized_height().saturating_add(1),
+            registration_window_end: anchor
+                .finalized_height()
+                .saturating_add(anchor.registration_window_heights()),
+            parents_root: hex::encode(body.parents_root().as_bytes()),
+            payload_root: hex::encode(payload_root.as_bytes()),
+            payload_length: u32::try_from(encoded.len()).unwrap_or(u32::MAX),
+            payload_mass: lease.payload_mass,
+            reward_lock: hex::encode(reward_lock.as_bytes()),
+            body_hex: hex::encode(encoded),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -72,10 +117,21 @@ impl CutEngine {
         payout: SpendLock,
         max_transactions: usize,
     ) -> Result<WorkTemplate, MiningError> {
+        self.prepare_work_template(payout, max_transactions)
+            .map(PreparedWorkTemplate::encode)
+    }
+
+    pub(crate) fn prepare_work_template(
+        &self,
+        payout: SpendLock,
+        max_transactions: usize,
+    ) -> Result<PreparedWorkTemplate, MiningError> {
         payout.validate().map_err(|_| MiningError::PayoutLock)?;
         if payout.auth_profile() == AuthProfile::NativeV1 {
             return Err(MiningError::PayoutLock);
         }
+        let reward_lock =
+            RewardLock::from_bytes(*payout.as_bytes()).map_err(|_| MiningError::PayoutLock)?;
         let anchor = self.work_anchor().ok_or(MiningError::NoAnchor)?;
         // Work mined on an anchor follows the rules of the cut after it.
         let profile = self
@@ -106,30 +162,12 @@ impl CutEngine {
             },
             anchor.work_ref(),
         )?;
-        let body = WorkBody::new(parents, lease.transactions, rules.work_body())?;
-        let payload_root = body.payload_root();
-        let reward_lock =
-            RewardLock::from_bytes(*payout.as_bytes()).map_err(|_| MiningError::PayoutLock)?;
-
-        Ok(WorkTemplate {
-            job_id: hex::encode(
-                job_id(anchor.work_ref(), payload_root, payout, lease.issue).as_bytes(),
-            ),
-            chain_id: hex::encode(rules.chain_id().as_bytes()),
-            pow_algorithm_id: TENQ_ALGORITHM_ID,
-            spec_revision: TENQ_SPEC_REVISION,
-            work_ref: hex::encode(anchor.work_ref().as_bytes()),
-            target: hex::encode(anchor.daa_target().to_be_bytes()),
-            registration_height: anchor.finalized_height().saturating_add(1),
-            registration_window_end: anchor
-                .finalized_height()
-                .saturating_add(anchor.registration_window_heights()),
-            parents_root: hex::encode(body.parents_root().as_bytes()),
-            payload_root: hex::encode(payload_root.as_bytes()),
-            payload_length: u32::try_from(body.encode().len()).unwrap_or(u32::MAX),
-            payload_mass: rules.work_mass().payload_mass(&body)?,
-            reward_lock: hex::encode(reward_lock.as_bytes()),
-            body_hex: hex::encode(body.encode()),
+        Ok(PreparedWorkTemplate {
+            anchor,
+            chain_id: rules.chain_id(),
+            payout,
+            reward_lock,
+            lease,
         })
     }
 }

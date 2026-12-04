@@ -179,19 +179,14 @@ pub(crate) async fn mining_template(
     }
     let _permit = state.admit(RpcLane::Mining).await?;
     let report_empty = request.report_mempool_empty && request.max_transactions > 0;
-    state
+    let (prepared, mempool_empty) = state
         .with_engine_within(MINING_ENGINE_WAIT, |engine| {
             let network = engine.chain().rules().network();
             let payout = Address::parse_for_network(&request.payout, network.address_network())
                 .map_err(|_| Failure::invalid("the payout address is not valid on this network"))?;
             engine
-                .work_template(payout.lock(), request.max_transactions)
-                .map(|template| {
-                    Json(TemplateResponse {
-                        template,
-                        mempool_empty: report_empty && engine.mempool().is_empty(),
-                    })
-                })
+                .prepare_work_template(payout.lock(), request.max_transactions)
+                .map(|template| (template, report_empty && engine.mempool().is_empty()))
                 .map_err(|error| match error {
                     crate::chain::mining::MiningError::PayoutLock => Failure::invalid(
                         "mining payouts require a direct or threshold ML-DSA-65 address",
@@ -200,7 +195,11 @@ pub(crate) async fn mining_template(
                     _ => Failure::unavailable("no work template is available yet"),
                 })
         })
-        .await
+        .await?;
+    Ok(Json(TemplateResponse {
+        template: prepared.encode(),
+        mempool_empty,
+    }))
 }
 
 pub(crate) async fn mining_candidate(

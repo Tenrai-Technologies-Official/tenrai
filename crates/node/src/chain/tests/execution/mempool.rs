@@ -174,7 +174,8 @@ fn lease_with_capacity(
 
 fn ids(lease: &TemplateLease) -> BTreeSet<Hash384> {
     lease
-        .transactions
+        .body
+        .transactions()
         .iter()
         .map(WireTransaction::transaction_id)
         .collect()

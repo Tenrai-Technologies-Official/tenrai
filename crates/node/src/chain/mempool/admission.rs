@@ -370,9 +370,12 @@ impl Mempool {
             }
             let snapshot = self.template_snapshot(&templates, held_transactions, scheduling.leases);
             templates.stats.report_due(now, snapshot);
+            let body = WorkBody::new(parents.clone(), Vec::new(), body_limits)?;
+            let payload_mass = mass_rules.payload_mass(&body)?;
             return Ok(TemplateLease {
                 issue: templates.next_issue(),
-                transactions: Vec::new(),
+                body,
+                payload_mass,
             });
         }
         let issue = templates.next_issue();
@@ -463,8 +466,8 @@ impl Mempool {
             .iter()
             .map(|entry| entry.transaction.as_ref().clone())
             .collect::<Vec<_>>();
-        let body = WorkBody::new(parents.clone(), transactions.clone(), body_limits)?;
-        mass_rules.payload_mass(&body)?;
+        let body = WorkBody::new(parents.clone(), transactions, body_limits)?;
+        let payload_mass = mass_rules.payload_mass(&body)?;
         if !chosen.is_empty() {
             let ids = chosen
                 .iter()
@@ -476,7 +479,8 @@ impl Mempool {
         templates.stats.report_due(now, snapshot);
         Ok(TemplateLease {
             issue,
-            transactions,
+            body,
+            payload_mass,
         })
     }
 

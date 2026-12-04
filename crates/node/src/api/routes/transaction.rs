@@ -5,7 +5,9 @@ use super::{
     state::ApiState,
     submissions::Outcome,
 };
-use crate::chain::{api_limits::RpcLane, bootstrap::ChainStore};
+use crate::chain::{
+    api_limits::RpcLane, bootstrap::ChainStore, transaction_admission::TransactionCandidate,
+};
 use axum::{
     Json,
     extract::{ConnectInfo, Path, Query, State, ws::WebSocketUpgrade},
@@ -89,7 +91,7 @@ async fn admit_transaction(
             .map_err(|_| {
                 Failure::invalid("the transaction wire is not canonical for this chain")
             })?;
-        let candidate = node.decode_transaction_candidate(&transaction.canonical_bytes())?;
+        let candidate = TransactionCandidate::from_wire(transaction);
         node.submit_public_transaction(candidate.submitted_here(), deadline)
             .map_err(Failure::from)
     })

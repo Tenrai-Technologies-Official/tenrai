@@ -214,6 +214,14 @@ enum StatefulMempoolDisposition {
 }
 
 impl TransactionCandidate {
+    pub(crate) fn from_wire(transaction: WireTransaction) -> Self {
+        Self {
+            wire_bytes: transaction.canonical_bytes().len(),
+            transaction,
+            submitted_here: false,
+        }
+    }
+
     /// Decodes within the bounds of any rule set; admission checks the rules of the height the
     /// transaction can execute at.
     pub(crate) fn decode(rules: RuleSchedule, bytes: &[u8]) -> Result<Self, CutEngineError> {
@@ -359,11 +367,6 @@ impl CutEngine {
         if self.work_anchor() != Some(prepared.active_anchor()) {
             return Err(TransactionAdmissionError::SnapshotStale.into());
         }
-        self.mempool().preflight(
-            &prepared.candidate.transaction,
-            prepared.candidate.wire_bytes,
-            prepared.mass,
-        )?;
         self.accept_admitted_transaction(
             prepared.candidate.transaction,
             prepared.candidate.wire_bytes,
