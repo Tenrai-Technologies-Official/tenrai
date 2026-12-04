@@ -134,6 +134,38 @@ fn stale_authorized_work_cannot_enter_the_pool() {
 }
 
 #[test]
+fn live_evidence_is_bound_to_the_block_and_predecessor() {
+    use crate::chain::engine::{CutEngineError, LiveWorkEvidence};
+
+    let path = directory("live-work-evidence");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let body = WorkBody::new(
+        ParentSet::new(Vec::new()).unwrap(),
+        Vec::new(),
+        node.chain().rules().genesis().execution_rules().work_body(),
+    )
+    .unwrap();
+    let header = header_for_body(&node, &body, 0);
+    let other = header_for_body(&node, &body, 1);
+    let evidence = LiveWorkEvidence::read(node.chain(), &header).unwrap();
+    assert!(matches!(
+        node.try_prepare_live_work(&other, &body, evidence),
+        Err(CutEngineError::LiveWorkAdmissionStale)
+    ));
+
+    let evidence = LiveWorkEvidence::read(node.chain(), &header).unwrap();
+    node.advance().unwrap();
+    assert!(matches!(
+        node.try_prepare_live_work(&header, &body, evidence),
+        Err(CutEngineError::LiveWorkAdmissionStale)
+    ));
+    assert!(node.pool().is_empty());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
 fn a_structurally_valid_unknown_spend_never_occupies_the_mempool() {
     let path = directory("transaction-admission");
     let mut node = engine(&path);

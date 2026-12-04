@@ -1,5 +1,28 @@
 use super::*;
 
+pub(crate) struct LiveWorkEvidence {
+    block_id: Hash384,
+    state: tenrai_traidag::ResolvedFinalizedState,
+}
+
+impl LiveWorkEvidence {
+    pub(crate) fn read(
+        chain: &ChainStore,
+        header: &tenrai_traidag::WorkHeader,
+    ) -> Result<Self, CutEngineError> {
+        let current = chain
+            .store()
+            .try_finalized_state(chain.genesis(), chain.rules())?;
+        let block_id = header.block_id();
+        let state = CutEngine::checked_evidence_state(
+            current,
+            RawWorkAdmissionPhase::Availability,
+            block_id,
+        )?;
+        Ok(Self { block_id, state })
+    }
+}
+
 impl CutEngine {
     /// Runs the anchored authorization gate after structural work verification.
     pub(in crate::chain) fn verify_and_authorize_raw(
@@ -132,28 +155,26 @@ impl CutEngine {
         &mut self,
         header: &tenrai_traidag::WorkHeader,
         body: &tenrai_traidag::WorkBody,
+        evidence: LiveWorkEvidence,
     ) -> Result<PreparedRawWorkAdmission, CutEngineError> {
-        let current = self
-            .chain
-            .store()
-            .try_finalized_state(self.chain.genesis(), self.chain.rules())?;
-        let head = current.head();
+        let head = self.chain.try_finalized_head()?;
+        if head != evidence.state.head() || header.block_id() != evidence.block_id {
+            return Err(CutEngineError::LiveWorkAdmissionStale);
+        }
         let height = head
             .height()
             .checked_add(1)
             .ok_or(crate::chain::follow::FollowError::Height)?;
         self.pool().preflight_live_header(height, header)?;
 
-        let phase = RawWorkAdmissionPhase::Availability;
-        let evidence_state = Self::checked_evidence_state(current, phase, header.block_id())?;
         self.try_ensure_anchor_for_raw_work(height, header)?;
         self.prepare_checked_raw_work(
             head,
-            phase,
+            RawWorkAdmissionPhase::Availability,
             height,
             header.clone(),
             body.clone(),
-            evidence_state,
+            evidence.state,
         )
     }
 

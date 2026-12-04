@@ -69,6 +69,7 @@ mod candidates;
 mod certify;
 mod lifecycle;
 mod verification;
+pub(crate) use verification::LiveWorkEvidence;
 mod views;
 use certify::*;
 

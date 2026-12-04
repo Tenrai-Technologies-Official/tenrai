@@ -336,18 +336,38 @@ impl NodeHost {
         body: &WorkBody,
         deadline: Instant,
     ) -> Result<PreparedRawWorkAdmission, HostError> {
+        use crate::chain::engine::LiveWorkEvidence;
         use tenrai_traidag_storage::FinalizedAnchorStoreError;
 
         while Instant::now() < deadline {
-            let prepared = self.write_by(deadline, |engine| {
-                if Instant::now() >= deadline {
-                    return Err(HostError::Busy);
-                }
-                Ok(engine.try_prepare_live_work(header, body))
-            })??;
+            let started = Instant::now();
+            let evidence = LiveWorkEvidence::read(&self.chain, header);
+            let evidence_elapsed = started.elapsed();
+            let prepared = match evidence {
+                Ok(evidence) => self.write_by(deadline, |engine| {
+                    if Instant::now() >= deadline {
+                        return Err(HostError::Busy);
+                    }
+                    Ok(engine.try_prepare_live_work(header, body, evidence))
+                })??,
+                Err(error) => Err(error),
+            };
+            if started.elapsed() >= Duration::from_millis(100) {
+                tracing::debug!(
+                    target: "tenrai_node::mining_timing",
+                    block = %header.block_id(),
+                    evidence_us = evidence_elapsed.as_micros(),
+                    prepare_us = started.elapsed().saturating_sub(evidence_elapsed).as_micros(),
+                    "slow work admission preparation"
+                );
+            }
             match prepared {
                 Err(
-                    CutEngineError::FinalizedState(FinalizedStateStoreError::Busy)
+                    CutEngineError::LiveWorkAdmissionStale
+                    | CutEngineError::FinalizedState(FinalizedStateStoreError::Busy)
+                    | CutEngineError::Chain(ChainStoreError::FinalizedState(
+                        FinalizedStateStoreError::Busy,
+                    ))
                     | CutEngineError::FinalizedAnchor(FinalizedAnchorStoreError::State(
                         FinalizedStateStoreError::Busy,
                     )),
