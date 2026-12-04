@@ -259,10 +259,13 @@ pub fn branch_hash(domain: &[u8], depth: u16, left: Child, right: Child) -> Hash
 
 pub fn masked_path(path: &Key, start: u16, length: u16) -> Key {
     let mut masked = [0_u8; KEY_BYTES];
-    for bit in start..start.saturating_add(length).min(KEY_BITS) {
-        if key_bit(path, bit) {
-            set_key_bit(&mut masked, bit, true);
-        }
+    let end = start.saturating_add(length).min(KEY_BITS);
+    if start < end {
+        let first = usize::from(start / 8);
+        let last = usize::from((end - 1) / 8);
+        masked[first..=last].copy_from_slice(&path[first..=last]);
+        masked[first] &= u8::MAX >> (start % 8);
+        masked[last] &= u8::MAX << (7 - (end - 1) % 8);
     }
     masked
 }

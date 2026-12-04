@@ -1,6 +1,6 @@
 use crate::patricia::{
     CHILD_BYTES, Child, KEY_BITS, KEY_BYTES, Key, MapError, Node, PatriciaConfig, TAG_LEAF,
-    masked_path, set_key_bit,
+    key_bit, masked_path, set_key_bit,
 };
 use crate::patricia::{max_node_bytes, node_depth};
 use tenrai_primitives::Hash384;
@@ -51,6 +51,21 @@ fn round_trip(node: &Node) {
 fn every_node_kind_round_trips_through_storage() {
     for node in [leaf(), branch(), extension()] {
         round_trip(&node);
+    }
+}
+
+#[test]
+fn path_mask_preserves_the_requested_bits_at_every_boundary() {
+    let path = core::array::from_fn(|byte| (byte as u8).wrapping_mul(71) ^ 0xa5);
+    for start in 0..=KEY_BITS + 1 {
+        for end in start..=KEY_BITS + 1 {
+            let length = end - start;
+            let mut expected = [0; KEY_BYTES];
+            for bit in start..end.min(KEY_BITS) {
+                set_key_bit(&mut expected, bit, key_bit(&path, bit));
+            }
+            assert_eq!(masked_path(&path, start, length), expected);
+        }
     }
 }
 

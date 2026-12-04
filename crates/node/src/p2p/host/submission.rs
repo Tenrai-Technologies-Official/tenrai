@@ -104,16 +104,37 @@ impl NodeHost {
     ) -> Result<Hash384, HostError> {
         self.require_optional_ingress()?;
         for attempt in 0..2 {
+            let started = Instant::now();
+            let mut read_acquired = started;
             let prepared = self
                 .read_by(deadline, |engine| {
+                    read_acquired = Instant::now();
                     engine.prepare_transaction_admission(candidate.clone())
                 })?
-                .map_err(Self::transaction_admission_failure)?
+                .map_err(Self::transaction_admission_failure)?;
+            let validating = Instant::now();
+            let prepared = prepared
                 .validate()
                 .map_err(Self::transaction_admission_failure)?;
+            let committing = Instant::now();
+            let mut write_acquired = committing;
             let result = self.optional_write_by(deadline, |engine| {
+                write_acquired = Instant::now();
                 engine.commit_transaction_admission(prepared)
             })?;
+            if started.elapsed() >= std::time::Duration::from_millis(10) {
+                tracing::debug!(
+                    target: "tenrai_node::mining_timing",
+                    attempt,
+                    read_wait_us = (read_acquired - started).as_micros(),
+                    prepare_us = (validating - read_acquired).as_micros(),
+                    validate_us = (committing - validating).as_micros(),
+                    write_wait_us = (write_acquired - committing).as_micros(),
+                    commit_us = write_acquired.elapsed().as_micros(),
+                    accepted = result.is_ok(),
+                    "transaction engine timing"
+                );
+            }
             if matches!(
                 &result,
                 Err(crate::chain::engine::CutEngineError::TransactionAdmission(

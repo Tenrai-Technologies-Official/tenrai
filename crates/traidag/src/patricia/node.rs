@@ -1,7 +1,7 @@
 use super::{
     CHILD_BYTES, KEY_BITS, KEY_BYTES, Key, MapError, Node, PatriciaConfig, TAG_BRANCH,
-    TAG_EXTENSION, TAG_LEAF, branch_hash, decode_child, encode_child, extension_hash, key_bit,
-    leaf_hash, masked_path,
+    TAG_EXTENSION, TAG_LEAF, branch_hash, decode_child, encode_child, extension_hash, leaf_hash,
+    masked_path,
 };
 use tenrai_primitives::Hash384;
 
@@ -103,9 +103,6 @@ impl Node {
             TAG_EXTENSION => decode_extension(body)?,
             _ => return Err(MapError::UnknownNodeTag),
         };
-        if node.encode() != bytes {
-            return Err(MapError::MalformedNode);
-        }
         if node.id(config)? != id {
             return Err(MapError::NodeHashMismatch);
         }
@@ -128,38 +125,32 @@ fn decode_leaf(config: PatriciaConfig, body: &[u8]) -> Result<Node, MapError> {
     if length > config.max_value_bytes() as usize {
         return Err(MapError::ValueTooLarge);
     }
-    let start = KEY_BYTES + 4;
-    let value = body
-        .get(start..start + length)
-        .ok_or(MapError::MalformedNode)?
-        .to_vec();
-    let subtotal = u128::from_be_bytes(
-        body.get(start + length..start + length + 16)
-            .ok_or(MapError::MalformedNode)?
-            .try_into()
-            .expect("checked length"),
-    );
+    if body.len() != LEAF_FIXED_BYTES - 1 + length {
+        return Err(MapError::MalformedNode);
+    }
+    let (value, subtotal) = body[KEY_BYTES + 4..].split_at(length);
+    let subtotal = u128::from_be_bytes(subtotal.try_into().expect("checked length"));
     Ok(Node::Leaf {
         key,
-        value,
+        value: value.to_vec(),
         subtotal,
     })
 }
 
 fn decode_branch(body: &[u8]) -> Result<Node, MapError> {
-    let raw = body
-        .get(..2 + CHILD_BYTES * 2)
-        .ok_or(MapError::MalformedNode)?;
+    if body.len() != BRANCH_BYTES - 1 {
+        return Err(MapError::MalformedNode);
+    }
     Ok(Node::Branch {
-        depth: u16::from_be_bytes(raw[..2].try_into().expect("checked length")),
-        left: decode_child(&raw[2..2 + CHILD_BYTES]),
-        right: decode_child(&raw[2 + CHILD_BYTES..]),
+        depth: u16::from_be_bytes(body[..2].try_into().expect("checked length")),
+        left: decode_child(&body[2..2 + CHILD_BYTES]),
+        right: decode_child(&body[2 + CHILD_BYTES..]),
     })
 }
 
 fn decode_extension(body: &[u8]) -> Result<Node, MapError> {
     let raw = body
-        .get(..4 + KEY_BYTES + CHILD_BYTES)
+        .get(..EXTENSION_BYTES - 1)
         .ok_or(MapError::MalformedNode)?;
     let start = u16::from_be_bytes(raw[..2].try_into().expect("checked length"));
     let length = u16::from_be_bytes(raw[2..4].try_into().expect("checked length"));
@@ -170,10 +161,11 @@ fn decode_extension(body: &[u8]) -> Result<Node, MapError> {
         return Err(MapError::DepthOutOfRange);
     }
     let path: Key = raw[4..4 + KEY_BYTES].try_into().expect("checked length");
-    for bit in 0..KEY_BITS {
-        if (bit < start || bit >= start + length) && key_bit(&path, bit) {
-            return Err(MapError::NonCanonicalPadding);
-        }
+    if path != masked_path(&path, start, length) {
+        return Err(MapError::NonCanonicalPadding);
+    }
+    if raw.len() != body.len() {
+        return Err(MapError::MalformedNode);
     }
     Ok(Node::Extension {
         start,

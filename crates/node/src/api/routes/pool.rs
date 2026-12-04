@@ -164,6 +164,7 @@ pub(crate) async fn mining_template(
     State(state): State<ApiState>,
     Json(request): Json<TemplateRequest>,
 ) -> Result<Json<TemplateResponse>, Failure> {
+    let started = Instant::now();
     state
         .node
         .require_optional_ingress()
@@ -177,10 +178,21 @@ pub(crate) async fn mining_template(
     {
         return Err(Failure::unavailable(refusal));
     }
-    let _permit = state.admit(RpcLane::Mining).await?;
+    let lane_started = Instant::now();
+    let _permit = state.admit(RpcLane::Mining).await.inspect_err(|error| {
+        tracing::debug!(
+            target: "tenrai_node::mining_timing",
+            lane_us = lane_started.elapsed().as_micros(),
+            reason = error.message(),
+            "mining template admission failed"
+        );
+    })?;
+    let engine_started = Instant::now();
+    let mut engine_acquired = None;
     let report_empty = request.report_mempool_empty && request.max_transactions > 0;
-    let (prepared, mempool_empty) = state
+    let result = state
         .with_engine_within(MINING_ENGINE_WAIT, |engine| {
+            engine_acquired = Some(Instant::now());
             let network = engine.chain().rules().network();
             let payout = Address::parse_for_network(&request.payout, network.address_network())
                 .map_err(|_| Failure::invalid("the payout address is not valid on this network"))?;
@@ -195,9 +207,35 @@ pub(crate) async fn mining_template(
                     _ => Failure::unavailable("no work template is available yet"),
                 })
         })
-        .await?;
+        .await;
+    let encode_started = Instant::now();
+    let (prepared, mempool_empty) = result.inspect_err(|error| {
+        tracing::debug!(
+            target: "tenrai_node::mining_timing",
+            engine_us = engine_started.elapsed().as_micros(),
+            engine_acquired = engine_acquired.is_some(),
+            reason = error.message(),
+            "mining template preparation failed"
+        );
+    })?;
+    let template = prepared.encode();
+    if let Some(acquired) = engine_acquired {
+        tracing::debug!(
+            target: "tenrai_node::mining_timing",
+            job = %template.job_id,
+            height = template.registration_height,
+            requested = request.max_transactions,
+            payload_bytes = template.payload_length,
+            preflight_us = (lane_started - started).as_micros(),
+            lane_us = (engine_started - lane_started).as_micros(),
+            engine_wait_us = (acquired - engine_started).as_micros(),
+            prepare_us = (encode_started - acquired).as_micros(),
+            encode_us = encode_started.elapsed().as_micros(),
+            "node mining template timing"
+        );
+    }
     Ok(Json(TemplateResponse {
-        template: prepared.encode(),
+        template,
         mempool_empty,
     }))
 }

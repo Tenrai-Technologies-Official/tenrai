@@ -78,13 +78,16 @@ async fn admit_transaction(
     if super::live::catching_up_by(&state.node).is_some() {
         return Err(Failure::unavailable(CATCHING_UP));
     }
+    let queued = Instant::now();
     let permit = state.admit(RpcLane::Submit).await?;
+    let dispatched = Instant::now();
     let node = state.node.clone();
     let body_lease = super::signing::request_work_lease();
     let id = tokio::task::spawn_blocking(move || {
         let _body_lease = body_lease;
         let _permit = permit;
-        let deadline = Instant::now() + SUBMIT_ENGINE_WAIT;
+        let started = Instant::now();
+        let deadline = started + SUBMIT_ENGINE_WAIT;
         let widest = node.rules()?.widest();
         let transaction = request
             .decode_wire(widest.execution_rules().ledger().transaction_limits())
@@ -92,8 +95,24 @@ async fn admit_transaction(
                 Failure::invalid("the transaction wire is not canonical for this chain")
             })?;
         let candidate = TransactionCandidate::from_wire(transaction);
-        node.submit_public_transaction(candidate.submitted_here(), deadline)
-            .map_err(Failure::from)
+        let decoded = Instant::now();
+        let result = node
+            .submit_public_transaction(candidate.submitted_here(), deadline)
+            .map_err(Failure::from);
+        if started - queued >= Duration::from_millis(10)
+            || started.elapsed() >= Duration::from_millis(10)
+        {
+            tracing::debug!(
+                target: "tenrai_node::mining_timing",
+                lane_us = (dispatched - queued).as_micros(),
+                worker_wait_us = (started - dispatched).as_micros(),
+                decode_us = (decoded - started).as_micros(),
+                admission_us = decoded.elapsed().as_micros(),
+                accepted = result.is_ok(),
+                "transaction admission timing"
+            );
+        }
+        result
     })
     .await
     .map_err(|_| Failure::internal())??;

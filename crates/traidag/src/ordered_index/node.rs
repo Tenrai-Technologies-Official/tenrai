@@ -127,9 +127,6 @@ impl Node {
         decoder
             .ensure_finished()
             .map_err(|_| OrderedIndexError::MalformedNode)?;
-        if node.encode() != bytes {
-            return Err(OrderedIndexError::MalformedNode);
-        }
         if node.id(index) != id {
             return Err(OrderedIndexError::NodeHashMismatch);
         }
