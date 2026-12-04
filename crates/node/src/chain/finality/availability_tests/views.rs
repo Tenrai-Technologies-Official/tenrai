@@ -30,6 +30,46 @@ fn advance_empty_view(finality: &mut FinalityActor) {
 }
 
 #[test]
+fn an_unchanged_round_checkpoint_does_not_repeat_the_durable_write() {
+    use tenrai_traidag_storage::{StoreError, TraiDagStore};
+
+    let path = directory("round-recovery-repeated-checkpoint");
+    let (shared, mut finality) = make_finality(&path);
+    let chain = finality.chain().unwrap();
+    finality.persist_view_recovery().unwrap();
+    let first = finality.round().recovery_state();
+    let signer = finality.seat.signer_index;
+    TraiDagStore::before_durable_write_for_test(|| Err(StoreError::DurabilityLockPoisoned));
+
+    let unchanged = finality.persist_view_recovery();
+    advance_empty_view(&mut finality);
+    let next = finality.round().recovery_state();
+    let changed = finality.persist_view_recovery();
+    assert!(unchanged.is_ok());
+    assert!(changed.is_err());
+    assert_eq!(
+        chain
+            .store()
+            .round_recovery(signer, first.context())
+            .unwrap(),
+        Some(first)
+    );
+
+    finality.persist_view_recovery().unwrap();
+    assert_eq!(
+        chain
+            .store()
+            .round_recovery(signer, next.context())
+            .unwrap(),
+        Some(next)
+    );
+    drop(finality);
+    drop(chain);
+    drop(shared);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn local_availability_messages_wait_for_the_overlay_in_order() {
     let path = directory("availability-outbound-buffer");
     let (shared, finality) = make_finality(&path);

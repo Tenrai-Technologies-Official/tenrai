@@ -397,6 +397,7 @@ impl TransactionStatusTracker {
                         } else {
                             entry.lifecycle = TransactionLifecycle::Failed;
                             entry.failure = Some(TransactionFailure::Dropped);
+                            tracing::debug!(transaction = %transaction_id.to_hex(), work = %work.block_id.to_hex(), "transaction lost its last unregistered work");
                         }
                     }
                     update = true;

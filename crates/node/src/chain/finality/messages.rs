@@ -115,70 +115,18 @@ impl FinalityActor {
             self.with_engine_read(|engine| engine.availability_receipt_context())?;
         let limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
         let parent = self.observed_head.cut_id();
-        let existing = if self.protected_values_context == Some((recovery.context(), parent)) {
-            self.protected_values.clone()
+        if self.protected_values_context != Some((recovery.context(), parent))
+            || self.durable_round_recovery.as_ref() != Some(&recovery)
+        {
+            self.persist_recovery_checkpoint(&chain, &recovery, parent, limits)?;
         } else {
-            Vec::new()
-        };
-        let wanted: BTreeSet<_> = recovery
-            .locked()
-            .map(|value| (value.view(), value.value_digest()))
-            .into_iter()
-            .chain(
-                recovery
-                    .valid()
-                    .map(|value| (value.view(), value.value_digest())),
-            )
-            .collect();
-        let mut proofs = Vec::with_capacity(wanted.len());
-        for (view, value) in wanted {
-            if let Some(proof) = existing.iter().find(|proof| {
-                let body = proof.envelope().proposal().body();
-                body.view() == view && body.candidate_id() == value
-            }) {
-                proofs.push(proof.clone());
-                continue;
-            }
-            let slot = PreparedProposalSlot::new(
-                recovery.context().protocol_version(),
-                recovery.validator_set_id(),
-                height,
-                view,
-            );
-            let envelope = chain
+            chain
                 .store()
-                .prepared_proposal(slot, limits)?
-                .filter(|envelope| envelope.candidate().id() == value)
-                .ok_or(FinalityError::MissingProtectedRoundValue)?;
-            let prevote = self
-                .round()
-                .prevote_evidence_at(view)?
-                .filter(|proof| proof.body().value_digest() == value)
-                .ok_or(FinalityError::MissingProtectedRoundValue)?;
-            proofs.push(ProtectedRoundValueProof::new(
-                recovery.context(),
-                parent,
-                self.round().committee(),
-                envelope,
-                prevote,
-                limits,
-            )?);
+                .sync_logged()
+                .map_err(ProtectedRoundValueStoreError::from)?;
         }
-        // Both the cursor and all data needed to reconstruct its locked/valid values become
-        // durable together, before a dependent signature, pruning pass or outbound publication.
-        chain.store().store_round_recovery_with_values(
-            self.seat.signer_index,
-            &recovery,
-            parent,
-            &proofs,
-            limits,
-        )?;
-        self.protected_values = proofs;
-        self.protected_values_context = Some((recovery.context(), parent));
         if availability_context.target_height() != height {
             // Sync may install a cut after we read the round snapshot.
-            // Preserve the old signing intents until the next drive reconciles the head.
-            // Keep the availability floor tied to the original round.
             return Ok(());
         }
         if availability_context.protocol_version() != recovery.context().protocol_version()
@@ -186,8 +134,6 @@ impl FinalityActor {
         {
             return Err(FinalityError::AvailabilityContext);
         }
-        // Persist the previous recovery checkpoint with the floor and its deletions.
-        // A closed slot can replay only the exact intent on disk.
         chain.store().prune_availability_intents_before_view(
             chain.rules().id_at(height),
             self.seat.signer_index,
@@ -214,7 +160,6 @@ impl FinalityActor {
             minimum_view,
             MAX_VALIDATOR_OUTBOX_PAGE,
         )?;
-        let limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
         chain.store().prune_prepared_proposals_before_view(
             height,
             minimum_view,
@@ -224,6 +169,78 @@ impl FinalityActor {
         )?;
 
         self.retain_current_view_data();
+        Ok(())
+    }
+
+    fn persist_recovery_checkpoint(
+        &mut self,
+        chain: &ChainStore,
+        recovery: &RoundRecoveryState,
+        parent: Hash384,
+        limits: ProposalEnvelopeLimits,
+    ) -> Result<(), FinalityError> {
+        let context = (recovery.context(), parent);
+        let existing = if self.protected_values_context == Some(context) {
+            self.protected_values.as_slice()
+        } else {
+            &[]
+        };
+        let wanted: BTreeSet<_> = recovery
+            .locked()
+            .map(|value| (value.view(), value.value_digest()))
+            .into_iter()
+            .chain(
+                recovery
+                    .valid()
+                    .map(|value| (value.view(), value.value_digest())),
+            )
+            .collect();
+        let mut proofs = Vec::with_capacity(wanted.len());
+        for (view, value) in wanted {
+            if let Some(proof) = existing.iter().find(|proof| {
+                let body = proof.envelope().proposal().body();
+                body.view() == view && body.candidate_id() == value
+            }) {
+                proofs.push(proof.clone());
+                continue;
+            }
+            let slot = PreparedProposalSlot::new(
+                recovery.context().protocol_version(),
+                recovery.validator_set_id(),
+                recovery.context().height(),
+                view,
+            );
+            let envelope = chain
+                .store()
+                .prepared_proposal(slot, limits)?
+                .filter(|envelope| envelope.candidate().id() == value)
+                .ok_or(FinalityError::MissingProtectedRoundValue)?;
+            let prevote = self
+                .round()
+                .prevote_evidence_at(view)?
+                .filter(|proof| proof.body().value_digest() == value)
+                .ok_or(FinalityError::MissingProtectedRoundValue)?;
+            proofs.push(ProtectedRoundValueProof::new(
+                recovery.context(),
+                parent,
+                self.round().committee(),
+                envelope,
+                prevote,
+                limits,
+            )?);
+        }
+        // A failed sync cannot qualify a later retry as durable.
+        self.durable_round_recovery = None;
+        chain.store().store_round_recovery_with_values(
+            self.seat.signer_index,
+            recovery,
+            parent,
+            &proofs,
+            limits,
+        )?;
+        self.protected_values = proofs;
+        self.protected_values_context = Some(context);
+        self.durable_round_recovery = Some(recovery.clone());
         Ok(())
     }
 
@@ -325,6 +342,7 @@ impl FinalityActor {
         self.prepared.clear();
         self.protected_values.clear();
         self.protected_values_context = None;
+        self.durable_round_recovery = None;
         self.blocked_certificates.clear();
         self.certified_catchup.clear();
         self.stale_proposals.clear();

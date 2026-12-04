@@ -24,8 +24,8 @@ use tenrai_traidag::{
     AvailabilityReceipt, AvailabilityReceiptError, AvailabilityVoteError, Certificate,
     CutTransitionProof, FinalizedHead, IncomingHandoffProof, Proposal, ProposalBody,
     ProposalEnvelope, ProposalEnvelopeLimits, ProposalEnvelopeParts, RoundAction, RoundError,
-    RoundState, Vote, VoteBody, VotePhase, equivocation_evidence, nil_value, polc_digest,
-    transaction::EquivocationEvidence,
+    RoundRecoveryState, RoundState, Vote, VoteBody, VotePhase, equivocation_evidence, nil_value,
+    polc_digest, transaction::EquivocationEvidence,
 };
 use tenrai_traidag_storage::{
     AvailabilitySignerSafetyStoreError, MAX_VALIDATOR_OUTBOX_MESSAGES, MAX_VALIDATOR_OUTBOX_PAGE,
@@ -267,6 +267,7 @@ pub(crate) struct FinalityActor {
     /// At most the two cryptographically checked locked/valid proofs of this exact parent.
     protected_values: Vec<ProtectedRoundValueProof>,
     protected_values_context: Option<(tenrai_traidag::RoundContext, Hash384)>,
+    durable_round_recovery: Option<RoundRecoveryState>,
     handoff: Option<HandoffState>,
     authorized_handoff: Option<IncomingHandoffProof>,
     availability_receipt: Option<AvailabilityReceipt>,
@@ -367,6 +368,7 @@ impl FinalityActor {
             protected_recovery_pending: false,
             protected_values: Vec::new(),
             protected_values_context: None,
+            durable_round_recovery: None,
             pending_outbound: VecDeque::new(),
             early_proposal_host: None,
             #[cfg(test)]

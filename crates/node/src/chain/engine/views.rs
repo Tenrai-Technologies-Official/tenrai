@@ -75,6 +75,9 @@ impl CutEngine {
         )?;
         let transaction_id = admission.transaction_id();
         let statuses = self.transaction_status.mempool_evicted(admission.evicted());
+        for status in &statuses {
+            tracing::debug!(transaction = ?status.transaction_id, "transaction displaced during mempool admission");
+        }
         self.publish_transaction_statuses(statuses);
         if let Some(status) = self.transaction_status.processing(transaction_id) {
             self.publish_transaction_statuses([status]);

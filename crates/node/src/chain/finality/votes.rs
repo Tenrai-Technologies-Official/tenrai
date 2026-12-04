@@ -564,6 +564,7 @@ impl FinalityActor {
         self.prepared.clear();
         self.protected_values.clear();
         self.protected_values_context = None;
+        self.durable_round_recovery = None;
         self.blocked_certificates.clear();
         self.certified_catchup.clear();
         self.stale_proposals.clear();

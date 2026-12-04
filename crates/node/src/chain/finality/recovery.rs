@@ -134,6 +134,7 @@ impl FinalityActor {
     ) -> Result<bool, FinalityError> {
         let parent = self.observed_head.cut_id();
         if self.protected_values_context != Some((context, parent)) {
+            self.durable_round_recovery = None;
             let proofs = chain.store().protected_round_values(
                 self.seat.signer_index,
                 context,

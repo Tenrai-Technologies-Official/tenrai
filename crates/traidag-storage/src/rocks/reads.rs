@@ -376,6 +376,12 @@ impl TraiDagStore {
         self.logged.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn before_durable_write_for_test(hook: impl FnOnce() -> Result<(), StoreError> + 'static) {
+        DURABILITY_TEST_HOOK.with(|slot| assert!(slot.replace(Some(Box::new(hook))).is_none()));
+    }
+
     #[track_caller]
     pub(crate) fn write_sync(&self, batch: WriteBatch) -> Result<(), StoreError> {
         let requested = std::time::Instant::now();
