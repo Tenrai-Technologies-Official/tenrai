@@ -123,18 +123,25 @@ fn warm<R: NodeReader + Sync>(
         .chain(outputs.into_iter().map(Path::Output))
         .collect();
     let next = AtomicUsize::new(0);
+    let workers = threads();
+    let group_size = paths.len().div_ceil(workers).clamp(1, 16);
+    let groups = paths.chunks(group_size);
     std::thread::scope(|scope| {
-        for _ in 0..threads().min(paths.len()) {
+        for _ in 0..workers.min(groups.len()) {
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match path {
-                        Path::Status(block_id) => {
+                while let Some(group) = groups.clone().nth(next.fetch_add(1, Ordering::Relaxed)) {
+                    for path in group {
+                        if let Path::Status(block_id) = path {
                             let _ = status.read_change_path(reader, *block_id);
                         }
-                        Path::Output(outpoint) => {
-                            let _ = utxos.read_change_path(reader, *outpoint);
-                        }
                     }
+                    utxos.prefetch_change_paths(
+                        reader,
+                        group.iter().filter_map(|path| match path {
+                            Path::Output(outpoint) => Some(*outpoint),
+                            Path::Status(_) => None,
+                        }),
+                    );
                 }
             });
             if worker.is_err() {

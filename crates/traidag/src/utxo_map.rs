@@ -83,6 +83,16 @@ impl UtxoMap {
         Ok(self.map.read_change_path(reader, map_key(outpoint))?)
     }
 
+    /// Warms the paths of several independent changes against this root.
+    pub fn prefetch_change_paths<R: UtxoNodeReader>(
+        &self,
+        reader: &R,
+        outpoints: impl IntoIterator<Item = OutPoint>,
+    ) {
+        self.map
+            .prefetch_change_paths(reader, outpoints.into_iter().map(map_key));
+    }
+
     pub fn overlay<'a, R: UtxoNodeReader>(&'a self, reader: &'a R) -> UtxoOverlay<'a, R> {
         UtxoOverlay {
             inner: self.map.overlay(reader),

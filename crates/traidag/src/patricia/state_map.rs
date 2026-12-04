@@ -139,7 +139,29 @@ impl StateMap {
         reader: &R,
         key: super::Key,
     ) -> Result<(), MapError> {
-        let mut batch = self.batch(reader);
+        Self::load_change_path(&mut self.batch(reader), key)
+    }
+
+    pub(crate) fn prefetch_change_paths<R: NodeReader>(
+        &self,
+        reader: &R,
+        keys: impl IntoIterator<Item = super::Key>,
+    ) {
+        let mut keys = keys.into_iter().peekable();
+        while keys.peek().is_some() {
+            let mut batch = self.batch(reader);
+            for key in keys.by_ref().take(16) {
+                let mark = batch.begin();
+                let _ = Self::load_change_path(&mut batch, key);
+                batch.rollback(mark);
+            }
+        }
+    }
+
+    fn load_change_path<R: NodeReader>(
+        batch: &mut PatriciaBatch<'_, R>,
+        key: super::Key,
+    ) -> Result<(), MapError> {
         if batch.get(key)?.is_some() {
             batch.remove(key)?;
         } else {

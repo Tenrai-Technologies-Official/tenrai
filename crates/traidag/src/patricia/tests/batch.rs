@@ -392,6 +392,24 @@ fn a_change_path_holds_every_node_its_change_reads() {
             .chain((0..40).map(|index| (close_key(index * 3), value(index)))),
     );
     let keys: Vec<Key> = (0..400).map(key).chain((0..120).map(close_key)).collect();
+    let prefetched = Counting {
+        store: &store,
+        reads: RefCell::new(BTreeMap::new()),
+    };
+    map.prefetch_change_paths(&prefetched, keys.iter().copied());
+    let individual = Counting {
+        store: &store,
+        reads: RefCell::new(BTreeMap::new()),
+    };
+    for key in keys.iter().copied() {
+        map.read_change_path(&individual, key).unwrap();
+    }
+    let prefetched = prefetched.reads.into_inner();
+    let individual = individual.reads.into_inner();
+    assert!(prefetched.keys().eq(individual.keys()));
+    let batched_reads = prefetched.values().sum::<u32>();
+    let individual_reads = individual.values().sum::<u32>();
+    assert!(batched_reads < individual_reads);
     let mut short = 0;
     for key in keys {
         let expected = change(&map, &store, key).unwrap();
