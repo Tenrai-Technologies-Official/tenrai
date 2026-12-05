@@ -437,6 +437,29 @@ impl NodeReader for PrefixReader<'_> {
             None => NodeReader::read_node(&self.stored, id),
         }
     }
+
+    fn read_nodes(&self, ids: &[Hash384]) -> Result<Vec<Option<Vec<u8>>>, MapError> {
+        if self.written.is_none() {
+            return self.stored.read_nodes(ids);
+        }
+        let mut missing = Vec::new();
+        let mut nodes: Vec<_> = ids
+            .iter()
+            .copied()
+            .map(|id| {
+                let node = self.written(id);
+                if node.is_none() {
+                    missing.push(id);
+                }
+                node
+            })
+            .collect();
+        let stored = self.stored.read_nodes(&missing)?;
+        for (slot, node) in nodes.iter_mut().filter(|slot| slot.is_none()).zip(stored) {
+            *slot = node;
+        }
+        Ok(nodes)
+    }
 }
 
 impl OrderedIndexNodeReader for PrefixReader<'_> {

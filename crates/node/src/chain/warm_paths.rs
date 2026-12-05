@@ -7,8 +7,7 @@ use tenrai_traidag::{
 };
 use tenrai_traidag_storage::FinalizedStateView;
 
-/// Paths that load at once. Each path reads node after node, so a disk serves as many reads at
-/// a time as there are threads; a SATA disk does not get faster with more.
+/// Maximum number of concurrent path readers.
 const THREADS: usize = 16;
 
 /// The threads, or as many as a measurement sets in `TENRAI_WARM_PATH_THREADS` (1 to 64).
@@ -124,7 +123,7 @@ fn warm<R: NodeReader + Sync>(
         .collect();
     let next = AtomicUsize::new(0);
     let workers = threads();
-    let group_size = paths.len().div_ceil(workers).clamp(1, 16);
+    let group_size = paths.len().div_ceil(workers).clamp(1, 128);
     let groups = paths.chunks(group_size);
     std::thread::scope(|scope| {
         for _ in 0..workers.min(groups.len()) {

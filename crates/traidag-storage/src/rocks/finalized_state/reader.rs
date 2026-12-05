@@ -354,6 +354,14 @@ impl StateNodeReader<'_> {
         let started = std::time::Instant::now();
         let node = self.store.get_value(CF_STATE_NODE, id.as_bytes())?;
         self.store.nodes().note_store_read(started.elapsed());
+        self.cache_node(id, node)
+    }
+
+    fn cache_node(
+        &self,
+        id: Hash384,
+        node: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, FinalizedStateStoreError> {
         if node
             .as_ref()
             .is_some_and(|bytes| bytes.is_empty() || bytes.len() > MAX_STATE_NODE_BYTES)
@@ -367,11 +375,53 @@ impl StateNodeReader<'_> {
         }
         Ok(node)
     }
+
+    fn read_bounded_nodes(
+        &self,
+        ids: &[Hash384],
+    ) -> Result<Vec<Option<Vec<u8>>>, FinalizedStateStoreError> {
+        if let [id] = ids {
+            return Ok(vec![self.read_bounded_node(*id)?]);
+        }
+        let mut missed = Vec::new();
+        let mut nodes: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                if let Some(bytes) = self.store.nodes().get(*id) {
+                    Some(bytes.as_ref().clone())
+                } else {
+                    missed.push((index, *id));
+                    None
+                }
+            })
+            .collect();
+        if !missed.is_empty() {
+            let keys = missed
+                .iter()
+                .map(|(_, id)| id.as_bytes().as_slice())
+                .collect::<Vec<_>>();
+            let started = std::time::Instant::now();
+            let stored = self.store.get_values(CF_STATE_NODE, &keys)?;
+            self.store
+                .nodes()
+                .note_store_reads(missed.len() as u64, started.elapsed());
+            for ((index, id), bytes) in missed.into_iter().zip(stored) {
+                nodes[index] = self.cache_node(id, bytes)?;
+            }
+        }
+        Ok(nodes)
+    }
 }
 
 impl NodeReader for StateNodeReader<'_> {
     fn read_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, MapError> {
         self.read_bounded_node(id)
+            .map_err(|error| MapError::Reader(error.to_string()))
+    }
+
+    fn read_nodes(&self, ids: &[Hash384]) -> Result<Vec<Option<Vec<u8>>>, MapError> {
+        self.read_bounded_nodes(ids)
             .map_err(|error| MapError::Reader(error.to_string()))
     }
 }

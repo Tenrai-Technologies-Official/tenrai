@@ -110,7 +110,11 @@ impl NodeCache {
 
     /// One read of a missed node from the store, and how long it took.
     pub(crate) fn note_store_read(&self, took: std::time::Duration) {
-        self.reads.stored.fetch_add(1, Ordering::Relaxed);
+        self.note_store_reads(1, took);
+    }
+
+    pub(crate) fn note_store_reads(&self, count: u64, took: std::time::Duration) {
+        self.reads.stored.fetch_add(count, Ordering::Relaxed);
         self.reads.stored_nanos.fetch_add(
             u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,

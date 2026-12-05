@@ -147,14 +147,8 @@ impl StateMap {
         reader: &R,
         keys: impl IntoIterator<Item = super::Key>,
     ) {
-        let mut keys = keys.into_iter().peekable();
-        while keys.peek().is_some() {
-            let mut batch = self.batch(reader);
-            for key in keys.by_ref().take(16) {
-                let mark = batch.begin();
-                let _ = Self::load_change_path(&mut batch, key);
-                batch.rollback(mark);
-            }
+        if !self.is_empty() {
+            super::prefetch::change_paths(self.config, self.root, reader, keys);
         }
     }
 

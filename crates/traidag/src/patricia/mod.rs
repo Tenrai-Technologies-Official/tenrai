@@ -5,6 +5,7 @@ pub mod maps;
 mod memory;
 mod node;
 mod overlay;
+mod prefetch;
 mod proof;
 mod released;
 mod sorted_root;
@@ -31,6 +32,10 @@ pub use walk::{WalkError, WalkLimits, WalkStats, visit_leaves};
 
 pub trait NodeReader {
     fn read_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, MapError>;
+
+    fn read_nodes(&self, ids: &[Hash384]) -> Result<Vec<Option<Vec<u8>>>, MapError> {
+        ids.iter().map(|&id| self.read_node(id)).collect()
+    }
 
     /// Reads the node `id` that a walk meets at `place`. A reader that reads ahead of a walk
     /// learns from it where the walk goes on below the node; any other reads it as `read_node`.
