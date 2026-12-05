@@ -5,6 +5,27 @@ TRAIDAG produces blocks in parallel with TenQ proof of work and finalizes them
 with a stake quorum.
 TSP-2 provides confidential TRAI transfers.
 
+## Mainnet node requirements
+
+| Resource | Minimum | Recommended |
+| --- | --- | --- |
+| CPU | 3 cores | 6 cores |
+| RAM | 8 GB | 12 to 16 GB |
+| Internet connection | 50 Mbit/s | 100 Mbit/s |
+| Storage | Fast SSD | NVMe SSD |
+
+### Disk space
+
+Use these estimates to size the SSD for sustained full load on mainnet.
+
+| Node configuration | SSD space at full load |
+| --- | --- |
+| Pruned node with 1 day of history | Up to 256 GB |
+| Pruned node with 2 days of history | 512 GB |
+| Full node | 512 GB |
+
+See the [node setup guide](https://docs.tenrai-technologies.org/run/node/#requirements) for platform support, peer ports and configuration.
+
 ## Build
 
 ```sh
