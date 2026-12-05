@@ -32,6 +32,10 @@ pub enum AccountError {
     UntrustedService,
     #[error("the node returned UTXOs for another address network")]
     UtxoNetwork,
+    #[error(
+        "the node's address index is at height {indexed}, behind height {read} that this wallet already read; wait until it catches up or use another node"
+    )]
+    IndexBehind { indexed: u64, read: u64 },
     #[error("this wallet uses more addresses than it can track")]
     TooManyAddresses,
     #[error("the node returned an unrepresentable or inconsistent account balance")]

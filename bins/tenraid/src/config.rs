@@ -43,6 +43,9 @@ pub(crate) struct ConfigFile {
     /// Missing means off.
     #[serde(default)]
     pub(crate) metrics_bind: Option<String>,
+    /// Missing means off: glibc keeps the heap it freed.
+    #[serde(default)]
+    pub(crate) heap_trim_above_mib: Option<u32>,
     #[serde(default)]
     pub(crate) rpc: RpcLimits,
     #[serde(default)]
@@ -168,6 +171,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) api_landing_page: bool,
     pub(crate) mine_when_not_synced: bool,
     pub(crate) metrics_bind: Option<SocketAddr>,
+    pub(crate) heap_trim_above: Option<u64>,
     pub(crate) public_p2p: Option<PublicP2pConfig>,
     pub(crate) validator_overlay: Option<ValidatorOverlayConfig>,
     pub(crate) storage: StorageConfig,
@@ -221,6 +225,7 @@ fn default_document(network: TraiDagNetwork, storage: StorageChoice) -> serde_js
         "api_landing_page": true,
         "mine_when_not_synced": false,
         "metrics_bind": null,
+        "heap_trim_above_mib": null,
         "rpc": {
             "status_slots": rpc.status_slots,
             "state_query_slots": rpc.state_query_slots,
@@ -288,6 +293,14 @@ pub(crate) fn load(path: Option<&Path>, data_dir: &Path) -> Result<(ConfigFile, 
 }
 
 /// Command-line values win over the file, the file over the defaults.
+/// The free heap glibc may keep before the node trims it, in bytes.
+fn heap_trim_above(mib: Option<u32>) -> Result<Option<u64>> {
+    match mib {
+        Some(mib) if mib < 64 => bail!("heap_trim_above_mib must be at least 64"),
+        mib => Ok(mib.map(|mib| u64::from(mib) << 20)),
+    }
+}
+
 pub(crate) fn resolve(
     config: ConfigFile,
     args: &RunArgs,
@@ -301,6 +314,7 @@ pub(crate) fn resolve(
         api_landing_page,
         mine_when_not_synced,
         metrics_bind,
+        heap_trim_above_mib,
         rpc,
         public_p2p,
         validator_overlay,
@@ -410,6 +424,7 @@ pub(crate) fn resolve(
             NODE_METRICS_PORT,
             "metrics_bind",
         )?,
+        heap_trim_above: heap_trim_above(heap_trim_above_mib)?,
         public_p2p,
         validator_overlay,
         storage,

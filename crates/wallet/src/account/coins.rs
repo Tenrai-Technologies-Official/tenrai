@@ -73,8 +73,14 @@ impl Account {
             let answer = service.changes(group, after).await?;
             let expected = group.iter().map(String::as_str).collect::<BTreeSet<_>>();
             let mut seen = BTreeSet::new();
+            // A paused or slower index is no wrong answer; say so instead of blaming the network.
+            if answer.after_height == after && answer.indexed_height < after {
+                return Err(AccountError::IndexBehind {
+                    indexed: answer.indexed_height,
+                    read: after,
+                });
+            }
             if answer.after_height != after
-                || answer.indexed_height < after
                 || answer.resync.len() > group.len()
                 || answer
                     .resync
@@ -279,9 +285,13 @@ impl Account {
                 continue;
             }
             let batch = service.utxos(&funded).await?;
-            if batch.indexed_height < balances.indexed_height
-                || batch.addresses.len() != funded.len()
-            {
+            if batch.indexed_height < balances.indexed_height {
+                return Err(AccountError::IndexBehind {
+                    indexed: batch.indexed_height,
+                    read: balances.indexed_height,
+                });
+            }
+            if batch.addresses.len() != funded.len() {
                 return Err(AccountError::UtxoNetwork);
             }
             lowest = lowest.min(batch.indexed_height);

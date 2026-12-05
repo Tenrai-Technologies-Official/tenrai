@@ -28,6 +28,10 @@ struct Server {
 }
 impl Server {
     fn new(chain: Hash384) -> Self {
+        Self::answering(chain, 6)
+    }
+    /// A node whose address index stands at `indexed`.
+    fn answering(chain: Hash384, indexed: u64) -> Self {
         let signer = ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([73; 32]));
         let trust = crate::Trust {
             identity: *signer.identity(),
@@ -50,7 +54,7 @@ impl Server {
                 match listener.accept() {
                     Ok((socket, _)) => {
                         called.fetch_add(1, Ordering::Release);
-                        reply(socket, &signer, chain);
+                        reply(socket, &signer, chain, indexed);
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -87,7 +91,7 @@ impl Drop for Server {
         }
     }
 }
-fn reply(mut socket: TcpStream, signer: &ResponseSigner, chain: Hash384) {
+fn reply(mut socket: TcpStream, signer: &ResponseSigner, chain: Hash384, indexed: u64) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -133,7 +137,7 @@ fn reply(mut socket: TcpStream, signer: &ResponseSigner, chain: Hash384) {
     let body = serde_json::to_vec(&AddressChanges {
         api_version: ApiVersion::V1,
         after_height: 5,
-        indexed_height: 6,
+        indexed_height: indexed,
         changes: Vec::new(),
         resync: Vec::new(),
     })
@@ -180,6 +184,33 @@ async fn reopened_inventory_refresh_uses_one_real_authenticated_tail_request_and
     assert!(f.attach(&mut last).await);
     assert_eq!(last.indexed_height(), 6);
     assert!(!last.ready);
+}
+
+#[tokio::test]
+async fn an_index_behind_the_inventory_is_named_and_leaves_the_inventory_as_it_was() {
+    let f = Fixture::new();
+    let mut first = f.fresh(0);
+    f.attach(&mut first).await;
+    f.seed(&mut first).await;
+    drop(first);
+    let mut reopened = f.fresh(0);
+    assert!(f.attach(&mut reopened).await);
+    let server = Server::answering(f.trust.rules().chain_id(), 4);
+    let error = reopened.refresh(&server.service()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AccountError::IndexBehind {
+                indexed: 4,
+                read: 5
+            }
+        ),
+        "{error}"
+    );
+    drop(reopened);
+    let mut last = f.fresh(0);
+    assert!(f.attach(&mut last).await);
+    assert_eq!(last.indexed_height(), 5);
 }
 
 #[tokio::test]

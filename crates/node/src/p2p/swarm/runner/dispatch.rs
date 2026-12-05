@@ -28,6 +28,8 @@ use super::super::{
 
 mod live_work;
 pub(in crate::p2p::swarm::runner) use live_work::*;
+mod transaction_reminder;
+pub(in crate::p2p::swarm::runner) use transaction_reminder::*;
 
 /// A request of a sync shared between peers carries at least this many bodies.
 const MIN_SHARED_BODIES: usize = 4;
@@ -427,6 +429,13 @@ pub(super) fn flush_transaction_announcements(
             if !within_budget {
                 state.metrics.record_suppressed();
                 state.request_stats.peer(peer).transactions_over_budget += announced.len() as u64;
+                // Not sent, so not announced: the peer hears of them once the budget refills.
+                for id in announced {
+                    state
+                        .relay
+                        .cancel_announcement(peer, InventoryId::Transaction(id), now);
+                }
+                retry = true;
                 continue;
             }
             let sent =
@@ -486,6 +495,7 @@ pub(super) fn dispatch_relay(
             );
         }
     }
+    let transaction_room = state.relay.has_transaction_room(std::time::Instant::now());
     for _ in 0..MAX_RELAY_DISPATCHES_PER_TICK {
         let now = std::time::Instant::now();
         let sessions = &state.sessions;
@@ -493,6 +503,10 @@ pub(super) fn dispatch_relay(
         let waiting = &state.waiting_transactions;
         let silence = &state.silence;
         let Some(fetch) = state.relay.next_fetch(now, |peer, slot| {
+            // A full pool would only throw the bodies away; they stay queued instead.
+            if !transaction_room && matches!(slot, RelaySlot::Transactions) {
+                return FetchReadiness::Deferred;
+            }
             relay_fetch_readiness(node, sessions, requests, waiting, silence, peer, slot)
         }) else {
             return;

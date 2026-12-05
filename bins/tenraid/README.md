@@ -154,6 +154,7 @@ latest samples. The sample age and collection duration are exposed in seconds.
 | --- | --- |
 | `tenrai_node_process_rss_bytes`, `tenrai_node_process_anonymous_rss_bytes`, `tenrai_node_process_anonymous_huge_pages_bytes` | Linux resident memory from `smaps_rollup` |
 | `tenrai_node_glibc_allocated_bytes`, `tenrai_node_glibc_arena_used_bytes`, `tenrai_node_glibc_mapped_bytes`, `tenrai_node_glibc_arena_free_bytes` | Allocator accounting from `mallinfo2` where available |
+| `tenrai_node_heap_trims_total`, `tenrai_node_heap_trim_seconds_total` | Heap trims with `heap_trim_above_mib` set, and the time they took |
 | `tenrai_node_rocksdb_memtable_bytes{column_family}`, `tenrai_node_rocksdb_table_reader_bytes{column_family}` | Memtables and estimated table-reader memory per column family |
 | `tenrai_node_rocksdb_block_cache_bytes`, `tenrai_node_decoded_state_cache_bytes` | Shared block-cache usage and the size charged to the decoded state cache |
 | `tenrai_node_state_history_floor`, `tenrai_node_state_release_cursor`, `tenrai_node_state_release_deferred_writes_total` | State retention and background expiry progress |

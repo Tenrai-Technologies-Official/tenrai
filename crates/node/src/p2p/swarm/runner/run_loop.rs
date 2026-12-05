@@ -372,6 +372,7 @@ pub(in crate::p2p::swarm) async fn run(
                 admit_waiting_transactions(&node, &mut state, &work);
                 dispatch::flush_greetings(&node, swarm, &mut state);
                 flush_work_announcements(swarm, &mut state);
+                dispatch::remind_of_lingering_transactions(&node, &mut state);
                 flush_transaction_announcements(swarm, &mut state);
                 bridges::tick(&node, swarm, &mut state, &work);
                 packages::tick(&node, &mut state, &work);

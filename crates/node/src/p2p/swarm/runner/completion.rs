@@ -683,13 +683,22 @@ pub(super) fn handle_completion(
                         return;
                     }
                     Err(HostError::Mempool(error)) => {
+                        use crate::chain::mempool::MempoolError;
                         // Only Duplicate proves that this body is already held and validated.
-                        if matches!(error, crate::chain::mempool::MempoolError::Duplicate) {
+                        if matches!(error, MempoolError::Duplicate) {
                             state.relay.mark_known(
                                 InventoryId::Transaction(expected_id),
                                 std::time::Instant::now(),
                             );
                         } else {
+                            if matches!(
+                                error,
+                                MempoolError::Full
+                                    | MempoolError::WireCapacity
+                                    | MempoolError::MassCapacity
+                            ) {
+                                state.relay.pool_full(std::time::Instant::now());
+                            }
                             // Policy and fit checks can precede witness authentication.
                             state.relay.fetch_failed(
                                 &RelayFetch::Transactions {

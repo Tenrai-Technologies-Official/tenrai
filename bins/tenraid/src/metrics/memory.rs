@@ -151,6 +151,22 @@ impl Sample {
                 glibc.arena_free_bytes,
             );
         }
+        let (trims, took) = process_memory::trims();
+        out.counter(
+            "tenrai_node_heap_trims_total",
+            "Times freed heap was given back to the system",
+            trims,
+        )
+        .family(
+            "tenrai_node_heap_trim_seconds_total",
+            Kind::Counter,
+            "Seconds spent giving freed heap back to the system",
+        )
+        .sample(
+            "tenrai_node_heap_trim_seconds_total",
+            &[],
+            took.as_secs_f64(),
+        );
     }
 }
 

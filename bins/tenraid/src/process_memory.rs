@@ -1,3 +1,8 @@
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
 #[derive(Default)]
 pub(crate) struct ProcessMemory {
     pub(crate) rss_bytes: Option<u64>,
@@ -17,6 +22,101 @@ pub(crate) fn sample() -> ProcessMemory {
     ProcessMemory {
         glibc: sample_glibc(),
         ..sample_resident_memory()
+    }
+}
+
+/// How often the kept heap is checked.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_EVERY: Duration = Duration::from_secs(60);
+
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Trims so far and the time they took.
+pub(crate) fn trims() -> (u64, Duration) {
+    (
+        TRIMS.load(Ordering::Relaxed),
+        Duration::from_nanos(TRIM_NANOS.load(Ordering::Relaxed)),
+    )
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn needs_trim(kept_free_bytes: u64, above: u64) -> bool {
+    kept_free_bytes > above
+}
+
+/// Freed heap that still holds resident pages. glibc keeps counting a trimmed chunk as free, so its
+/// own free count stays high after a trim and cannot tell whether trimming again would help.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn resident_free(anonymous_rss_bytes: u64, allocated_bytes: u64) -> u64 {
+    anonymous_rss_bytes.saturating_sub(allocated_bytes)
+}
+
+/// `RssAnon` from /proc/self/status, which is cheap to read, unlike smaps_rollup.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn parse_anonymous_rss(status: &str) -> Option<u64> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))?;
+    value
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+/// With `heap_trim_above_mib` set, gives freed heap back to the system once more than that of it
+/// stays resident, so the resident size follows the memory in use. Trimming costs latency while it
+/// runs, so it stays off unless chosen.
+pub(crate) fn start_trimming(above: Option<u64>) {
+    let Some(above) = above else {
+        return;
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = above;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let started = std::thread::Builder::new()
+            .name("heap-trim".into())
+            .spawn(move || {
+                let anonymous_rss = || {
+                    std::fs::read_to_string("/proc/self/status")
+                        .ok()
+                        .and_then(|status| parse_anonymous_rss(&status))
+                };
+                loop {
+                    std::thread::sleep(TRIM_EVERY);
+                    let (Some(rss), Some(heap)) = (anonymous_rss(), sample_glibc()) else {
+                        return;
+                    };
+                    let kept = resident_free(rss, heap.allocated_bytes);
+                    if !needs_trim(kept, above) {
+                        continue;
+                    }
+                    let began = std::time::Instant::now();
+                    if !glibc::trim() {
+                        return;
+                    }
+                    let took = began.elapsed();
+                    TRIMS.fetch_add(1, Ordering::Relaxed);
+                    TRIM_NANOS.fetch_add(
+                        u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                    tracing::debug!(
+                        kept,
+                        rss_before = rss,
+                        rss_after = anonymous_rss().unwrap_or(0),
+                        millis = took.as_millis(),
+                        "free heap given back to the system"
+                    );
+                }
+            });
+        if let Err(error) = started {
+            tracing::warn!(%error, "the heap is not trimmed");
+        }
     }
 }
 
@@ -97,6 +197,29 @@ mod glibc {
         }
         // SAFETY: the resolved glibc function has the signature above.
         Some(unsafe { mem::transmute::<*mut c_void, ReadMallinfo2>(symbol) })
+    }
+
+    type TrimHeap = unsafe extern "C" fn(usize) -> i32;
+
+    fn resolve_malloc_trim() -> Option<TrimHeap> {
+        // SAFETY: null is RTLD_DEFAULT and the name is NUL terminated.
+        let symbol = unsafe { dlsym(ptr::null_mut(), c"malloc_trim".as_ptr()) };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: the resolved glibc function has the signature above.
+        Some(unsafe { mem::transmute::<*mut c_void, TrimHeap>(symbol) })
+    }
+
+    /// Returns free memory at the top and inside every arena; false if glibc lacks the call.
+    pub(super) fn trim() -> bool {
+        static TRIM: OnceLock<Option<TrimHeap>> = OnceLock::new();
+        let Some(trim) = TRIM.get_or_init(resolve_malloc_trim).as_ref() else {
+            return false;
+        };
+        // SAFETY: a pad of zero keeps nothing beyond what the arenas still use.
+        unsafe { trim(0) };
+        true
     }
 
     pub(super) fn sample() -> Option<GlibcMemory> {

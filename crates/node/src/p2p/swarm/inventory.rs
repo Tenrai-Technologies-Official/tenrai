@@ -189,6 +189,15 @@ impl ObjectInventory {
         self.work.providers.announced_by(id, peer, now)
     }
 
+    pub(super) fn transaction_announced_by(
+        &mut self,
+        id: Hash384,
+        peer: PeerId,
+        now: Instant,
+    ) -> bool {
+        self.transactions.providers.announced_by(id, peer, now)
+    }
+
     /// How fast this node reaches `peer`, so that the closest of several providers is asked.
     pub(super) fn note_round_trip(&mut self, peer: PeerId, round_trip: Duration) {
         self.round_trips.insert(peer, round_trip);

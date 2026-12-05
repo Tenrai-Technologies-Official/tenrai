@@ -267,14 +267,29 @@ impl AvailabilityActor {
         self.enqueue_all(outbound)
     }
 
+    /// The context of one head never changes, so it is read again only for a new head. Reading
+    /// it waits for any cut install, and that wait used to hold the engine lock.
+    fn receipt_context(
+        &self,
+        finality: &FinalityActor,
+    ) -> Result<(FinalizedHead, AvailabilityOutcomeContext, ActiveCommittee), FinalityError> {
+        let current = finality.checked_head()?;
+        if let (Some(head), Some(context), Some(committee)) =
+            (self.head, self.context, self.committee.as_ref())
+            && head == current
+        {
+            return Ok((head, context, committee.clone()));
+        }
+        finality.with_engine_read(|engine| engine.availability_receipt_context())
+    }
+
     pub(super) fn reconcile(&mut self, finality: &FinalityActor) -> Result<(), FinalityError> {
         if !finality.is_active() {
             self.clear();
             return Ok(());
         }
 
-        let (head, context, committee) =
-            finality.with_engine_read(|engine| engine.availability_receipt_context())?;
+        let (head, context, committee) = self.receipt_context(finality)?;
         let round = finality.round();
         // Public sync can install a cut independently.
         // Reconcile the round before using its proposer or view.

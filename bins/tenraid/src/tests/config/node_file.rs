@@ -628,3 +628,23 @@ fn pruned_storage_needs_snapshot_packages() {
         assert_ne!(runtime.storage.mode, StorageMode::Pruned);
     }
 }
+
+#[test]
+fn heap_trimming_is_off_unless_the_node_file_sets_a_threshold() {
+    let resolved = |value| {
+        let file: ConfigFile =
+            serde_json::from_value(serde_json::json!({ "heap_trim_above_mib": value })).unwrap();
+        resolve_args(file, RunArgs::default())
+    };
+    let missing = resolve_args(ConfigFile::default(), RunArgs::default()).unwrap();
+    assert_eq!(missing.heap_trim_above, None);
+    assert_eq!(
+        resolved(serde_json::Value::Null).unwrap().heap_trim_above,
+        None
+    );
+    assert_eq!(
+        resolved(serde_json::json!(1024)).unwrap().heap_trim_above,
+        Some(1 << 30)
+    );
+    assert!(resolved(serde_json::json!(63)).is_err());
+}

@@ -24,6 +24,7 @@ use thiserror::Error;
 mod admission;
 pub use admission::*;
 mod evictions;
+mod lingering;
 mod slots;
 use slots::{SlotState, Tier, tier};
 pub(crate) use slots::{TemplateSlot, TemplateSlotContext};

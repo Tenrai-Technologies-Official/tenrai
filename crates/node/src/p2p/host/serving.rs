@@ -512,6 +512,20 @@ impl NodeHost {
         })
     }
 
+    /// Pooled transactions waiting for `held_for` or longer, as the mempool picks them.
+    pub(crate) fn try_lingering_transaction_ids(
+        &self,
+        held_for: std::time::Duration,
+        limit: usize,
+        round: usize,
+    ) -> Result<Vec<Hash384>, HostError> {
+        self.try_read(|engine| {
+            engine
+                .mempool()
+                .lingering_transaction_ids(held_for, limit, round)
+        })
+    }
+
     /// Checks live work inventory without disk reads on the swarm reactor.
     pub(crate) fn try_has_work(&self, ids: &[Hash384]) -> Result<Vec<bool>, HostError> {
         Ok(ids.iter().map(|id| self.served.holds_work(id)).collect())

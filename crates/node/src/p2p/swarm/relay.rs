@@ -11,6 +11,7 @@ use super::super::wire::{MAX_LIVE_WORK_IDS, MAX_TRANSACTION_FETCH_IDS};
 
 mod fetch;
 use fetch::*;
+mod reminders;
 
 const MAX_QUEUED_WORK: usize = 1_024;
 const MAX_QUEUED_TRANSACTIONS: usize = 8_192;
@@ -126,6 +127,11 @@ pub(super) struct RelayState {
     local_transactions_evicted: u64,
     transaction_fetches_evicted: u64,
     scan: TransactionScan,
+    /// When peers last heard again of the transactions that stay pooled here.
+    last_transaction_reminder: Instant,
+    transaction_reminder_round: usize,
+    /// Relayed transactions are not fetched before this, after the local pool turned one away.
+    transaction_room_at: Option<Instant>,
 }
 
 /// The transaction relay backlog, for the logs.
@@ -174,6 +180,9 @@ impl RelayState {
             local_transactions_evicted: 0,
             transaction_fetches_evicted: 0,
             scan: TransactionScan::default(),
+            last_transaction_reminder: Instant::now(),
+            transaction_reminder_round: 0,
+            transaction_room_at: None,
         }
     }
 

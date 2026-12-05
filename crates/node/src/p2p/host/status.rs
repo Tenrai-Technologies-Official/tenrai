@@ -80,14 +80,11 @@ impl NodeHost {
         expected_consensus_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
         fee_reserves: &[OutPoint],
     ) -> Result<crate::chain::heartbeat_snapshot::ValidatorHeartbeatSnapshot, HostError> {
-        self.read(|engine| {
-            engine.chain().validator_heartbeat_snapshot(
-                validator_id,
-                expected_consensus_key,
-                fee_reserves,
-            )
-        })?
-        .map_err(HostError::from)
+        // Only finalized state: it may wait for a cut install, but not with the engine locked.
+        self.require_healthy_engine()?;
+        self.chain
+            .validator_heartbeat_snapshot(validator_id, expected_consensus_key, fee_reserves)
+            .map_err(HostError::from)
     }
 
     /// Whether a held double-signature proof would still slash its validator.

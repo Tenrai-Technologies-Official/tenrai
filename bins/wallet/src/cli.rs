@@ -82,7 +82,7 @@ pub(crate) struct Submit {
     /// minimum, normal, priority or a total fee in TRAI
     #[arg(long, default_value = "normal")]
     pub(crate) fee: String,
-    /// Export the signed transaction without broadcasting; inputs remain reserved until certified closure
+    /// Show the transaction and its fee without submitting; no signed bytes leave the wallet and nothing is reserved
     #[arg(long)]
     pub(crate) dry_run: bool,
     /// Wait until the transaction is final or has failed

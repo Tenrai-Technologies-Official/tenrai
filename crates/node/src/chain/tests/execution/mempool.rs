@@ -9,6 +9,8 @@ use tenrai_traidag::{
 
 #[path = "mempool/expiry.rs"]
 mod expiry;
+#[path = "mempool/lingering.rs"]
+mod lingering;
 #[path = "mempool/parking.rs"]
 mod parking;
 #[path = "mempool/slots.rs"]

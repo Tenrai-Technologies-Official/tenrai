@@ -457,7 +457,7 @@ impl FinalityActor {
         Ok(true)
     }
 
-    fn checked_head(&self) -> Result<FinalizedHead, FinalityError> {
+    pub(super) fn checked_head(&self) -> Result<FinalizedHead, FinalityError> {
         if self.engine.is_poisoned() {
             return Err(FinalityError::LockPoisoned);
         }

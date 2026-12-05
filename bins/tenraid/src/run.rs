@@ -91,6 +91,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
     let (file, source) = config::load(args.config.as_deref(), &chain.data_dir)?;
     let mut runtime = config::resolve(file, &args, &log, chain.network)?;
     init_logging(&runtime.log)?;
+    crate::process_memory::start_trimming(runtime.heap_trim_above);
     if let Some(path) = created {
         info!("created {} with the default settings", path.display());
     } else if let Some(path) = source {

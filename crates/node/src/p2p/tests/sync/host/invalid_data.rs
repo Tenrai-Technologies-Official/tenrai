@@ -601,7 +601,19 @@ fn check_received_cut_voted_work_retirement(sync_owner: Option<u64>) {
     TraiDagStore::before_voted_work_sync_for_test(move || {
         reached.set(true);
         assert!(shared.try_write().is_ok());
-        assert_eq!(chain.try_finalized_head().unwrap(), desired);
+        // Another worker may hold the install lock for a moment; retirement itself must not.
+        let head = (0..200)
+            .find_map(|_| match chain.try_finalized_head() {
+                Err(crate::chain::bootstrap::ChainStoreError::FinalizedState(
+                    tenrai_traidag_storage::FinalizedStateStoreError::Busy,
+                )) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+                other => Some(other),
+            })
+            .expect("the install lock is free while voted work is retired");
+        assert_eq!(head.unwrap(), desired);
         assert!(
             chain
                 .store()
