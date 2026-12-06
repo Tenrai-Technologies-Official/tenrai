@@ -198,12 +198,9 @@ impl TraiDagStore {
         key: &[u8],
         value: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
-        if masked_values::is_consensus_state_node(key, value) {
-            values.frame_state_node(key, value)
-        } else {
-            values.frame_value(schema::CF_STATE_NODE, key, value)
-        }
-        .map_err(StoreError::from)
+        values
+            .frame_state_node(key, value)
+            .map_err(StoreError::from)
     }
 
     #[cfg(test)]

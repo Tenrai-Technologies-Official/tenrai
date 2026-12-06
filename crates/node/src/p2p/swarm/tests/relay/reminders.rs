@@ -65,3 +65,45 @@ fn a_full_pool_pauses_transaction_fetches_for_a_moment() {
     assert!(!relay.has_transaction_room(now + FULL_POOL_PAUSE / 2));
     assert!(relay.has_transaction_room(now + FULL_POOL_PAUSE));
 }
+
+#[test]
+fn a_transaction_the_pool_displaced_is_fetched_again_when_a_peer_offers_it() {
+    let now = Instant::now();
+    let peer = PeerId::random();
+    let id = transaction(92);
+    let object = InventoryId::Transaction(id);
+    let mut relay = RelayState::new();
+    relay.transaction_pooled(id, now);
+    assert_eq!(relay.take_local_transactions(8), [id]);
+    relay.observe_remote(peer, object, now);
+    assert!(
+        !relay.queued.contains(&object),
+        "a held transaction is not fetched"
+    );
+
+    relay.transaction_displaced(id, now);
+    relay.observe_remote(peer, object, now);
+    assert!(relay.queued.contains(&object));
+}
+
+#[test]
+fn a_late_notice_of_pooling_does_not_undo_a_displacement() {
+    let now = Instant::now();
+    let peer = PeerId::random();
+    let id = transaction(93);
+    let object = InventoryId::Transaction(id);
+    let mut relay = RelayState::new();
+    relay.transaction_displaced(id, now);
+    relay.transaction_pooled(id, now);
+    assert!(relay.take_local_transactions(8).is_empty());
+    relay.observe_remote(peer, object, now);
+    assert!(relay.queued.contains(&object));
+
+    let later = now + DISPLACED_GRACE;
+    relay.transaction_pooled(id, later);
+    assert_eq!(relay.take_local_transactions(8), [id]);
+    assert!(
+        !relay.queued.contains(&object),
+        "taken again, it counts as held"
+    );
+}

@@ -112,6 +112,36 @@ fn a_proposal_wait_goes_on_for_its_grace_once_per_height() {
 }
 
 #[test]
+fn a_grace_that_ran_out_counts_once() {
+    let mut pacemaker = paced([2_500, 2_500, 1_250, 1_250]);
+    assert!(pacemaker.follow_height(7));
+    assert!(!pacemaker.grace_ran_out(), "no grace ran yet");
+    assert!(pacemaker.grace_left());
+    assert!(pacemaker.extend_proposal_wait().is_some());
+    assert!(!pacemaker.grace_left());
+    assert!(pacemaker.grace_ran_out());
+    assert!(!pacemaker.grace_ran_out(), "counted once");
+
+    assert!(pacemaker.extend_proposal_wait().is_none());
+    pacemaker.enter_view(1);
+    assert!(!pacemaker.grace_ran_out(), "a new view waits as usual");
+
+    assert!(pacemaker.follow_height(8));
+    assert!(pacemaker.extend_proposal_wait().is_some());
+    pacemaker.phase = PacemakerPhase::Prevote;
+    assert!(
+        !pacemaker.grace_ran_out(),
+        "the proposal came within the grace"
+    );
+    pacemaker.phase = PacemakerPhase::Proposal;
+    pacemaker.rearm_current_phase();
+    assert!(
+        !pacemaker.grace_ran_out(),
+        "a wait started over is no grace"
+    );
+}
+
+#[test]
 fn the_grace_is_a_fifth_of_a_cut_interval() {
     let rules = crate::chain::engine::tests::manifest().build().unwrap().0;
     let config = FinalityConfig::for_rules(rules).unwrap();

@@ -10,6 +10,7 @@ mod routes;
 mod signing;
 mod socket;
 mod spends;
+mod stop;
 mod unbonding;
 mod validator_positions;
 mod watch;

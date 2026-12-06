@@ -436,6 +436,9 @@ pub(in crate::rocks) struct StateNodeScanReader<'a> {
 
 impl StateNodeScanReader<'_> {
     fn read_bounded_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, FinalizedStateStoreError> {
+        if self.store.walks_stopped() {
+            return Err(FinalizedStateStoreError::Stopping);
+        }
         if let Some(cached) = self.store.nodes().get(id) {
             return Ok(Some(cached.as_ref().clone()));
         }
@@ -475,3 +478,7 @@ impl OrderedIndexNodeReader for StateNodeReader<'_> {
             .map_err(|error| OrderedIndexError::Reader(error.to_string()))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/state/scan_reader.rs"]
+mod tests;

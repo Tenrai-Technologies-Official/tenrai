@@ -139,6 +139,8 @@ pub enum FinalizedStateStoreError {
     Tsp2State(String),
     #[error("finalized-state access is busy")]
     Busy,
+    #[error("the node stops, and a walk of a whole state ends with it")]
+    Stopping,
     #[error("finalized-state access lock was poisoned")]
     LockPoisoned,
     #[error("the install lock belongs to another store")]

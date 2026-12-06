@@ -1,6 +1,6 @@
 use super::{
-    NoCommittees, PREFIX_RUNS, PrefixCache, PrefixReader, PrefixSource, anchor_views,
-    historical_states,
+    NoCommittees, PREFIX_RUNS, PrefixCache, PrefixReader, PrefixSource, Slot, anchor_views,
+    historical_states, slot_for, workers_for,
 };
 use crate::chain::bootstrap::ChainStore;
 use crate::chain::engine::tests::{
@@ -518,6 +518,17 @@ fn the_prefix_of_a_voted_cut_leaves_the_one_of_the_finalized_head() {
     let voted = FinalizedHead::from_candidate(first.candidate());
     let later_view = FinalizedHead::from_candidate(second.candidate());
     let cache = PrefixCache::default();
+    assert_eq!(
+        slot_for(
+            &[Slot::Running(finalized), Slot::Running(voted)],
+            later_view
+        ),
+        None
+    );
+    assert_eq!(
+        slot_for(&[Slot::Empty, Slot::Running(voted)], later_view),
+        Some(0)
+    );
     let source_of = |node: &CutEngine, head| {
         let run = node.prefix_run().unwrap();
         cache.get_or_run(head, || run.execute()).unwrap().1
@@ -626,4 +637,12 @@ fn a_run_that_panics_lets_the_waiting_build_run_it() {
     assert_eq!(prefix.predecessor().head(), head);
     drop(node);
     let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn prefix_preparation_uses_one_worker_per_core_within_its_bounds() {
+    assert_eq!(workers_for(1), 4);
+    assert_eq!(workers_for(6), 6);
+    assert_eq!(workers_for(8), 8);
+    assert_eq!(workers_for(64), 16);
 }

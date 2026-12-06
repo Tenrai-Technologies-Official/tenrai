@@ -1,4 +1,4 @@
-use super::{StoreError, TraiDagStore, schema};
+use super::{DecodedStateCache, StateNodeReads, StoreError, TraiDagStore, schema};
 use rocksdb::properties;
 
 #[derive(Clone, Debug)]
@@ -8,6 +8,9 @@ pub struct StorageMemory {
     pub block_cache_pinned_bytes: Option<u64>,
     pub block_cache_capacity_bytes: Option<u64>,
     pub decoded_state_cache_bytes: Option<u64>,
+    /// The decoded state cache's parts, unless a reader held it while the sample was taken.
+    pub decoded_state_cache: Option<DecodedStateCache>,
+    pub decoded_state_reads: StateNodeReads,
     pub running_flushes: Option<u64>,
     pub running_compactions: Option<u64>,
     pub state_release: StateReleaseMemory,
@@ -61,6 +64,8 @@ impl TraiDagStore {
             block_cache_pinned_bytes: property(properties::BLOCK_CACHE_PINNED_USAGE)?,
             block_cache_capacity_bytes: property(properties::BLOCK_CACHE_CAPACITY)?,
             decoded_state_cache_bytes: self.nodes().try_cached_bytes().map(|bytes| bytes as u64),
+            decoded_state_cache: self.nodes().try_state(),
+            decoded_state_reads: self.nodes().reads(),
             running_flushes: property(properties::NUM_RUNNING_FLUSHES)?,
             running_compactions: property(properties::NUM_RUNNING_COMPACTIONS)?,
             state_release: self.sample_state_release()?,

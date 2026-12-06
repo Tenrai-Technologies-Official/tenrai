@@ -77,6 +77,8 @@ async fn a_development_node_serves_metrics_that_follow_its_cuts() {
         "tenrai_node_cut_step_seconds_count{step=\"build\"} 3",
         "tenrai_node_cut_step_seconds_count{step=\"install\"} 3",
         "tenrai_node_cut_step_seconds_count{step=\"replay\"} 0",
+        "tenrai_node_proposal_graces_total{end=\"given\"} 0",
+        "tenrai_node_proposal_graces_total{end=\"in_vain\"} 0",
         "tenrai_node_submissions_total{kind=\"block\",result=\"accepted\"} 0",
         "tenrai_node_mempool_transactions 0",
     ] {

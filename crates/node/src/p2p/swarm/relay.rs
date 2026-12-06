@@ -21,6 +21,9 @@ const MAX_WORK_FETCH_IDS: usize = MAX_LIVE_WORK_IDS;
 const MAX_WORK_BATCH_SCAN: usize = 128;
 const MAX_LOCAL_WORK_ANNOUNCEMENTS: usize = 1_024;
 const MAX_LOCAL_TRANSACTION_ANNOUNCEMENTS: usize = 8_192;
+/// Ignore late admission notices for recently evicted transactions.
+const DISPLACED_GRACE: Duration = Duration::from_secs(30);
+const MAX_DISPLACED_TRANSACTIONS: usize = 16_384;
 /// Pending blocks a peer that connected hears of, at most.
 const MAX_GREETING_WORK: usize = 4_096;
 /// How often peers hear again of the blocks this node still holds unregistered.
@@ -132,6 +135,8 @@ pub(super) struct RelayState {
     transaction_reminder_round: usize,
     /// Relayed transactions are not fetched before this, after the local pool turned one away.
     transaction_room_at: Option<Instant>,
+    /// Transactions the local pool displaced lately, and when.
+    displaced_transactions: HashMap<Hash384, Instant>,
 }
 
 /// The transaction relay backlog, for the logs.
@@ -183,6 +188,7 @@ impl RelayState {
             last_transaction_reminder: Instant::now(),
             transaction_reminder_round: 0,
             transaction_room_at: None,
+            displaced_transactions: HashMap::new(),
         }
     }
 
@@ -305,6 +311,32 @@ impl RelayState {
             restored += 1;
         }
         restored
+    }
+
+    /// Clear relay state for a transaction evicted from the local pool.
+    pub(super) fn transaction_displaced(&mut self, id: Hash384, now: Instant) {
+        self.inventory
+            .mark_missing(InventoryId::Transaction(id), now);
+        if self.displaced_transactions.len() >= MAX_DISPLACED_TRANSACTIONS {
+            self.displaced_transactions
+                .retain(|_, at| now.saturating_duration_since(*at) < DISPLACED_GRACE);
+        }
+        if self.displaced_transactions.len() < MAX_DISPLACED_TRANSACTIONS {
+            self.displaced_transactions.insert(id, now);
+        }
+    }
+
+    /// Announce admitted transactions unless a recent eviction supersedes the notice.
+    pub(super) fn transaction_pooled(&mut self, id: Hash384, now: Instant) {
+        let displaced = self
+            .displaced_transactions
+            .get(&id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < DISPLACED_GRACE);
+        if displaced {
+            return;
+        }
+        self.mark_known(InventoryId::Transaction(id), now);
+        self.queue_local_transaction(id);
     }
 
     /// Records a locally accepted object and stops any outstanding retry work.

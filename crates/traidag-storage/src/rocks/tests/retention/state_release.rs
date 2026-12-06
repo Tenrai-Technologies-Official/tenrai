@@ -153,7 +153,7 @@ impl Chain {
         }
         assert!(self.complete(height), "the head lost a node at {height}");
         assert!(
-            self.store().state_history.take_prechecked().is_none(),
+            !self.store().state_history.holds_prechecked(),
             "the install took its check"
         );
     }
@@ -192,7 +192,11 @@ impl Chain {
         if self.precheck {
             assert!(
                 self.store()
-                    .precheck_install_state(self.head.as_bytes(), &state.encode(), &writes)
+                    .precheck_install_state(
+                        self.head.as_bytes(),
+                        &state.encode(),
+                        writes.as_slice().into(),
+                    )
                     .unwrap()
             );
         }
@@ -328,10 +332,10 @@ fn a_check_ahead_of_every_install_leaves_the_same_states_and_releases() {
     assert!(
         !checked
             .store()
-            .precheck_install_state(&[0; 8], &[0; 8], &[])
+            .precheck_install_state(&[0; 8], &[0; 8], Vec::new().into())
             .unwrap()
     );
-    assert!(checked.store().state_history.take_prechecked().is_none());
+    assert!(!checked.store().state_history.holds_prechecked());
     drop(chains);
     for path in paths {
         remove_test_directory(path);
@@ -738,3 +742,6 @@ mod key_registry;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "state_release/heap_replay.rs"]
 mod heap_replay;
+
+#[path = "state_release/precheck_wait.rs"]
+mod precheck_wait;

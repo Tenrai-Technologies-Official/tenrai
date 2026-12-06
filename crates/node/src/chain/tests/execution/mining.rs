@@ -8,6 +8,10 @@ use tenrai_traidag::{
 };
 
 fn pooled_payment(node: &CutEngine) -> WireTransaction {
+    payment_spending(node, 0x35)
+}
+
+fn payment_spending(node: &CutEngine, input: u8) -> WireTransaction {
     let rules = node.chain().rules().genesis().execution_rules();
     let body = TransactionBody::new(
         rules.protocol_version(),
@@ -17,7 +21,7 @@ fn pooled_payment(node: &CutEngine) -> WireTransaction {
         0,
         MAX_TRANSACTION_VALIDITY_CUTS,
         vec![OutPoint {
-            transaction_id: Hash384([0x35; 48]),
+            transaction_id: Hash384([input; 48]),
             output_index: 0,
         }],
         vec![TxOutput {
@@ -34,6 +38,50 @@ fn pooled_payment(node: &CutEngine) -> WireTransaction {
         rules.ledger().transaction_limits(),
     )
     .unwrap()
+}
+
+#[test]
+fn a_transaction_a_better_paying_one_displaces_is_reported_once() {
+    let path = directory("displaced-transaction-report");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    node.mempool_mut().limit_entries_for_test(1);
+    let rules = node.chain().rules().genesis().execution_rules();
+    let [(low_payment, low_mass), (high_payment, high_mass)] = [0x35, 0x36].map(|input| {
+        let payment = payment_spending(&node, input);
+        let mass = rules.ledger().mass_rules().mass(&payment).unwrap();
+        (payment, mass)
+    });
+    let (low_length, high_length) = (
+        low_payment.canonical_bytes().len(),
+        high_payment.canonical_bytes().len(),
+    );
+    let low = node
+        .accept_admitted_transaction(
+            low_payment,
+            low_length,
+            low_mass,
+            MempoolFee::new(1, low_mass),
+            false,
+        )
+        .unwrap();
+    assert!(node.take_displaced_transactions().is_empty());
+
+    let high = node
+        .accept_admitted_transaction(
+            high_payment,
+            high_length,
+            high_mass,
+            MempoolFee::new(10, high_mass),
+            false,
+        )
+        .unwrap();
+    assert_eq!(node.take_displaced_transactions(), vec![low]);
+    assert!(node.take_displaced_transactions().is_empty());
+    assert!(node.mempool().get(low).is_none());
+    assert!(node.mempool().get(high).is_some());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]

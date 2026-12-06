@@ -226,6 +226,8 @@ pub struct CutEngine {
     pub(super) availability_queue: AvailabilityQueue,
     pub(super) mempool: Mempool,
     pub(super) transaction_status: TransactionStatusTracker,
+    /// Pending eviction notices for the host.
+    pub(super) displaced_transactions: Vec<Hash384>,
     pub(super) transaction_status_subscriptions: TransactionStatusSubscriptions,
     pub(super) seats: Vec<CommitteeSeat>,
     pub(super) events: broadcast::Sender<NodeEvent>,

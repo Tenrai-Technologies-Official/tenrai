@@ -7,19 +7,43 @@ use tenrai_traidag::{
 };
 
 const BUCKETS: usize = 10;
-const TRANSACTIONS: usize = 10;
+
+struct Workload {
+    per_bucket: usize,
+    transactions: usize,
+    parents: usize,
+    overlap: usize,
+}
+
+impl Workload {
+    fn from_env() -> Self {
+        let per_bucket = count("TENRAI_STORAGE_PHYSICAL_WORKS", 4_096, 256, 16_384);
+        assert!(per_bucket.is_multiple_of(256));
+        Self {
+            per_bucket,
+            transactions: count("TENRAI_STORAGE_PHYSICAL_TRANSACTIONS", 10, 0, 10),
+            parents: count("TENRAI_STORAGE_PHYSICAL_PARENTS", 0, 0, 8),
+            overlap: count(
+                "TENRAI_STORAGE_PHYSICAL_BUCKET_OVERLAP",
+                0,
+                0,
+                per_bucket / 4,
+            ),
+        }
+    }
+}
 
 fn rules() -> RuleSchedule {
     super::super::epoch_snapshot_tests::profile().into()
 }
 
-fn work(index: u64, height: u64) -> RetainedWork {
+fn work(index: u64, height: u64, workload: &Workload) -> RetainedWork {
     let schedule = rules();
     let execution = schedule.at(height).execution_rules();
     let limits = execution.work_body().transaction_limits;
-    let transactions = (0..TRANSACTIONS)
+    let transactions = (0..workload.transactions)
         .map(|ordinal| {
-            let transaction = index * TRANSACTIONS as u64 + ordinal as u64;
+            let transaction = index * workload.transactions as u64 + ordinal as u64;
             let body = TransactionBody::new(
                 execution.protocol_version(),
                 execution.chain_id(),
@@ -53,8 +77,12 @@ fn work(index: u64, height: u64) -> RetainedWork {
             WireTransaction::new(body, vec![Witness::referenced(signature)], limits).unwrap()
         })
         .collect();
+    let mut parents: Vec<_> = (0..workload.parents)
+        .map(|ordinal| id(13, index * workload.parents as u64 + ordinal as u64))
+        .collect();
+    parents.sort_unstable();
     let body = WorkBody::new(
-        ParentSet::new(Vec::new()).unwrap(),
+        ParentSet::new(parents).unwrap(),
         transactions,
         execution.work_body(),
     )
@@ -76,13 +104,20 @@ fn work(index: u64, height: u64) -> RetainedWork {
     RetainedWork::new(&header, &body, height, schedule).unwrap()
 }
 
-fn ingest(store: &TraiDagStore, path: &Path, bucket: usize, per_bucket: usize) -> Vec<Hash384> {
-    let mut ids = Vec::with_capacity(per_bucket);
+fn ingest(
+    store: &TraiDagStore,
+    path: &Path,
+    workload: &Workload,
+    bucket: usize,
+    ordinals: std::ops::Range<usize>,
+    ids: &mut Vec<Hash384>,
+) {
+    assert_eq!(ids.len(), ordinals.start);
     let mut batch = WriteBatch::default();
-    for ordinal in 0..per_bucket {
-        let index = (bucket * per_bucket + ordinal) as u64;
+    for (batch_index, ordinal) in ordinals.enumerate() {
+        let index = (bucket * workload.per_bucket + ordinal) as u64;
         let height = index / 256 + 1;
-        let work = work(index, height);
+        let work = work(index, height, workload);
         if index == 0 {
             let (_, body, _) =
                 RetainedWork::decode(work.block_id(), work.header(), work.body(), rules()).unwrap();
@@ -94,16 +129,18 @@ fn ingest(store: &TraiDagStore, path: &Path, bucket: usize, per_bucket: usize) -
                 "work.compact-projection-bytes",
                 compact.encode().len(),
             );
-            metadata(
-                path,
-                "work.transaction-body-bytes",
-                body.transactions()[0].body().canonical_bytes().len(),
-            );
-            metadata(
-                path,
-                "work.transaction-wire-bytes",
-                body.transactions()[0].canonical_bytes().len(),
-            );
+            if let Some(transaction) = body.transactions().first() {
+                metadata(
+                    path,
+                    "work.transaction-body-bytes",
+                    transaction.body().canonical_bytes().len(),
+                );
+                metadata(
+                    path,
+                    "work.transaction-wire-bytes",
+                    transaction.canonical_bytes().len(),
+                );
+            }
         }
         for (column, bytes) in [
             (schema::CF_WORK_HEADER, work.header()),
@@ -117,14 +154,13 @@ fn ingest(store: &TraiDagStore, path: &Path, bucket: usize, per_bucket: usize) -
             .stage_work_execution_index(&mut batch, height, &[work.block_id()])
             .unwrap();
         ids.push(work.block_id());
-        if (ordinal + 1) % 64 == 0 {
+        if (batch_index + 1) % 64 == 0 {
             store.write_sync(std::mem::take(&mut batch)).unwrap();
         }
     }
     if !batch.is_empty() {
         store.write_sync(batch).unwrap();
     }
-    ids
 }
 
 #[test]
@@ -136,13 +172,29 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
         "Pruned" => (2, 2),
         _ => panic!("Full or Pruned only"),
     };
-    let per_bucket = count("TENRAI_STORAGE_PHYSICAL_WORKS", 4_096, 256, 16_384);
-    assert!(per_bucket.is_multiple_of(256));
+    let workload = Workload::from_env();
+    let per_bucket = workload.per_bucket;
+    let pruned_blob_gc =
+        mode == "Pruned" && std::env::var_os("TENRAI_STORAGE_PHYSICAL_BASELINE").is_none();
     let path = directory("physical-work-history");
     metadata(&path, "mode", &mode);
     metadata(&path, "buckets", BUCKETS);
     metadata(&path, "works-per-bucket", per_bucket);
-    metadata(&path, "transactions-per-work", TRANSACTIONS);
+    metadata(&path, "transactions-per-work", workload.transactions);
+    metadata(&path, "parents-per-work", workload.parents);
+    metadata(&path, "next-bucket-works-per-flush", workload.overlap);
+    metadata(&path, "pruned-body-blob-gc", pruned_blob_gc);
+    for name in [
+        "TENRAI_WORK_BODY_BLOB_GC_FORCE_PERCENT",
+        "TENRAI_WORK_BODY_BLOB_GC_AGE_PERCENT",
+        "TENRAI_COMPACT_WORK_MIN_BLOB_BYTES",
+    ] {
+        metadata(
+            &path,
+            name,
+            std::env::var(name).unwrap_or_else(|_| "default".to_owned()),
+        );
+    }
     metadata(&path, "cryptographic-signatures-validated", false);
     metadata(&path, "snapshot-provider-gating-exercised", false);
     metadata(
@@ -153,13 +205,42 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
     metadata(
         &path,
         "flush-policy",
-        "flush-only at completed buckets; no manual compaction or tuning override",
+        "flush per bucket; automatic compaction",
     );
-    let store = open(&path);
-    let mut buckets = Vec::with_capacity(BUCKETS);
+    let open_work_store = || {
+        let store = open(&path);
+        if pruned_blob_gc {
+            store.enable_pruned_work_body_blob_gc().unwrap();
+        }
+        store
+    };
+    let store = open_work_store();
+    let mut buckets: Vec<_> = (0..BUCKETS)
+        .map(|_| Vec::with_capacity(per_bucket))
+        .collect();
+    let mut active = Duration::ZERO;
     report::sample(&store, &path, "empty");
     for bucket in 0..BUCKETS {
-        buckets.push(ingest(&store, &path, bucket, per_bucket));
+        let started = Instant::now();
+        let already_written = buckets[bucket].len();
+        ingest(
+            &store,
+            &path,
+            &workload,
+            bucket,
+            already_written..per_bucket,
+            &mut buckets[bucket],
+        );
+        if workload.overlap != 0 && bucket + 1 < BUCKETS {
+            ingest(
+                &store,
+                &path,
+                &workload,
+                bucket + 1,
+                0..workload.overlap,
+                &mut buckets[bucket + 1],
+            );
+        }
         if bucket >= raw_buckets {
             let old = bucket - raw_buckets;
             for chunk in buckets[old].chunks(128) {
@@ -190,8 +271,16 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
                 store.write_sync(batch).unwrap();
             }
         }
+        let elapsed = started.elapsed();
+        active += elapsed;
+        metadata(
+            &path,
+            &format!("bucket-{bucket}.work-micros"),
+            elapsed.as_micros(),
+        );
         settle(&store, &path, &format!("bucket-{bucket}"));
     }
+    metadata(&path, "work-micros", active.as_micros());
     for (bucket, ids) in buckets.iter().enumerate() {
         let raw = bucket >= BUCKETS - raw_buckets;
         let compact = !raw && bucket >= BUCKETS - query_buckets;
@@ -208,7 +297,7 @@ fn rolling_raw_compact_retirement_reports_physical_files_without_forced_compacti
         report::logical_column(&store, &path, column, "rolling-final");
     }
     drop(store);
-    let reopened = open(&path);
+    let reopened = open_work_store();
     settle(&reopened, &path, "cold-reopen");
     let newest = buckets.last().unwrap()[0];
     assert!(reopened.retained_work(rules(), newest).unwrap().is_some());

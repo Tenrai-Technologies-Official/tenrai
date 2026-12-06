@@ -116,3 +116,59 @@ fn an_epoch_end_a_restart_passed_by_is_due_until_its_package_is_written() {
         missed_package_end(&restored, &directory("missed-package-restored-root"), end).is_none()
     );
 }
+
+#[test]
+fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_restart() {
+    use crate::chain::engine::{CutEngine, tests::seats};
+    use crate::chain::snapshot_bridge_tests::{DAY_CUTS, grow, short_day_manifest};
+
+    let manifest = short_day_manifest();
+    let path = directory("stopped-package");
+    let root = directory("stopped-package-packages");
+    let mut engine = CutEngine::new(ChainStore::open(&path, &manifest).unwrap(), seats()).unwrap();
+    grow(&mut engine, DAY_CUTS + 3);
+    let chain = engine.chain().clone();
+    let end =
+        crate::chain::snapshot_bridges::newest_bridge_target(chain.rules(), DAY_CUTS + 3).unwrap();
+    let due = missed_package_end(&chain, &root, end).expect("the package of the end is due");
+    let nothing_staged = |root: &Path| fs::symlink_metadata(staging_root(root).unwrap()).is_err();
+
+    // The node stops while the export walks the maps of the state.
+    let stopping = chain.clone();
+    chain
+        .store()
+        .pause_package_after_view_for_test(Box::new(move || stopping.stop_whole_state_walks()));
+    let error = export_snapshot_package(&chain, due, &root).unwrap_err();
+    assert!(error.to_string().contains("the node stops"), "{error}");
+    assert!(
+        !package_written(&root, end),
+        "nothing unfinished is published"
+    );
+    assert!(
+        nothing_staged(&root),
+        "the staged part of the package is gone"
+    );
+    // An export that starts while the node stops ends before it writes anything.
+    let error = export_snapshot_package(&chain, due, &root).unwrap_err();
+    assert!(error.to_string().contains("the node stops"), "{error}");
+    assert!(!package_written(&root, end) && nothing_staged(&root));
+    // Cuts are still installed while the walks stay stopped.
+    grow(&mut engine, DAY_CUTS + 5);
+
+    // After the restart the package is due again and written whole.
+    drop((engine, chain));
+    let chain = ChainStore::open(&path, &manifest).unwrap();
+    let due = missed_package_end(&chain, &root, end).expect("the package is due again");
+    let written = export_snapshot_package(&chain, due, &root)
+        .unwrap()
+        .expect("the package is written");
+    BootstrapBundlePackage::open(
+        &written,
+        chain.genesis(),
+        chain.rules(),
+        bootstrap_package_limits().unwrap(),
+    )
+    .unwrap();
+    assert!(package_written(&root, end) && nothing_staged(&root));
+    assert!(missed_package_end(&chain, &root, end).is_none());
+}

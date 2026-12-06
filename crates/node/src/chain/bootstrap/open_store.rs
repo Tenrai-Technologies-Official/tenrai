@@ -204,6 +204,29 @@ impl ChainStore {
         &self.store
     }
 
+    /// Cancel snapshot exports and full-state scans.
+    pub fn stop_whole_state_walks(&self) {
+        self.store.stop_whole_state_walks();
+    }
+
+    /// Warm the decoded cache for the current UTXO, block status and key tries.
+    pub fn preload_shallow_trie(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<tenrai_traidag_storage::ShallowPreload, ChainStoreError> {
+        use tenrai_traidag::patricia::maps::{BLOCK_STATUS_MAP, KEY_REGISTRY_MAP, UTXO_MAP};
+        let state = self
+            .store
+            .finalized_state(self.genesis, self.rules)?
+            .state();
+        let roots = [
+            (UTXO_MAP, state.utxo().root()),
+            (BLOCK_STATUS_MAP, state.block_status_root()),
+            (KEY_REGISTRY_MAP, state.key_registry_root()),
+        ];
+        Ok(self.store.preload_shallow_trie(&roots, stop))
+    }
+
     pub fn sample_memory(
         &self,
         include_table_readers: bool,

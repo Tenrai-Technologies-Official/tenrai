@@ -83,6 +83,8 @@ pub struct NodeHost {
     work: broadcast::Sender<RawWorkPayload>,
     cuts: broadcast::Sender<CutAnnouncement>,
     transactions: broadcast::Sender<Hash384>,
+    /// Transactions the local pool gave up for better paying ones.
+    displaced_transactions: broadcast::Sender<Hash384>,
     wanted_work: broadcast::Sender<WantedWork>,
     swarm_peer: Arc<std::sync::OnceLock<libp2p::PeerId>>,
     history_recovery: broadcast::Sender<HistoryRecoveryNotice>,
@@ -125,6 +127,8 @@ pub struct NodeHost {
     abstentions: Arc<Mutex<crate::p2p::abstention::AbstentionBook>>,
     abstained: Arc<tokio::sync::Notify>,
     member_finalized: Arc<tokio::sync::Notify>,
+    /// Set when the node was asked to stop; services that then lose their channels just end.
+    stopping: Arc<AtomicBool>,
 }
 
 /// Where one fetched sync body spent its time; summed per cut for the debug log.

@@ -58,7 +58,11 @@ pub use layout_measurement::StateNodeLayout;
 pub use path_measurement::{
     MeasuredCut, MeasuredCutSteps, MeasuredExpiry, MeasuredStep, PathMeasurementError,
 };
+mod caches;
 mod node_cache;
+pub use caches::{StoreCaches, StoreCachesError, configure_store_caches};
+mod shallow_preload;
+pub use shallow_preload::ShallowPreload;
 mod package_map_walk;
 #[path = "retention/pending_releases.rs"]
 mod pending_releases;
@@ -208,7 +212,7 @@ use masked_values::{
     LocalValueMaskOwner, masks_column,
 };
 use node_cache::NodeCache;
-pub use node_cache::StateNodeReads;
+pub use node_cache::{DecodedStateCache, StateNodeReads};
 use rand_core::{OsRng, RngCore};
 use rocksdb::{DB, WriteBatch, WriteOptions};
 

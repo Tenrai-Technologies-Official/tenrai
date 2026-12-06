@@ -64,6 +64,52 @@ fn rejects_a_tampered_value_frame() {
 }
 
 #[test]
+fn compact_utxo_leaf_preserves_canonical_bytes_and_rejects_tampering() {
+    let values = values();
+    let record = UtxoRecord::new(
+        tenrai_traidag::OutPoint {
+            transaction_id: Hash384([3; 48]),
+            output_index: 4,
+        },
+        123,
+        tenrai_primitives::SpendLock::key_mldsa65([4; 40]).unwrap(),
+        5,
+        tenrai_traidag::UtxoSource::WorkReward,
+    )
+    .unwrap();
+    let node = Node::Leaf {
+        key: record.map_key().0,
+        value: record.encode().to_vec(),
+        subtotal: record.amount(),
+    };
+    let id = node.id(UTXO_MAP).unwrap();
+    let key = id.as_bytes();
+    let node = node.encode();
+    assert_eq!(compact_utxo_leaf(key, &node), Some(record));
+    let context = values.context(CF_STATE_NODE, key).unwrap();
+    let legacy = values.mask.frame_content(&context, &node).unwrap();
+    let mut compact = values
+        .mask
+        .frame_utxo_leaf(&context, &record.encode())
+        .unwrap();
+    assert_eq!(legacy.len() - compact.len(), 69);
+    for frame in [&legacy, &compact] {
+        assert_eq!(
+            values.unframe_value(CF_STATE_NODE, key, frame).unwrap(),
+            node
+        );
+    }
+    assert!(values.unframe_value(CF_STATE_VALUE, key, &compact).is_err());
+    assert!(
+        values
+            .unframe_value(CF_STATE_NODE, &[8; 48], &compact)
+            .is_err()
+    );
+    *compact.last_mut().unwrap() ^= 1;
+    assert!(values.unframe_value(CF_STATE_NODE, key, &compact).is_err());
+}
+
+#[test]
 fn context_is_deterministic_and_length_delimited() {
     let values = values();
     let first = values.context("ab", b"c").unwrap();

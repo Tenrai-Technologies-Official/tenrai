@@ -157,6 +157,7 @@ pub(in crate::p2p::swarm) async fn run(
     let mut mined = node.subscribe_work();
     let mut wanted_work = node.subscribe_wanted_work();
     let mut transactions = node.subscribe_transactions();
+    let mut displaced = node.subscribe_displaced_transactions();
     let identify_protocol = local_identify_protocol(&node)?;
     let mut dial_tick = time::interval(Duration::from_secs(1));
     dial_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -294,13 +295,19 @@ pub(in crate::p2p::swarm) async fn run(
             },
             update = transactions.recv() => match update {
                 Ok(transaction) => {
-                    let now = std::time::Instant::now();
-                    state.relay.mark_known(InventoryId::Transaction(transaction), now);
-                    state.relay.queue_local_transaction(transaction);
+                    state.relay.transaction_pooled(transaction, std::time::Instant::now());
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                     warn!(count, "public swarm transaction relay lagged; future inventory remains bounded");
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            update = displaced.recv() => match update {
+                Ok(transaction) => {
+                    state.relay.transaction_displaced(transaction, std::time::Instant::now());
+                }
+                // Missed evictions fall back to inventory expiry.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
             },
             completion = peerbook_write_rx.recv() => {

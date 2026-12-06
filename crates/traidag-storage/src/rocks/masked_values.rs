@@ -7,7 +7,14 @@ use super::{
     },
 };
 use tenrai_primitives::Hash384;
-use tenrai_traidag::patricia::{Node, maps::CONSENSUS_MAPS};
+use tenrai_traidag::{
+    UtxoRecord,
+    patricia::{
+        Node,
+        maps::{CONSENSUS_MAPS, UTXO_MAP},
+        max_node_bytes,
+    },
+};
 use thiserror::Error;
 
 const MODE_MAGIC: &[u8; 4] = b"TMV2";
@@ -150,15 +157,23 @@ impl LocalMaskedValues {
         Ok(self.mask.frame(&context, value)?)
     }
 
-    /// Frames a trie node of a consensus map without a tag; every read checks it against its
-    /// key instead.
+    /// Consensus nodes are verified against their keys. Other values use the tagged frame.
     pub(crate) fn frame_state_node(
         &self,
         key: &[u8],
         value: &[u8],
     ) -> Result<Vec<u8>, LocalMaskedValueError> {
         let context = self.context(CF_STATE_NODE, key)?;
-        Ok(self.mask.frame_content(&context, value)?)
+        if compact_utxo_leaves()
+            && let Some(record) = compact_utxo_leaf(key, value)
+        {
+            return Ok(self.mask.frame_utxo_leaf(&context, &record.encode())?);
+        }
+        if is_consensus_state_node(key, value) {
+            Ok(self.mask.frame_content(&context, value)?)
+        } else {
+            Ok(self.mask.frame(&context, value)?)
+        }
     }
 
     /// The value of either frame. An untagged frame is accepted only as a trie node whose
@@ -170,6 +185,22 @@ impl LocalMaskedValues {
         frame: &[u8],
     ) -> Result<Vec<u8>, LocalMaskedValueError> {
         let context = self.context(column_family, key)?;
+        if LocalMask::is_utxo_leaf_frame(frame) {
+            if column_family != CF_STATE_NODE {
+                return Err(LocalMaskError::Authentication.into());
+            }
+            let bytes = self.mask.unframe_utxo_leaf(&context, frame)?;
+            let record = UtxoRecord::decode(&bytes).map_err(|_| LocalMaskError::Authentication)?;
+            let leaf = Node::Leaf {
+                key: record.map_key().0,
+                value: bytes,
+                subtotal: record.amount(),
+            };
+            if !leaf.id(UTXO_MAP).is_ok_and(|hash| hash.as_bytes() == key) {
+                return Err(LocalMaskError::Authentication.into());
+            }
+            return Ok(leaf.encode());
+        }
         if !LocalMask::is_content_frame(frame) {
             return Ok(self.mask.unframe(&context, frame)?);
         }
@@ -214,9 +245,37 @@ impl LocalMaskedValues {
     }
 }
 
+fn compact_utxo_leaf(key: &[u8], value: &[u8]) -> Option<UtxoRecord> {
+    if value.len() != max_node_bytes(UTXO_MAP) {
+        return None;
+    }
+    let id = Hash384(key.try_into().ok()?);
+    let Node::Leaf {
+        key,
+        value,
+        subtotal,
+    } = Node::decode(UTXO_MAP, id, value).ok()?
+    else {
+        return None;
+    };
+    let record = UtxoRecord::decode(&value).ok()?;
+    (key == record.map_key().0 && subtotal == record.amount()).then_some(record)
+}
+
+fn compact_utxo_leaves() -> bool {
+    if cfg!(feature = "compact-state-leaves") {
+        return true;
+    }
+    if cfg!(any(test, feature = "measurement", feature = "test-support")) {
+        static MEASURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *MEASURED.get_or_init(|| crate::measurement("TENRAI_STATE_LEAF_COMPACT").is_some());
+    }
+    false
+}
+
 /// Whether `value` is the canonical encoding of a trie node of a consensus map and hashes to
 /// `key`, so the key alone proves it.
-pub(crate) fn is_consensus_state_node(key: &[u8], value: &[u8]) -> bool {
+fn is_consensus_state_node(key: &[u8], value: &[u8]) -> bool {
     let Ok(id) = <[u8; 48]>::try_from(key) else {
         return false;
     };

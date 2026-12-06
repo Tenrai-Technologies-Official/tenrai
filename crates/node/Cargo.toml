@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 # Reads the measurement settings of the store and the node from the environment; never in a release.
 measurement = ["tenrai-traidag-storage/measurement"]
+compact-state-leaves = ["tenrai-traidag-storage/compact-state-leaves"]
 
 [dependencies]
 anyhow.workspace = true

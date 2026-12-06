@@ -30,6 +30,19 @@ struct NodeReads {
     stored_nanos: AtomicU64,
 }
 
+/// Usage, limits and resets for the decoded state cache.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DecodedStateCache {
+    pub shallow_entries: usize,
+    pub shallow_bytes: usize,
+    pub shallow_limit_bytes: usize,
+    pub shallow_depth: u16,
+    pub shallow_resets: u64,
+    pub general_entries: usize,
+    pub general_bytes: usize,
+    pub general_limit_bytes: usize,
+}
+
 /// State node reads since the store opened: answered by the node cache, missed by it, and of the
 /// misses those read from RocksDB with the time they took.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,6 +60,8 @@ struct Generations {
     shallow: Generation,
     shallow_limit: usize,
     shallow_depth: u16,
+    /// Times a full shallow part started over.
+    shallow_resets: u64,
     /// Per-entry charge for the map slot, shared buffer header and allocation padding.
     entry_overhead: usize,
 }
@@ -173,6 +188,16 @@ impl NodeCache {
             .is_ok_and(|generations| generations.shallow.entries.contains_key(&id))
     }
 
+    /// Empties the cache and gives its shallow part another size and depth.
+    #[cfg(test)]
+    pub(crate) fn reshape_shallow_for_test(&self, bytes: usize, depth: u16) {
+        if let Ok(mut generations) = self.generations.lock() {
+            let overhead = generations.entry_overhead;
+            *generations = Generations::new(overhead, bytes);
+            generations.shallow_depth = depth;
+        }
+    }
+
     /// Only tests delete nodes.
     #[cfg(test)]
     pub(crate) fn clear(&self) {
@@ -211,6 +236,27 @@ impl NodeCache {
         Some(self.generations.try_lock().ok()?.bytes())
     }
 
+    /// The cache's fill, unless a reader holds it just now.
+    pub(super) fn try_state(&self) -> Option<DecodedStateCache> {
+        let generations = self.generations.try_lock().ok()?;
+        Some(DecodedStateCache {
+            shallow_entries: generations.shallow.entries.len(),
+            shallow_bytes: generations.shallow.bytes,
+            shallow_limit_bytes: generations.shallow_limit,
+            shallow_depth: generations.shallow_depth,
+            shallow_resets: generations.shallow_resets,
+            general_entries: generations.current.entries.len() + generations.previous.entries.len(),
+            general_bytes: generations.current.bytes + generations.previous.bytes,
+            general_limit_bytes: self.byte_limit.saturating_mul(2),
+        })
+    }
+
+    /// Bytes the shallow part holds and may hold.
+    pub(super) fn shallow_fill(&self) -> Option<(usize, usize)> {
+        let generations = self.generations.lock().ok()?;
+        Some((generations.shallow.bytes, generations.shallow_limit))
+    }
+
     #[cfg(test)]
     pub(crate) fn shallow_len(&self) -> usize {
         self.generations
@@ -232,6 +278,7 @@ impl Generations {
             shallow: Generation::default(),
             shallow_limit,
             shallow_depth: SHALLOW_NODE_DEPTH,
+            shallow_resets: 0,
             entry_overhead,
         }
     }
@@ -251,6 +298,7 @@ impl Generations {
         }
         if self.shallow.bytes + cost > self.shallow_limit {
             self.shallow = Generation::default();
+            self.shallow_resets += 1;
         }
         self.shallow.entries.insert(id, bytes.clone());
         self.shallow.bytes += cost;

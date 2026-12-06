@@ -134,6 +134,24 @@ pub fn identity_body(
     .map_err(std::io::Error::other)
 }
 
+const API_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Signal the API runtime and give its store operations time to finish.
+struct StopApi {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for StopApi {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        let wait = API_STOP_WAIT + std::time::Duration::from_secs(1);
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = self.ended.recv_timeout(wait) {
+            tracing::warn!("the API runtime did not stop in time; the node stops without it");
+        }
+    }
+}
+
 /// Serves the public API and a separate loopback-only mining-control API.
 pub async fn serve_with_mining_control_limits(
     node: NodeHost,
@@ -174,6 +192,8 @@ pub async fn serve_with_mining_control_limits_and_public_api(
     let (public_router, mining_router, feed) =
         build_with_mining_control(node.clone(), signer, limits, public)?;
     let (stopped, public) = tokio::sync::oneshot::channel();
+    let (stop, stop_asked) = tokio::sync::oneshot::channel::<()>();
+    let (finished, ended) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("tenrai-api".to_owned())
         .spawn(move || {
@@ -184,26 +204,35 @@ pub async fn serve_with_mining_control_limits_and_public_api(
                 .enable_all()
                 .build()
                 .and_then(|runtime| {
-                    runtime.block_on(async move {
+                    let served = runtime.block_on(async move {
                         let listener = tokio::net::TcpListener::bind(public_bind).await?;
                         tokio::spawn(feed_task::run(node.clone(), Arc::clone(&feed)));
                         tokio::spawn(submissions::watch_mining_candidates(node.clone()));
                         let _nullifier_keys = private_nullifier_keys::Worker::start(node.clone());
                         tokio::spawn(indexer::run(node, feed));
-                        listener::serve(
-                            listener,
-                            public_router,
-                            listener::Connections::new(
-                                limits.max_connections,
-                                limits.per_ip_connections,
-                            ),
-                            params::RPC_HEADER_TIMEOUT,
-                        )
-                        .await
-                    })
+                        tokio::select! {
+                            result = listener::serve(
+                                listener,
+                                public_router,
+                                listener::Connections::new(
+                                    limits.max_connections,
+                                    limits.per_ip_connections,
+                                ),
+                                params::RPC_HEADER_TIMEOUT,
+                            ) => result,
+                            _ = stop_asked => Ok(()),
+                        }
+                    });
+                    runtime.shutdown_timeout(API_STOP_WAIT);
+                    served
                 });
             let _ = stopped.send(result);
+            drop(finished);
         })?;
+    let _stop = StopApi {
+        stop: Some(stop),
+        ended,
+    };
 
     tokio::select! {
         result = public => result.unwrap_or_else(|_| Err(std::io::Error::other("the API runtime stopped"))),

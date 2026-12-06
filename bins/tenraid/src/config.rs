@@ -80,6 +80,8 @@ pub(crate) struct StorageSettings {
     pub(crate) peer_snapshot_bootstrap: bool,
     #[serde(default)]
     pub(crate) disk_pressure: Option<DiskPressureSettings>,
+    #[serde(default)]
+    pub(crate) cache: Option<crate::cache_settings::CacheSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +177,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) public_p2p: Option<PublicP2pConfig>,
     pub(crate) validator_overlay: Option<ValidatorOverlayConfig>,
     pub(crate) storage: StorageConfig,
+    pub(crate) caches: crate::cache_settings::StoreCacheChoice,
     pub(crate) peer_snapshot_bootstrap: bool,
     pub(crate) peer_snapshot_replace_existing: bool,
     pub(crate) disk_pressure: Option<DiskPressureConfig>,
@@ -364,6 +367,10 @@ pub(crate) fn resolve(
     };
     let browser_access = BrowserAccess::from_origins(browser_origins)
         .context("browser_origins configuration is invalid")?;
+    let caches = crate::cache_settings::resolve(
+        storage.cache.as_ref(),
+        tenrai_platform::available_memory_bytes().ok(),
+    )?;
     let (storage, disk_pressure, peer_snapshot_bootstrap) = storage_settings(storage, args)?;
     // A pruned node can retire history only after publishing its own package.
     if storage.mode == StorageMode::Pruned && !writes_packages {
@@ -428,6 +435,7 @@ pub(crate) fn resolve(
         public_p2p,
         validator_overlay,
         storage,
+        caches,
         peer_snapshot_bootstrap,
         peer_snapshot_replace_existing: args.peer_snapshot_replace_existing,
         disk_pressure,

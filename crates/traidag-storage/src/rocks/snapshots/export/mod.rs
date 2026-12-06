@@ -66,6 +66,8 @@ pub enum SnapshotExportError {
     CommitteeConflict,
     #[error("a map the snapshot carries fails its walk: {0}")]
     WalkedMap(MapError),
+    #[error("the node stops, and the package export ends unpublished")]
+    Stopping,
     #[error(transparent)]
     Artifact(#[from] SnapshotArtifactStoreError),
     #[error(transparent)]
@@ -299,6 +301,7 @@ impl TraiDagStore {
             scratch,
             root,
         } = job;
+        self.export_goes_on()?;
         let finalized = self.finalized_state_at(genesis, rules, locator)?;
         let records = self.snapshot_records(genesis, rules, locator, &finalized)?;
         let lowest_change = self
@@ -325,6 +328,7 @@ impl TraiDagStore {
             seconds = spooled.as_secs(),
             "snapshot package: the nodes outside the walked maps are sorted"
         );
+        self.export_goes_on()?;
         // The anchors below the snapshot are read while `kept` still holds their states.
         let continuation = self.export_bootstrap_continuation_with_snapshot_nodes(
             genesis,
@@ -351,6 +355,7 @@ impl TraiDagStore {
             BootstrapBundlePackageWriter::begin(root, genesis, rules, package_limits)?;
         let manifest = records.write_segments(
             |segment| {
+                self.export_goes_on()?;
                 package.write_segment_beside(&segment, earlier)?;
                 Ok(())
             },
@@ -413,6 +418,14 @@ impl TraiDagStore {
         );
         spool.close_and_remove()?;
         Ok(package.finish(&manifest, &continuation, finalized.head())?)
+    }
+
+    /// Check for shutdown before the next export phase or segment.
+    fn export_goes_on(&self) -> Result<(), SnapshotExportError> {
+        if self.walks_stopped() {
+            return Err(SnapshotExportError::Stopping);
+        }
+        Ok(())
     }
 
     /// The anchor changes from just below the snapshot down to its lowest anchor `lowest`, one

@@ -218,6 +218,60 @@ amplification and operating-system reserve. They must satisfy `hard < soft <
 recovery`; the poll interval is 1 to 300 seconds. `observe` records the local
 state without rejecting work.
 
+## Memory caches
+
+Every cut reads the paths of the outputs it spends and creates through the state
+tries. What memory does not hold comes from the disk, one random read after the
+other, and on a slow disk those reads decide how long a cut takes. The optional
+`storage.cache` object sets how much memory the node gives them:
+
+```json
+{
+  "storage": {
+    "cache": {
+      "block_cache_mib": 1536,
+      "decoded_state_cache_mib": 1280,
+      "shallow_trie_cache_mib": 2816,
+      "shallow_trie_depth": 20,
+      "shallow_trie_preload": true
+    }
+  }
+}
+```
+
+| Setting | Range | Holds |
+| --- | --- | --- |
+| `block_cache_mib` | 16 to 262144 | RocksDB table blocks: keys, indexes and filters of every column family |
+| `decoded_state_cache_mib` | 16 to 262144 | Decoded trie nodes below the shallow levels, the ones cuts and checks read last |
+| `shallow_trie_cache_mib` | 0 to 262144 | Decoded trie nodes of the upper levels, which every cut walks through |
+| `shallow_trie_depth` | 0 to 30 | The deepest trie level the shallow cache keeps |
+| `shallow_trie_preload` | `true` or `false` | Read the upper levels into memory right after the start |
+
+Each value is optional. What is not set follows the memory that is free when the
+node starts. Up to 8 GiB free the node keeps 512 MiB of block cache, 64 MiB of
+decoded state cache and 384 MiB of shallow cache at depth 18, about 1 GiB in
+all. Of the memory free above 8 GiB, a third goes to the caches, at most 7 GiB
+more: half to the shallow cache, a quarter each to the other two. A shallow
+cache set without a depth reaches one level deeper for each doubling over
+384 MiB, down to level 22 at most. Each level holds about twice the nodes of the
+one above it.
+
+The node refuses to start when a size is outside its range or not a whole number
+of MiB, or when the sizes set in the file take more than 80 % of the memory free
+at the start. Leave the remaining memory to the node's other work, the
+operating system's file cache and the other programs on the machine, and do not
+size the caches into swap. A new value takes effect at the next start.
+
+The shallow cache only works when it holds every node down to its depth. A full
+shallow cache starts over and reads its nodes again, which
+`tenrai_node_shallow_trie_cache_resets_total` counts; give it more room or a
+smaller depth when that counter grows. The preload walks the state tries down to
+the shallow depth in the background after a start, gives way to the cuts and
+stops on shutdown. It reads one node for each branch it keeps, which takes
+minutes on a slow disk; `false` leaves the levels to the cuts, which read them
+over hours. The [node metrics](../../bins/tenraid/README.md#metrics) show the
+hit rate of the decoded state cache and its fill.
+
 ## Disks for validators
 
 Validators use durable writes for cuts and signer state. Use SSD storage

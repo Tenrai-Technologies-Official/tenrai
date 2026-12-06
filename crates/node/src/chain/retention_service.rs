@@ -4,7 +4,7 @@ use super::{
     events::NodeEvent,
     snapshot_limits::retention_limits,
 };
-use crate::{DiskPressureMonitor, StorageConfig, StorageConfigError};
+use crate::{DiskPressureMonitor, StorageConfig, StorageConfigError, StorageMode};
 use std::time::Duration;
 use tenrai_primitives::params::node::RETENTION_CHECKPOINT_INTERVAL_MILLIS;
 use tenrai_traidag::ConsensusProfile;
@@ -99,6 +99,11 @@ pub fn spawn_retention_service_with_disk_pressure(
         compact_history_days: storage_config.prune_days(),
         ..retention_limits().map_err(|_| PrunedRetentionServiceError::Limits)?
     };
+    if storage_config.mode == StorageMode::Pruned
+        && let Err(error) = chain.store().enable_pruned_work_body_blob_gc()
+    {
+        tracing::warn!(%error, "could not enable background blob reclamation for work bodies");
+    }
     Ok(Some(tokio::spawn(async move {
         run(chain, events, days, limits, disk_pressure).await;
     })))

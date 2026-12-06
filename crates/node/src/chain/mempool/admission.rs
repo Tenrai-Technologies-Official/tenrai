@@ -92,6 +92,11 @@ impl Mempool {
         (self.max_entries, self.max_wire_bytes, self.max_mass)
     }
 
+    #[cfg(test)]
+    pub(crate) fn limit_entries_for_test(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+    }
+
     /// Pooled transactions from the highest fee per mass down, then by arrival.
     pub(crate) fn by_priority(&self) -> impl Iterator<Item = PooledEntry> + '_ {
         self.priority.iter().filter_map(|priority| {

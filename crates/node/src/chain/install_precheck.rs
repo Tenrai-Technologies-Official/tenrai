@@ -85,7 +85,7 @@ impl InstallPrecheck {
         let checked = self.chain.store().precheck_install_state(
             &self.head,
             &self.after,
-            &self.state_nodes,
+            self.state_nodes.clone(),
         )?;
         if checked {
             if let Some(availability) = self.availability.take() {

@@ -10,6 +10,7 @@ mod atomic_replace;
 mod durable_directory;
 mod echo;
 mod exclusive_file_lock;
+mod exit;
 mod fine_timers;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
@@ -39,6 +40,7 @@ mod windows_private_file;
 pub use durable_directory::install_directory_durably;
 pub use echo::without_echo;
 pub use exclusive_file_lock::{ExclusiveFileLock, lock_exclusive_file};
+pub use exit::exit_now;
 pub use fine_timers::{FineTimers, fine_timers};
 pub use open_files::open_file_limit;
 pub use private_directory::{create_private_directory, validate_private_directory};

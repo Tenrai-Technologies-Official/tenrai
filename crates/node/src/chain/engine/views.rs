@@ -1,5 +1,8 @@
 use super::*;
 
+/// Bound the eviction notices held between host polls.
+const MAX_DISPLACED_TRANSACTIONS: usize = 4_096;
+
 impl CutEngine {
     pub const fn pool(&self) -> &WorkPool {
         &self.pool
@@ -74,6 +77,9 @@ impl CutEngine {
             Arrival::now(submitted_here),
         )?;
         let transaction_id = admission.transaction_id();
+        let room = MAX_DISPLACED_TRANSACTIONS.saturating_sub(self.displaced_transactions.len());
+        self.displaced_transactions
+            .extend(admission.evicted().take(room));
         let statuses = self.transaction_status.mempool_evicted(admission.evicted());
         for status in &statuses {
             tracing::debug!(transaction = ?status.transaction_id, "transaction displaced during mempool admission");
@@ -83,6 +89,11 @@ impl CutEngine {
             self.publish_transaction_statuses([status]);
         }
         Ok(transaction_id)
+    }
+
+    /// The transactions displaced since the last call; each is reported once.
+    pub(crate) fn take_displaced_transactions(&mut self) -> Vec<Hash384> {
+        std::mem::take(&mut self.displaced_transactions)
     }
 
     /// The anchor miners build the next work against.
@@ -176,6 +187,7 @@ impl CutEngine {
                 availability_queue: self.availability_queue.clone(),
                 mempool: Mempool::new(0, 0, 0, TransactionFit::default()),
                 transaction_status: TransactionStatusTracker::default(),
+                displaced_transactions: Vec::new(),
                 transaction_status_subscriptions: TransactionStatusSubscriptions::default(),
                 seats: Vec::new(),
                 events: broadcast::channel(1).0,

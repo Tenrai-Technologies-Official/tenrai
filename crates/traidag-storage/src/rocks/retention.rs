@@ -192,6 +192,19 @@ impl RetentionSnapshotActivation {
 }
 
 impl TraiDagStore {
+    /// Lets automatic compaction reclaim mostly expired body blobs on pruned nodes.
+    pub fn enable_pruned_work_body_blob_gc(&self) -> Result<(), StoreError> {
+        self.db.set_options_cf(
+            &self.cf(schema::CF_WORK_BODY)?,
+            &[
+                ("enable_blob_garbage_collection", "true"),
+                ("blob_garbage_collection_age_cutoff", "0.25"),
+                ("blob_garbage_collection_force_threshold", "0.80"),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn try_history_retirement_lock(&self) -> Result<Option<MutexGuard<'_, ()>>, ()> {
         if self.cut_store_busy() {
             return Ok(None);

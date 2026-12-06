@@ -10,7 +10,7 @@ use super::{
 };
 use rocksdb::{DB, Direction, IteratorMode, ReadOptions, ReadTier, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tenrai_primitives::Hash384;
 use tenrai_primitives::params::consensus::MAX_TRANSACTION_VALIDITY_CUTS;
 use tenrai_traidag::{
@@ -110,40 +110,69 @@ pub(super) struct StateHistory {
     /// stored take-back lists at the first expiry after opening, then kept up to date by every
     /// install.
     taken: Mutex<Option<PendingReleases>>,
-    /// What a check run ahead found for the next install; it serves only that install.
-    prechecked: Mutex<Option<PrecheckedState>>,
+    /// Pending and completed state checks for cut installation.
+    prechecked: Mutex<Prechecks>,
+    /// Wakes an install that waits for the check run ahead of it.
+    prechecked_ready: Condvar,
     /// The job that expires old releases between installs, if one runs.
     deferred: deferred::Deferred,
 }
 
-/// Single-use collision and release precheck for a specific head and candidate state.
-pub(super) struct PrecheckedState {
+struct PrecheckInput {
     head: Vec<u8>,
     after: Vec<u8>,
-    nodes: usize,
+    writes: Arc<[StateWrite]>,
+}
+
+impl PrecheckInput {
+    fn matches(&self, head: &[u8], after: &[u8], writes: &[StateWrite]) -> bool {
+        self.head == head
+            && self.after == after
+            && (std::ptr::eq(self.writes.as_ref(), writes) || self.writes.as_ref() == writes)
+    }
+}
+
+#[derive(Default)]
+struct Prechecks {
+    ready: Option<(PrecheckInput, PrecheckedState)>,
+    running: Option<PrecheckInput>,
+    /// Skip late work after the installer has already requested this state.
+    asked: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Clear the running check and wake the installer on exit.
+pub(super) struct RunningPrecheck<'a> {
+    history: &'a StateHistory,
+    result: Option<PrecheckedState>,
+}
+
+impl RunningPrecheck<'_> {
+    pub(super) fn finish(mut self, checked: PrecheckedState) {
+        self.result = Some(checked);
+    }
+}
+
+impl Drop for RunningPrecheck<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut prechecks) = self.history.prechecked.lock()
+            && let Some(input) = prechecks.running.take()
+            && let Some(checked) = self.result.take()
+        {
+            prechecks.ready = Some((input, checked));
+        }
+        self.history.prechecked_ready.notify_all();
+    }
+}
+
+/// Single-use collision and release precheck for a specific head and candidate state.
+pub(super) struct PrecheckedState {
     released: Option<Vec<Hash384>>,
     changes: Option<Vec<AnchorChange>>,
 }
 
 impl PrecheckedState {
-    pub(super) fn new(
-        head: &[u8],
-        after: &[u8],
-        nodes: usize,
-        released: Option<Vec<Hash384>>,
-        changes: Option<Vec<AnchorChange>>,
-    ) -> Self {
-        Self {
-            head: head.to_vec(),
-            after: after.to_vec(),
-            nodes,
-            released,
-            changes,
-        }
-    }
-
-    pub(super) fn serves(&self, head: &[u8], after: &[u8], nodes: usize) -> bool {
-        self.head == head && self.after == after && self.nodes == nodes
+    pub(super) fn new(released: Option<Vec<Hash384>>, changes: Option<Vec<AnchorChange>>) -> Self {
+        Self { released, changes }
     }
 
     pub(super) fn into_parts(self) -> (Option<Vec<Hash384>>, Option<Vec<AnchorChange>>) {
@@ -200,7 +229,8 @@ impl StateHistory {
             }),
             pending: Mutex::new(None),
             taken: Mutex::new(None),
-            prechecked: Mutex::new(None),
+            prechecked: Mutex::default(),
+            prechecked_ready: Condvar::new(),
             deferred: deferred::Deferred::default(),
         }
     }
@@ -211,14 +241,68 @@ impl StateHistory {
             .map_err(|_| StateHistoryError::LockPoisoned)
     }
 
-    pub(super) fn keep_prechecked(&self, checked: PrecheckedState) {
-        if let Ok(mut slot) = self.prechecked.lock() {
-            *slot = Some(checked);
-        }
+    #[cfg(test)]
+    pub(super) fn holds_prechecked(&self) -> bool {
+        self.prechecked
+            .lock()
+            .is_ok_and(|prechecks| prechecks.ready.is_some())
     }
 
-    pub(super) fn take_prechecked(&self) -> Option<PrecheckedState> {
-        self.prechecked.lock().ok()?.take()
+    /// Start a precheck before the installer asks for it.
+    pub(super) fn begin_precheck(
+        &self,
+        head: &[u8],
+        after: &[u8],
+        writes: Arc<[StateWrite]>,
+    ) -> Option<RunningPrecheck<'_>> {
+        let mut prechecks = self.prechecked.lock().ok()?;
+        if prechecks.running.is_some()
+            || prechecks
+                .asked
+                .as_ref()
+                .is_some_and(|(asked_head, asked_after)| asked_head == head && asked_after == after)
+        {
+            return None;
+        }
+        prechecks.running = Some(PrecheckInput {
+            head: head.to_vec(),
+            after: after.to_vec(),
+            writes,
+        });
+        Some(RunningPrecheck {
+            history: self,
+            result: None,
+        })
+    }
+
+    /// Take the precheck for these exact writes, waiting up to `wait` if needed.
+    pub(super) fn take_prechecked(
+        &self,
+        head: &[u8],
+        after: &[u8],
+        writes: &[StateWrite],
+        wait: std::time::Duration,
+    ) -> Option<PrecheckedState> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut prechecks = self.prechecked.lock().ok()?;
+        prechecks.asked = Some((head.to_vec(), after.to_vec()));
+        loop {
+            // A result for another state is of no use any more.
+            if let Some((input, checked)) = prechecks.ready.take()
+                && input.matches(head, after, writes)
+            {
+                return Some(checked);
+            }
+            let running = prechecks
+                .running
+                .as_ref()
+                .is_some_and(|input| input.matches(head, after, writes));
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !running || left.is_zero() {
+                return None;
+            }
+            prechecks = self.prechecked_ready.wait_timeout(prechecks, left).ok()?.0;
+        }
     }
 
     /// Whether installs release old state; an archive keeps every state and releases nothing.

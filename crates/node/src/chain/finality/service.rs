@@ -31,8 +31,7 @@ mod worker;
 use growing_wait::GrowingWait;
 use steps::*;
 
-/// Tenths of a cut interval that a proposal wait goes on, once per height, for a validator that
-/// holds the height's certified availability.
+/// Proposal grace in tenths of a cut interval.
 const PROPOSAL_GRACE_TENTHS: u64 = 2;
 const DISK_PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const AVAILABILITY_INGRESS_RESULT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -119,6 +118,8 @@ struct Pacemaker {
     height: u64,
     /// The height whose proposal wait went on for its grace.
     grace_height: Option<u64>,
+    /// Whether the running proposal wait is that grace.
+    in_grace: bool,
 }
 
 impl Pacemaker {
@@ -138,6 +139,7 @@ impl Pacemaker {
             interval_served: false,
             height: 0,
             grace_height: None,
+            in_grace: false,
         }
     }
 
@@ -221,25 +223,35 @@ impl Pacemaker {
         true
     }
 
-    /// Lets a running proposal wait go on for its grace, at most once per open height, also
-    /// across views and restarts of the waits. The grace it gave, or `None`.
+    /// Whether a proposal wait runs and the open height's grace is still to give.
+    fn grace_left(&self) -> bool {
+        matches!(self.phase, PacemakerPhase::Proposal)
+            && !self.waits.proposal_grace.is_zero()
+            && self.grace_height != Some(self.height)
+    }
+
+    /// Extend the proposal timer once per height, across view changes.
     fn extend_proposal_wait(&mut self) -> Option<Duration> {
-        let grace = self.waits.proposal_grace;
-        if !matches!(self.phase, PacemakerPhase::Proposal)
-            || grace.is_zero()
-            || self.grace_height == Some(self.height)
-        {
+        if !self.grace_left() {
             return None;
         }
+        let grace = self.waits.proposal_grace;
         self.grace_height = Some(self.height);
+        self.in_grace = true;
         self.proposal_wait = GrowingWait::new(Instant::now(), grace);
         Some(grace)
+    }
+
+    /// Whether the proposal wait that ended was the grace; true once for it.
+    fn grace_ran_out(&mut self) -> bool {
+        matches!(self.phase, PacemakerPhase::Proposal) && std::mem::take(&mut self.in_grace)
     }
 
     fn reset(&mut self) {
         let started = Instant::now();
         self.phase = PacemakerPhase::Proposal;
         self.view = 0;
+        self.in_grace = false;
         self.proposal_wait = GrowingWait::for_view(started, self.waits.proposal_timeout, 0);
         self.prevote_wait = None;
         self.precommit_wait = None;
@@ -347,6 +359,7 @@ impl Pacemaker {
             PacemakerPhase::Proposal => {
                 self.proposal_wait =
                     GrowingWait::for_view(now, self.waits.proposal_timeout, self.view);
+                self.in_grace = false;
             }
             PacemakerPhase::Prevote => {
                 if self.prevote_wait.is_some() {
@@ -374,6 +387,7 @@ impl Pacemaker {
     fn enter_view(&mut self, view: u64) {
         self.view = view;
         self.phase = PacemakerPhase::Proposal;
+        self.in_grace = false;
         self.proposal_wait =
             GrowingWait::for_view(Instant::now(), self.waits.proposal_timeout, view);
         self.prevote_wait = None;

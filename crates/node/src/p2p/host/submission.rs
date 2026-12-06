@@ -28,8 +28,11 @@ impl NodeHost {
                 .map_err(Self::transaction_admission_failure)?
                 .validate()
                 .map_err(Self::transaction_admission_failure)?;
-            let result =
-                self.optional_write(|engine| engine.commit_transaction_admission(prepared))?;
+            let result = self.optional_write(|engine| {
+                let result = engine.commit_transaction_admission(prepared);
+                self.report_displaced(engine);
+                result
+            })?;
             if matches!(
                 &result,
                 Err(crate::chain::engine::CutEngineError::TransactionAdmission(
@@ -73,12 +76,14 @@ impl NodeHost {
                 })
                 .collect::<Vec<_>>();
             let committed = self.optional_write(|engine| {
-                checked
+                let committed = checked
                     .into_iter()
                     .map(|checked| {
                         checked.map(|prepared| engine.commit_transaction_admission(prepared))
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                self.report_displaced(engine);
+                committed
             })?;
             let mut stale = Vec::new();
             for (index, outcome) in pending.into_iter().zip(committed) {
@@ -120,7 +125,9 @@ impl NodeHost {
             let mut write_acquired = committing;
             let result = self.optional_write_by(deadline, |engine| {
                 write_acquired = Instant::now();
-                engine.commit_transaction_admission(prepared)
+                let result = engine.commit_transaction_admission(prepared);
+                self.report_displaced(engine);
+                result
             })?;
             if started.elapsed() >= std::time::Duration::from_millis(10) {
                 tracing::debug!(
@@ -335,6 +342,17 @@ impl NodeHost {
 
     pub fn subscribe_transactions(&self) -> broadcast::Receiver<Hash384> {
         self.transactions.subscribe()
+    }
+
+    /// Subscribe to local pool evictions so peers can offer those transactions again.
+    pub(crate) fn subscribe_displaced_transactions(&self) -> broadcast::Receiver<Hash384> {
+        self.displaced_transactions.subscribe()
+    }
+
+    fn report_displaced(&self, engine: &mut crate::chain::engine::CutEngine) {
+        for id in engine.take_displaced_transactions() {
+            let _ = self.displaced_transactions.send(id);
+        }
     }
 
     /// Receives recovery handoffs from the selected sync source.

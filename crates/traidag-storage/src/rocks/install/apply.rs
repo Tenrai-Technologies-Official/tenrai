@@ -38,6 +38,9 @@ mod batch;
 mod checks;
 use batch::*;
 
+/// Bound the wait for an in-flight state check.
+const PRECHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct PreparedInstall<'a> {
     request: &'a CertifiedCutInstall,
     raw_record: Vec<u8>,
@@ -396,7 +399,7 @@ impl TraiDagStore {
         &self,
         head: &[u8],
         after: &[u8],
-        state_nodes: &[StateWrite],
+        state_nodes: Arc<[StateWrite]>,
     ) -> Result<bool, CertifiedCutInstallError> {
         let Some(current) = self.read_durable_head()? else {
             return Ok(false);
@@ -405,43 +408,41 @@ impl TraiDagStore {
             return Ok(false);
         }
         let after_state = StateCommitment::from_bytes(after)?;
+        let Some(running) = self
+            .state_history
+            .begin_precheck(head, after, state_nodes.clone())
+        else {
+            return Ok(false);
+        };
         self.assert_state_records(
             schema::CF_STATE_NODE,
-            state_nodes,
+            &state_nodes,
             CertifiedCutInstallError::StateNodeConflict,
         )?;
         let (released, changes) = crate::rocks::reads::side_by_side(
             || {
                 self.state_history
                     .keeps_recent()
-                    .then(|| self.prechecked_release(current, &after_state, state_nodes))
+                    .then(|| self.prechecked_release(current, &after_state, &state_nodes))
                     .flatten()
             },
-            || self.prechecked_anchor_changes(current, &after_state, state_nodes),
+            || self.prechecked_anchor_changes(current, &after_state, &state_nodes),
         );
-        self.state_history.keep_prechecked(PrecheckedState::new(
-            head,
-            after,
-            state_nodes.len(),
-            released,
-            changes,
-        ));
+        running.finish(PrecheckedState::new(released, changes));
         Ok(true)
     }
 
-    /// The check ahead of exactly this install on exactly this head, taken so it serves once.
     fn take_prechecked(
         &self,
         prepared: &PreparedInstall<'_>,
         current: DecodedFinalizedHeadRecord,
     ) -> Option<PrecheckedState> {
-        self.state_history.take_prechecked().filter(|checked| {
-            checked.serves(
-                &current.encode(),
-                prepared.request.state_commitment(),
-                prepared.state_nodes.len(),
-            )
-        })
+        self.state_history.take_prechecked(
+            &current.encode(),
+            prepared.request.state_commitment(),
+            prepared.state_nodes,
+            PRECHECK_WAIT,
+        )
     }
 
     fn write_install(

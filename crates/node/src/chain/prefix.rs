@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use tenrai_primitives::Hash384;
-use tenrai_primitives::params::node::PREFIX_PREPARE_WORKERS;
+use tenrai_primitives::params::node::{PREFIX_PREPARE_WORKERS, PREFIX_PREPARE_WORKERS_MAX};
 use tenrai_traidag::ordered_index::{OrderedIndexError, OrderedIndexNodeReader};
 use tenrai_traidag::patricia::{MapError, NodeReader};
 use tenrai_traidag::state::WorkArtifacts;
@@ -24,6 +24,21 @@ use tenrai_traidag_storage::{
     FinalizedStateLocator, RocksEvidenceCommitteeResolver, StateNodeReader, StateWrite,
     TraiDagStore,
 };
+
+/// One prepare worker per core, within the configured bounds.
+fn prepare_workers() -> usize {
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        workers_for(
+            std::thread::available_parallelism()
+                .map_or(PREFIX_PREPARE_WORKERS, |cores| cores.get()),
+        )
+    })
+}
+
+fn workers_for(cores: usize) -> usize {
+    cores.clamp(PREFIX_PREPARE_WORKERS, PREFIX_PREPARE_WORKERS_MAX)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -153,16 +168,18 @@ impl PrefixCache {
     }
 }
 
-/// The slot a run on `head` takes: the one of its height, else an empty one, else the one of the
-/// lowest height below it. `None` when both hold newer heads.
+/// Reuse completed slots only. A running job owns its slot until it wakes its waiters.
 fn slot_for(slots: &[Slot; 2], head: FinalizedHead) -> Option<usize> {
-    let height = |index: usize| slots[index].head().map(FinalizedHead::height);
+    let height = |index: usize| match slots[index] {
+        Slot::Ready(at, _) => Some(at.height()),
+        _ => None,
+    };
     (0..slots.len())
         .find(|&index| height(index) == Some(head.height()))
-        .or_else(|| (0..slots.len()).find(|&index| height(index).is_none()))
+        .or_else(|| (0..slots.len()).find(|&index| matches!(slots[index], Slot::Empty)))
         .or_else(|| {
             (0..slots.len())
-                .filter(|&index| height(index) < Some(head.height()))
+                .filter(|&index| height(index).is_some_and(|at| at < head.height()))
                 .min_by_key(|&index| height(index))
         })
 }
@@ -348,7 +365,7 @@ impl PrefixRun {
                 },
                 reader,
                 timings: Some(&mut timings),
-                workers: PREFIX_PREPARE_WORKERS,
+                workers: prepare_workers(),
                 before_execute: Some(&warmed),
             })?)
         })?;
@@ -627,12 +644,11 @@ impl CutEngine {
         let height = head.height().saturating_add(1);
         let started = Instant::now();
         let run = || self.prefix_run()?.execute();
-        // Load the work-execution, anchor-closure and payout paths before applying the cut.
-        // Validators normally preload them in the prefix worker.
-        // Cuts built without a worker load them here before the transition.
-        // Paths already loaded are served from cache.
+        // Warm the execution and settlement paths while the prefix runs.
         let prefix = std::thread::scope(|scope| {
-            let warming = scope.spawn(|| warm_cut(&self.chain, head, &self.queue));
+            let warming = std::thread::Builder::new()
+                .spawn_scoped(scope, || warm_cut(&self.chain, head, &self.queue))
+                .ok();
             let prefix = (|| -> Result<_, CutEngineError> {
                 let (mut executed, mut source) = self.prefixes.get_or_run(head, run)?;
                 if !self.serves(&executed, predecessor, epoch_state, stake) {
@@ -645,11 +661,16 @@ impl CutEngine {
                     );
                     self.prefixes.discard(head);
                     (executed, source) = self.prefixes.get_or_run(head, run)?;
+                    if !self.serves(&executed, predecessor, epoch_state, stake) {
+                        return Err(tenrai_traidag::ProducedCutError::ExecutedPrefixMismatch.into());
+                    }
                 }
                 Ok((executed, source))
             })();
-            if let Err(panic) = warming.join() {
-                std::panic::resume_unwind(panic);
+            if let Some(warming) = warming
+                && warming.join().is_err()
+            {
+                tracing::warn!(height, "cut path preloading stopped unexpectedly");
             }
             prefix
         });

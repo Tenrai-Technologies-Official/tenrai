@@ -217,7 +217,8 @@ pub(super) fn options(create: bool, path: &Path) -> Options {
     let mut options = Options::default();
     options.create_if_missing(create);
     options.create_missing_column_families(create);
-    options.set_use_fsync(true);
+    // Sync WAL contents and the metadata needed to read them.
+    options.set_use_fsync(false);
     // When tables outgrow the file cache, even reads just after compaction
     // can go to disk. Use 2 MiB read-ahead steps for the requested
     // storage profile.
@@ -248,6 +249,9 @@ pub(super) fn options(create: bool, path: &Path) -> Options {
     }
     options
 }
+
+/// Reuse WAL files after reopening to reduce allocation and metadata writes.
+pub(super) const REUSED_LOG_FILES: usize = 2;
 
 // Off unless TENRAI_ROCKS_UNBUFFERED_BACKGROUND asks for it, and only where the file system takes
 // such writes.
@@ -282,14 +286,14 @@ pub(super) fn column_family_options(name: &str) -> Options {
     match name {
         CF_STATE_NODE => state_node_options(),
         CF_STATE_RELEASE => state_release_options(),
-        CF_WORK_BODY | CF_COMPACT_WORK | CF_TSP2_ITEM | CF_TSP2_CAPSULE => work_body_options(),
+        CF_WORK_BODY => canonical_body_options(),
+        CF_COMPACT_WORK => compact_work_options(),
+        CF_TSP2_ITEM | CF_TSP2_CAPSULE => work_body_options(),
         CF_WORK_AVAILABILITY | CF_WORK_AVAILABILITY_HISTORY => busy_column_options(),
         _ => column_options(),
     }
 }
 
-/// Without it each payment decompresses the blocks the previous one read.
-const BLOCK_CACHE_BYTES: usize = 512 * 1024 * 1024;
 /// Keeps what stays pinned per table small: a table of 64 MiB takes under 10 KiB of it.
 const METADATA_BLOCK_BYTES: usize = 16 * 1024;
 const WAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -308,14 +312,23 @@ const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
 const BLOB_GC_FORCE_THRESHOLD: f64 = 0.5;
 /// An empty body is a few bytes and stays in the table.
 const WORK_BODY_MIN_BLOB_BYTES: u64 = 256;
+/// Small historical projections stay with their keys.
+const COMPACT_WORK_MIN_BLOB_BYTES: u64 = 768;
 /// A release list of a few dozen nodes still fits a table block.
 const STATE_RELEASE_MIN_BLOB_BYTES: u64 = 4096;
 
+static BLOCK_CACHE: OnceLock<Cache> = OnceLock::new();
+
+/// Share one RocksDB block cache across column families.
 fn block_cache() -> &'static Cache {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Cache::new_lru_cache(measured_size("TENRAI_BLOCK_CACHE_MIB").unwrap_or(BLOCK_CACHE_BYTES))
+    BLOCK_CACHE.get_or_init(|| {
+        let configured = super::caches::size(super::caches::store_caches().block_cache_bytes);
+        Cache::new_lru_cache(measured_size("TENRAI_BLOCK_CACHE_MIB").unwrap_or(configured))
     })
+}
+
+pub(super) fn block_cache_created() -> bool {
+    BLOCK_CACHE.get().is_some()
 }
 
 /// A size in MiB that a measurement sets in place of the default, or `None`.
@@ -423,10 +436,29 @@ fn state_release_options() -> Options {
     options
 }
 
-/// Bodies are written once and pruned in height order, so they go to blob files that empty out
-/// whole and compactions move only keys. Retention tombstones are reclaimed in the background. The
-/// items of private cuts, a megabyte of proof each, and note capsules are written once too, and
-/// neither compresses.
+fn canonical_body_options() -> Options {
+    let mut options = work_body_options();
+    if let Some(threshold) = measured_percent("TENRAI_WORK_BODY_BLOB_GC_FORCE_PERCENT") {
+        let age_cutoff =
+            measured_percent("TENRAI_WORK_BODY_BLOB_GC_AGE_PERCENT").unwrap_or(BLOB_GC_AGE_CUTOFF);
+        options.set_enable_blob_gc(true);
+        options.set_blob_gc_age_cutoff(age_cutoff);
+        options.set_blob_gc_force_threshold(threshold);
+    }
+    options
+}
+
+fn compact_work_options() -> Options {
+    let mut options = work_body_options();
+    let cutoff = measured_count("TENRAI_COMPACT_WORK_MIN_BLOB_BYTES")
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(COMPACT_WORK_MIN_BLOB_BYTES);
+    options.set_min_blob_size(cutoff);
+    options
+}
+
+/// Store large bodies, private proofs, and capsules in blobs so table compactions usually
+/// move only keys. The masked values do not compress.
 fn work_body_options() -> Options {
     let mut options = busy_column_options();
     options.set_periodic_compaction_seconds(24 * 60 * 60);

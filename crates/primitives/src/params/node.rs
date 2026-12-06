@@ -122,9 +122,11 @@ pub const SYNC_STATUS_TOLERANCE_CUTS: u64 = 2;
 /// behind it fetches none, and the cuts it syncs bring them.
 pub const LIVE_WORK_CATCH_UP_CUTS: u64 = 8;
 
-/// Threads that prepare the blocks of the next cut's prefix; the prepared prefix is the same for
-/// every count.
+/// Lower bound for prefix preparation workers.
 pub const PREFIX_PREPARE_WORKERS: usize = 4;
+
+/// Most threads that prepare a prefix.
+pub const PREFIX_PREPARE_WORKERS_MAX: usize = 16;
 
 /// Bodies a background history check validates at once; fewer than a sync, so the live node
 /// keeps its cores.

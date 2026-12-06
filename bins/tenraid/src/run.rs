@@ -99,6 +99,20 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
     }
     debug!(?runtime, "resolved settings");
     runtime.check(chain.network, args.dev_validator)?;
+    let caches = runtime.caches.caches;
+    tenrai_node::configure_store_caches(caches).context("cannot set the store caches")?;
+    info!(
+        block_cache_mib = caches.block_cache_bytes >> 20,
+        decoded_state_cache_mib = caches.decoded_state_cache_bytes >> 20,
+        shallow_trie_cache_mib = caches.shallow_trie_cache_bytes >> 20,
+        shallow_trie_depth = caches.shallow_trie_depth,
+        from = if runtime.caches.configured {
+            "settings"
+        } else {
+            "free memory"
+        },
+        "store caches"
+    );
     if let Err(error) = tenrai_auth::remember_verified_signatures(VERIFIED_SIGNATURE_ENTRIES) {
         warn!("every signature is checked in full: {error}");
     }
@@ -238,6 +252,11 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         .map_err(|_| anyhow::anyhow!("node engine lock is poisoned"))?
         .chain()
         .clone();
+    let _trie_preload = runtime
+        .caches
+        .preload
+        .then(|| crate::trie_preload::TriePreload::start(store.clone()))
+        .flatten();
     let storage_status = store
         .storage_status()
         .context("cannot determine storage history for validator admission")?;
@@ -473,6 +492,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         info!("metrics on http://{address}/metrics");
     }
     tokio::spawn(status::log_status(node.clone(), engine, rules.epochs()));
+    let _stopping = NoteStopping(node.clone());
     let p2p_node = node.clone();
     let p2p_data_dir = chain.data_dir.clone();
     let public_p2p = runtime.public_p2p;
@@ -539,9 +559,20 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         result = tokio::signal::ctrl_c() => {
             result.context("signal handler failed")?;
             info!("stopping");
+            // The runtime waits for its blocking work, and a package export runs for hours.
+            recovery_store.stop_whole_state_walks();
         }
     }
     Ok(RunExit::Stopped)
+}
+
+/// Signal shutdown on every exit path.
+struct NoteStopping(NodeHost);
+
+impl Drop for NoteStopping {
+    fn drop(&mut self) {
+        self.0.note_stopping();
+    }
 }
 
 async fn wait_for_heartbeat_task(task: Option<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {

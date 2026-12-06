@@ -145,6 +145,7 @@ and include pool sizes when the engine lock is available.
 | `tenrai_node_p2p_class_received_bytes_total`, `tenrai_node_p2p_class_sent_bytes_total` | counter | Peer traffic by message class (`class`), for example `compact_work` for blocks sent as transaction IDs and `work_transactions` for the transactions a receiver had to fetch |
 | `tenrai_node_p2p_queued_cuts`, `tenrai_node_p2p_queued_blocks` | gauge | Peer work not applied yet |
 | `tenrai_node_cut_step_seconds{step}` | histogram | `lock_wait`, `copy`, `build`, `certify`, `prepare`, `install` for the development validator, `replay` and `install` for a following node |
+| `tenrai_node_proposal_graces_total{end}` | counter | A validator's proposal waits that went on for their grace while the height's availability was certified (`given`), and those that still ended without the proposal (`in_vain`); a proposer's own build time is in `tenrai_node_cut_step_seconds` |
 
 With the metrics listener enabled, the node samples memory once a minute and
 estimates RocksDB table-reader memory every five minutes. Scrapes reuse the
@@ -157,6 +158,9 @@ latest samples. The sample age and collection duration are exposed in seconds.
 | `tenrai_node_heap_trims_total`, `tenrai_node_heap_trim_seconds_total` | Heap trims with `heap_trim_above_mib` set, and the time they took |
 | `tenrai_node_rocksdb_memtable_bytes{column_family}`, `tenrai_node_rocksdb_table_reader_bytes{column_family}` | Memtables and estimated table-reader memory per column family |
 | `tenrai_node_rocksdb_block_cache_bytes`, `tenrai_node_decoded_state_cache_bytes` | Shared block-cache usage and the size charged to the decoded state cache |
+| `tenrai_node_decoded_state_cache_hits_total`, `tenrai_node_decoded_state_cache_misses_total`, `tenrai_node_decoded_state_store_reads_total`, `tenrai_node_decoded_state_store_read_seconds_total` | Trie node reads the decoded state cache answered or missed, and the missed ones read from the database with their time |
+| `tenrai_node_shallow_trie_cache_bytes`, `tenrai_node_shallow_trie_cache_limit_bytes`, `tenrai_node_shallow_trie_cache_entries`, `tenrai_node_shallow_trie_depth`, `tenrai_node_shallow_trie_cache_resets_total` | Fill, size and depth of the cache for the upper trie levels, and how often it started over when full |
+| `tenrai_node_decoded_state_cache_general_bytes`, `tenrai_node_decoded_state_cache_general_limit_bytes`, `tenrai_node_decoded_state_cache_general_entries` | Fill and size of the decoded state cache below the upper levels |
 | `tenrai_node_state_history_floor`, `tenrai_node_state_release_cursor`, `tenrai_node_state_release_deferred_writes_total` | State retention and background expiry progress |
 
 Use the `column_family` label to identify growing memtables. Active and unflushed
@@ -209,6 +213,11 @@ effective buffer and allow at least `524288` in `net.core.rmem_max`.
 All modes keep current state, private recovery data and certified snapshot
 bridges. Validators can run in any mode. Read `/v1/storage` for the actual
 history floors, including after snapshot bootstrap.
+
+`storage.cache` in `node.json` sets the memory for the RocksDB block cache, the
+decoded state cache and its shallow part for the upper trie levels. Without it the
+node sizes them from the memory free at the start; see
+[memory caches](../../docs/operations/node-configuration.md#memory-caches).
 
 A node that fell behind every peer's history looks for a verified snapshot by itself: it exits with
 code `75` after writing a local recovery handoff. An archive store is never replaced automatically.

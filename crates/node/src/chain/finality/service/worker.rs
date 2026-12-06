@@ -14,6 +14,7 @@ impl AttachedFinalityService {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (done, outcome) = tokio::sync::oneshot::channel();
         let (finished, ended) = std::sync::mpsc::channel::<()>();
+        let node = self.node.clone();
         std::thread::Builder::new()
             .name("finality".to_owned())
             .stack_size(SERVICE_THREAD_STACK_BYTES)
@@ -32,8 +33,14 @@ impl AttachedFinalityService {
                     }))
                 }));
                 drop(service_runtime);
-                if let Ok(Err(error)) = &result {
-                    tracing::error!(%error, detail = ?error, "the finality service ended");
+                match &result {
+                    Ok(Err(error)) if node.is_stopping() => {
+                        tracing::info!(%error, "the finality service stopped with the node");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, detail = ?error, "the finality service ended");
+                    }
+                    _ => {}
                 }
                 let _ = done.send(result);
                 drop(finished);

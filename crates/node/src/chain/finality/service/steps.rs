@@ -1,4 +1,5 @@
 use super::*;
+use crate::p2p::timings::ProposalGrace;
 
 impl AttachedFinalityService {
     pub(super) fn drive_availability(
@@ -72,29 +73,43 @@ impl AttachedFinalityService {
         }
     }
 
-    /// Allow one proposal grace period per height after verifying availability for an
-    /// eligible proposer. This extends the local timer before a nil vote.
+    /// Extend the proposal timer once per height after availability is certified.
     pub(super) fn extend_proposal_wait(
         &mut self,
         pacemaker: &mut Pacemaker,
     ) -> Result<bool, FinalityError> {
-        if !self.actor.is_active() || !self.actor.holds_availability_receipt() {
+        if !self.actor.is_active() {
             return Ok(false);
         }
         let (height, view) = self.actor.position();
         let round = self.actor.round();
-        if round.has_proposal_at(view)
-            || self.node.abstained_at(
-                round.validator_set_id(),
-                round.expected_proposer(view)?,
+        if round.has_proposal_at(view) {
+            return Ok(false);
+        }
+        let timings = self.node.cut_timings();
+        if pacemaker.grace_ran_out() {
+            timings.note_grace(ProposalGrace::InVain);
+            tracing::debug!(
                 height,
-            )
-        {
+                view,
+                "finality proposal did not come within the grace"
+            );
+            return Ok(false);
+        }
+        if !pacemaker.grace_left() || !self.actor.holds_availability_receipt() {
+            return Ok(false);
+        }
+        if self.node.abstained_at(
+            round.validator_set_id(),
+            round.expected_proposer(view)?,
+            height,
+        ) {
             return Ok(false);
         }
         let Some(grace) = pacemaker.extend_proposal_wait() else {
             return Ok(false);
         };
+        timings.note_grace(ProposalGrace::Given);
         tracing::debug!(
             height,
             view,

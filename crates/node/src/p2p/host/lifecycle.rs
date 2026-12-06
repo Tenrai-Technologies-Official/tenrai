@@ -41,6 +41,7 @@ impl NodeHost {
             work: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
             cuts: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
             transactions: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
+            displaced_transactions: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
             wanted_work: broadcast::channel(WANTED_WORK_CHANNEL_CAPACITY).0,
             swarm_peer: Arc::default(),
             history_recovery: broadcast::channel(HISTORY_RECOVERY_CHANNEL_CAPACITY).0,
@@ -76,7 +77,18 @@ impl NodeHost {
             abstentions: Arc::default(),
             abstained: Arc::default(),
             member_finalized: Arc::default(),
+            stopping: Arc::default(),
         }
+    }
+
+    /// Mark channel closures as expected during shutdown.
+    pub fn note_stopping(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Bridges between epoch ends; none on a chain this build holds no genesis root for.

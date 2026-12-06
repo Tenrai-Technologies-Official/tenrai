@@ -84,6 +84,48 @@ fn logged_records_survive_a_restart_of_the_process() {
 }
 
 #[test]
+fn a_store_opened_again_logs_into_reused_files_and_keeps_every_synced_vote() {
+    let path = test_directory("logged-writes-reused-logs");
+    drop(TraiDagStore::open(&path, identity()).unwrap());
+
+    let store = TraiDagStore::open(&path, identity()).unwrap();
+    for view in 1..=4 {
+        store.reserve_vote_body(7, body(view)).unwrap();
+        store.sync_logged().unwrap();
+        for name in super::schema::COLUMN_FAMILY_NAMES {
+            store.db.flush_cf(&store.cf(name).unwrap()).unwrap();
+        }
+    }
+    // The last vote is only in a reused log file, behind which older records remain.
+    store.reserve_vote_body(7, body(5)).unwrap();
+    store.sync_logged().unwrap();
+    drop(store);
+    let rocks_log = std::fs::read_to_string(path.join("LOG")).unwrap();
+    assert!(rocks_log.contains("from recycle list"));
+
+    let store = TraiDagStore::open(&path, identity()).unwrap();
+    for view in 1..=5 {
+        assert!(matches!(
+            store.reserve_vote_body(
+                7,
+                VoteBody::new(
+                    identity().chain_id(),
+                    1,
+                    Hash384([4; 48]),
+                    5,
+                    view,
+                    VotePhase::Prevote,
+                    Hash384([9; 48]),
+                )
+            ),
+            Err(super::SignerSafetyStoreError::Equivocation)
+        ));
+    }
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn publication_waits_for_an_in_flight_durability_barrier() {
     for synchronous_write in [false, true] {
         let path = test_directory(if synchronous_write {

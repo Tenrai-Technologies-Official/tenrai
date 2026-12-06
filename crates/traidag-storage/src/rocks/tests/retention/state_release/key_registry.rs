@@ -118,7 +118,11 @@ impl Keys {
         );
         assert!(
             self.store()
-                .precheck_install_state(self.head.as_bytes(), &state.encode(), &writes)
+                .precheck_install_state(
+                    self.head.as_bytes(),
+                    &state.encode(),
+                    writes.as_slice().into(),
+                )
                 .unwrap()
         );
         let record = record_with_state(self.identity, self.previous, height, 20, state);

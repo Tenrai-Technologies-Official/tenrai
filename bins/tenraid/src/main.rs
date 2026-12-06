@@ -1,3 +1,4 @@
+mod cache_settings;
 mod cli;
 mod config;
 mod history_recovery;
@@ -9,13 +10,14 @@ mod process_memory;
 mod run;
 mod start;
 mod status;
+mod trie_preload;
 mod validator_heartbeat;
 mod validator_signer;
 
 use anyhow::{Result, bail};
 use cli::{ChainArgs, Command, LogArgs, ResetArgs};
 use paths::{Chain, Reset, print_head};
-use std::{future::Future, process::ExitCode};
+use std::{future::Future, io::Write};
 use tenrai_mining::console::{self, LogOptions};
 use tenrai_node::StorageConfig;
 
@@ -24,15 +26,27 @@ use tenrai_node::StorageConfig;
 const NODE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const HISTORY_RECOVERY_EXIT_CODE: u8 = 75;
 
-fn main() -> Result<ExitCode> {
+fn main() {
     // Keep high-resolution timers active for QUIC pacing until shutdown.
-    let _fine_timers = tenrai_platform::fine_timers();
-    run_on_node_thread(node_main)
+    let fine_timers = tenrai_platform::fine_timers();
+    let code = run_on_node_thread(node_main).unwrap_or_else(|error| {
+        eprintln!("Error: {error:?}");
+        1
+    });
+    drop(fine_timers);
+    leave(code)
 }
 
-fn run_on_node_thread<F>(run: impl FnOnce() -> F + Send + 'static) -> Result<ExitCode>
+/// Flush console output before the final process exit.
+fn leave(code: u8) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    tenrai_platform::exit_now(i32::from(code))
+}
+
+fn run_on_node_thread<F>(run: impl FnOnce() -> F + Send + 'static) -> Result<u8>
 where
-    F: Future<Output = Result<ExitCode>>,
+    F: Future<Output = Result<u8>>,
 {
     let node = std::thread::Builder::new()
         .name("tenraid".to_owned())
@@ -47,7 +61,7 @@ where
         .map_err(|_| anyhow::anyhow!("the tenraid thread panicked"))?
 }
 
-async fn node_main() -> Result<ExitCode> {
+async fn node_main() -> Result<u8> {
     tenrai_transport::install_pinned_provider()?;
     let cli = start::parse(std::env::args_os());
     match cli.command {
@@ -64,7 +78,7 @@ async fn node_main() -> Result<ExitCode> {
         Command::Genesis(args) => paths::print_genesis(&Chain::locate(&args)?),
         Command::ResetIdentity(args) => reset(&args, Reset::Identity),
     }?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 fn print_command_head(label: &str, args: &ChainArgs, log: &LogArgs) -> Result<()> {
@@ -72,13 +86,13 @@ fn print_command_head(label: &str, args: &ChainArgs, log: &LogArgs) -> Result<()
     print_head(label, &Chain::locate(args)?.open(StorageConfig::default())?)
 }
 
-async fn run_command(args: cli::RunArgs, log: LogArgs) -> Result<ExitCode> {
+async fn run_command(args: cli::RunArgs, log: LogArgs) -> Result<u8> {
     match run::run(args, log).await? {
-        run::RunExit::Stopped => Ok(ExitCode::SUCCESS),
+        run::RunExit::Stopped => Ok(0),
         run::RunExit::RestartForHistoryRecovery => {
             eprintln!("tenraid recorded a history recovery handoff; restart required");
             // Return through the runtime so active snapshot workers can finish.
-            Ok(ExitCode::from(HISTORY_RECOVERY_EXIT_CODE))
+            Ok(HISTORY_RECOVERY_EXIT_CODE)
         }
     }
 }
@@ -142,9 +156,9 @@ mod tests {
                 finished.send(()).unwrap();
             });
             ready.await?;
-            Ok(ExitCode::from(HISTORY_RECOVERY_EXIT_CODE))
+            Ok(HISTORY_RECOVERY_EXIT_CODE)
         })?;
-        assert_eq!(status, ExitCode::from(HISTORY_RECOVERY_EXIT_CODE));
+        assert_eq!(status, HISTORY_RECOVERY_EXIT_CODE);
         completion.try_recv()?;
         Ok(())
     }

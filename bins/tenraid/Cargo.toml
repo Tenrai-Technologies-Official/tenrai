@@ -7,6 +7,7 @@ license.workspace = true
 
 [features]
 measurement = ["tenrai-node/measurement"]
+compact-state-leaves = ["tenrai-node/compact-state-leaves"]
 
 [dependencies]
 anyhow.workspace = true

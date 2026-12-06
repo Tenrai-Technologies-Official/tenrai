@@ -257,6 +257,84 @@ fn render_storage(out: &mut Exposition, storage: &StorageMemory) {
         "State release writes completed by the background worker",
         release.deferred_writes,
     );
+    render_decoded_state_cache(out, storage);
+}
+
+/// Report decoded trie cache usage and hit counts.
+fn render_decoded_state_cache(out: &mut Exposition, storage: &StorageMemory) {
+    let reads = storage.decoded_state_reads;
+    out.counter(
+        "tenrai_node_decoded_state_cache_hits_total",
+        "State node reads the decoded state cache answered",
+        reads.cache_hits,
+    )
+    .counter(
+        "tenrai_node_decoded_state_cache_misses_total",
+        "State node reads the decoded state cache missed",
+        reads.cache_misses,
+    )
+    .counter(
+        "tenrai_node_decoded_state_store_reads_total",
+        "State nodes read from the database after a cache miss",
+        reads.store_reads,
+    )
+    .family(
+        "tenrai_node_decoded_state_store_read_seconds_total",
+        Kind::Counter,
+        "Seconds spent reading missed state nodes from the database",
+    )
+    .sample(
+        "tenrai_node_decoded_state_store_read_seconds_total",
+        &[],
+        Duration::from_nanos(reads.store_read_nanos).as_secs_f64(),
+    );
+    let Some(cache) = storage.decoded_state_cache else {
+        return;
+    };
+    for (name, help, value) in [
+        (
+            "tenrai_node_shallow_trie_cache_bytes",
+            "Bytes the shallow part of the decoded state cache holds",
+            cache.shallow_bytes as u64,
+        ),
+        (
+            "tenrai_node_shallow_trie_cache_limit_bytes",
+            "Bytes the shallow part of the decoded state cache may hold",
+            cache.shallow_limit_bytes as u64,
+        ),
+        (
+            "tenrai_node_shallow_trie_cache_entries",
+            "Trie nodes the shallow part of the decoded state cache holds",
+            cache.shallow_entries as u64,
+        ),
+        (
+            "tenrai_node_shallow_trie_depth",
+            "Deepest trie level the shallow part keeps",
+            u64::from(cache.shallow_depth),
+        ),
+        (
+            "tenrai_node_decoded_state_cache_general_bytes",
+            "Bytes the decoded state cache holds outside its shallow part",
+            cache.general_bytes as u64,
+        ),
+        (
+            "tenrai_node_decoded_state_cache_general_limit_bytes",
+            "Bytes the decoded state cache may hold outside its shallow part",
+            cache.general_limit_bytes as u64,
+        ),
+        (
+            "tenrai_node_decoded_state_cache_general_entries",
+            "Trie nodes the decoded state cache holds outside its shallow part",
+            cache.general_entries as u64,
+        ),
+    ] {
+        out.gauge(name, help, value);
+    }
+    out.counter(
+        "tenrai_node_shallow_trie_cache_resets_total",
+        "Times a full shallow part of the decoded state cache started over",
+        cache.shallow_resets,
+    );
 }
 
 fn column_gauge(

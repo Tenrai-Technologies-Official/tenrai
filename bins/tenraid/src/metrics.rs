@@ -9,7 +9,8 @@ use std::{
 };
 use tenrai_metrics::{Exposition, Kind};
 use tenrai_node::{
-    CutStep, NodeEvent, NodeHost, SharedCutEngine, Submitted, TraiDagChainStore, sync_status,
+    CutStep, NodeEvent, NodeHost, ProposalGrace, SharedCutEngine, Submitted, TraiDagChainStore,
+    sync_status,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
@@ -17,6 +18,7 @@ mod memory;
 
 const SUBMISSIONS: &str = "tenrai_node_submissions_total";
 const STEPS: &str = "tenrai_node_cut_step_seconds";
+const GRACES: &str = "tenrai_node_proposal_graces_total";
 
 /// Scrape data available without waiting for the engine lock. Read the head
 /// from storage, cut counters from events and pool sizes with a try-lock.
@@ -252,6 +254,14 @@ impl NodeMetrics {
         );
         for step in CutStep::ALL {
             out.buckets(STEPS, &[("step", step.name())], timings.histogram(step));
+        }
+        out.family(
+            GRACES,
+            Kind::Counter,
+            "Proposal waits that went on for their grace, and those whose proposal still did not come",
+        );
+        for grace in ProposalGrace::ALL {
+            out.sample(GRACES, &[("end", grace.name())], timings.graces(grace));
         }
     }
 }

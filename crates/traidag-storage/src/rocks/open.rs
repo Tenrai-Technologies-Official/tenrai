@@ -101,6 +101,8 @@ pub struct TraiDagStore {
     pub(super) package_anchors_read: Arc<AtomicU64>,
     /// Cut checks and installs that wait for or hold the install lock.
     pub(super) cuts_in_store: Arc<AtomicUsize>,
+    /// Set once the node stops, so a walk of a whole state ends instead of holding the stop up.
+    pub(super) stopping: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) package_view_hook: Arc<Mutex<Option<PackageViewHook>>>,
 }
@@ -109,29 +111,25 @@ pub struct TraiDagStore {
 #[cfg(any(test, feature = "test-support"))]
 type PackageViewHook = Box<dyn FnOnce() + Send>;
 
-const STATE_NODE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-/// Separate cache budget for upper trie levels shared by successive cuts.
-const STATE_NODE_SHALLOW_BYTES: usize = 384 * 1024 * 1024;
-
 /// What one cached node costs beside its bytes: the map slot of its 48-byte key, the shared
 /// buffer's header and the allocator's rounding.
 const STATE_NODE_ENTRY_OVERHEAD: usize = 144;
 
-/// Charge each node and its overhead to the cache budget. A small budget leaves
-/// room for the filesystem cache. `TENRAI_STATE_NODE_CACHE_MIB` overrides it.
+/// Apply decoded cache budgets, including measurement overrides when enabled.
 fn state_node_cache() -> NodeCache {
-    let bytes =
-        schema::measured_size("TENRAI_STATE_NODE_CACHE_MIB").unwrap_or(STATE_NODE_CACHE_BYTES);
+    let caches = super::caches::store_caches();
+    let bytes = schema::measured_size("TENRAI_STATE_NODE_CACHE_MIB")
+        .unwrap_or(super::caches::size(caches.decoded_state_cache_bytes));
     // A measurement may give the shallow part another budget, 0 for none, and another depth.
     let shallow = crate::measurement_text("TENRAI_STATE_NODE_SHALLOW_MIB")
         .and_then(|mib| mib.parse::<usize>().ok())
-        .map_or(STATE_NODE_SHALLOW_BYTES, |mib| {
-            mib.saturating_mul(1024 * 1024)
-        });
+        .map_or(
+            super::caches::size(caches.shallow_trie_cache_bytes),
+            |mib| mib.saturating_mul(1024 * 1024),
+        );
     let depth = crate::measurement_text("TENRAI_STATE_NODE_SHALLOW_DEPTH")
         .and_then(|depth| depth.parse::<u16>().ok())
-        .unwrap_or(super::node_cache::SHALLOW_NODE_DEPTH);
+        .unwrap_or(caches.shallow_trie_depth);
     NodeCache::new(
         bytes / STATE_NODE_ENTRY_OVERHEAD,
         bytes,
@@ -243,8 +241,13 @@ impl TraiDagStore {
         let path = path.as_ref();
         let exists = schema::validate_existing_layout(path)?;
         let native_path = super::database_path::for_open(path)?;
+        let mut options = schema::options(!exists, path);
+        // Snapshot restore bypasses the WAL, which RocksDB disallows with log recycling.
+        if exists {
+            options.set_recycle_log_file_num(schema::REUSED_LOG_FILES);
+        }
         let db = Arc::new(DB::open_cf_descriptors(
-            &schema::options(!exists, path),
+            &options,
             native_path.as_ref(),
             schema::descriptors(),
         )?);
@@ -325,6 +328,7 @@ impl TraiDagStore {
             private_from: None,
             package_anchors_read: Arc::default(),
             cuts_in_store: Arc::default(),
+            stopping: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             package_view_hook: Arc::default(),
         }
@@ -344,6 +348,15 @@ impl TraiDagStore {
 
     pub(super) fn cut_store_busy(&self) -> bool {
         self.cuts_in_store.load(Ordering::Acquire) > 0
+    }
+
+    /// Stop full-state scans at their next read.
+    pub fn stop_whole_state_walks(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(super) fn walks_stopped(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Holds a long read of a view back while a cut is checked or installed, so a package walk

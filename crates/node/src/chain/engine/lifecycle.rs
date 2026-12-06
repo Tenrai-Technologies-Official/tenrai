@@ -34,6 +34,7 @@ impl CutEngine {
                 transaction_fit(next.work_body(), next.work_mass())?,
             ),
             transaction_status: TransactionStatusTracker::default(),
+            displaced_transactions: Vec::new(),
             transaction_status_subscriptions: TransactionStatusSubscriptions::default(),
             seats,
             events: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
