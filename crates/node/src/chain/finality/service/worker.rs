@@ -452,7 +452,7 @@ impl AttachedFinalityService {
             return Ok(true);
         }
         if self.follows_sync() {
-            pacemaker.follow_height(self.actor.position().0);
+            self.install_while_syncing(pacemaker)?;
             return Ok(true);
         }
 
@@ -476,6 +476,22 @@ impl AttachedFinalityService {
             }
             followed_view = true;
         }
+    }
+
+    pub(super) fn install_while_syncing(
+        &mut self,
+        pacemaker: &mut Pacemaker,
+    ) -> Result<(), FinalityError> {
+        let since = Instant::now();
+        match self.actor.install_current_certificate() {
+            Ok(progress) => self.handle_progress(progress, since, pacemaker)?,
+            Err(error) if error.is_recoverable_round_fault() => {
+                tracing::debug!(%error, "finality install will retry during sync");
+            }
+            Err(error) => return Err(error),
+        }
+        pacemaker.follow_height(self.actor.position().0);
+        Ok(())
     }
 
     /// Release pacing early after a quorum reports installing the open height.

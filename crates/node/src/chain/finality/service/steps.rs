@@ -58,6 +58,7 @@ impl AttachedFinalityService {
                 }
                 if self.follows_sync() {
                     pacemaker.rearm_current_phase();
+                    self.install_while_syncing(pacemaker)?;
                     return Ok(true);
                 }
                 if self.extend_proposal_wait(pacemaker)? {
@@ -126,8 +127,7 @@ impl AttachedFinalityService {
         Ok(true)
     }
 
-    /// A validator behind the network only follows: the sync collects the open height's
-    /// certified cut, or the sync that installed the head still holds certified cuts above it.
+    /// Sync is collecting the open cut or already has certified cuts beyond the head.
     pub(super) fn follows_sync(&self) -> bool {
         let open = self.actor.position().0;
         (open > 1 && self.node.sync_continues_after(open - 1)) || self.actor.follows_sync()

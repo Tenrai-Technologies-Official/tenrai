@@ -562,9 +562,7 @@ impl FinalityActor {
         Ok(result?)
     }
 
-    /// True while the sync collects the work of the open height's certified cut. That height
-    /// is final already, so the round only follows until the sync installs it; a vote there could
-    /// not change it and would only cost the committee traffic.
+    /// Sync is collecting work for the open height's certified cut.
     pub(in crate::chain) fn follows_sync(&self) -> bool {
         let open = self.position().0;
         open != 0

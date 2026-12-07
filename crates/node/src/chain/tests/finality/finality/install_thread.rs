@@ -224,3 +224,37 @@ fn the_worker_checks_a_proposal_and_runs_the_next_prefix_side_by_side() {
     drop(actor);
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[test]
+fn sync_can_install_a_locally_prepared_cut() {
+    let path = directory("finality-installable-certificate");
+    let engine = test_engine(&path);
+    let proposal = empty_envelope(&engine);
+    let candidate = proposal.candidate();
+    let mut actor = actor(engine);
+    actor
+        .admit(ConsensusMessage::Certificate(certificate(candidate)))
+        .unwrap();
+    assert_eq!(
+        actor.install_current_certificate().unwrap(),
+        FinalityProgress::Pending
+    );
+    assert!(!actor.is_installing());
+    actor
+        .admit(ConsensusMessage::Proposal(Box::new(proposal)))
+        .unwrap();
+    let (done, mut installs) = tokio::sync::mpsc::unbounded_channel();
+    actor.attach_installer(done);
+    assert_eq!(
+        actor.install_current_certificate().unwrap(),
+        FinalityProgress::Pending
+    );
+    assert!(actor.is_installing());
+    assert!(matches!(
+        actor.finish_install(installs.blocking_recv().unwrap()),
+        Ok(FinalityProgress::Finalized(_))
+    ));
+
+    drop(actor);
+    let _ = std::fs::remove_dir_all(path);
+}

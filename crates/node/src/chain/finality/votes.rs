@@ -491,6 +491,20 @@ impl FinalityActor {
         self.installing.is_some()
     }
 
+    /// Install a prepared cut during sync without advancing the voting round.
+    pub(crate) fn install_current_certificate(&mut self) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() || self.handoff.is_some() || self.protected_recovery_pending {
+            return Ok(FinalityProgress::Pending);
+        }
+        let Some(round) = self.round.as_ref() else {
+            return Ok(FinalityProgress::Pending);
+        };
+        let Some(certificate) = round.pending_finality_certificate()? else {
+            return Ok(FinalityProgress::Pending);
+        };
+        self.install_certificate(certificate)
+    }
+
     /// Start of the install for cut pacing.
     pub(crate) fn installing_since(&self) -> Option<std::time::Instant> {
         self.installing.as_ref().map(|installing| installing.since)
