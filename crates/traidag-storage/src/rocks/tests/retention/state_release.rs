@@ -83,6 +83,9 @@ struct Chain {
     deferred: bool,
     /// Holds that job back: cuts are installed and nothing else.
     holding: bool,
+    /// Retain cache updates for the test to apply later.
+    cache_later: bool,
+    later: Vec<crate::InstalledNodes>,
 }
 
 impl Chain {
@@ -103,6 +106,8 @@ impl Chain {
             precheck: false,
             deferred: false,
             holding: false,
+            cache_later: false,
+            later: Vec::new(),
         }
     }
 
@@ -210,7 +215,15 @@ impl Chain {
         );
         if height.is_multiple_of(2) {
             let checked = self.store().check_certified_cut(install, limits()).unwrap();
-            self.store().install_checked_cut(&checked).unwrap();
+            if self.cache_later {
+                let (_, nodes) = self
+                    .store()
+                    .install_checked_cut_cached_later(checked)
+                    .unwrap();
+                self.later.push(nodes);
+            } else {
+                self.store().install_checked_cut(&checked).unwrap();
+            }
         } else {
             self.store()
                 .install_certified_cut(&install, limits())
@@ -745,3 +758,67 @@ mod heap_replay;
 
 #[path = "state_release/precheck_wait.rs"]
 mod precheck_wait;
+
+#[test]
+fn the_node_cache_takes_a_cut_when_its_share_is_applied() {
+    let path = test_directory("state-release-cached-later");
+    let mut chain = Chain::open(&path);
+    chain.store().keep_recent_state_history_for_test();
+    chain.install((&(0..64).collect::<Vec<_>>(), &[]), (&[], &[]));
+    let before = chain.nodes_at(1);
+    chain.cache_later = true;
+    chain.install(
+        (&(64..96).collect::<Vec<_>>(), &(0..8).collect::<Vec<_>>()),
+        (&[], &[]),
+    );
+    let after = chain.nodes_at(2);
+    let written = after.difference(&before).copied().collect::<Vec<_>>();
+    let released = before.difference(&after).copied().collect::<Vec<_>>();
+    assert!(!written.is_empty() && !released.is_empty());
+    let cache = chain.store().nodes();
+    let upper = released
+        .iter()
+        .copied()
+        .filter(|id| cache.holds_shallow(*id))
+        .collect::<Vec<_>>();
+    assert!(
+        !upper.is_empty(),
+        "the head's upper nodes sit in the shallow part"
+    );
+    assert!(written.iter().all(|id| chain.stored(*id)));
+    assert!(written.iter().all(|id| cache.get(*id).is_none()));
+
+    chain.later.pop().unwrap().apply();
+    let cache = chain.store().nodes();
+    assert!(written.iter().all(|id| cache.get(*id).is_some()));
+    assert!(upper.iter().all(|id| !cache.holds_shallow(*id)));
+    assert!(upper.iter().all(|id| cache.get(*id).is_some()));
+    drop(chain);
+    remove_test_directory(path);
+}
+
+/// A share nobody applies still reaches the node cache when it is dropped.
+#[test]
+fn a_dropped_share_of_an_install_still_fills_the_node_cache() {
+    let path = test_directory("state-release-cached-on-drop");
+    let mut chain = Chain::open(&path);
+    chain.install((&(0..64).collect::<Vec<_>>(), &[]), (&[], &[]));
+    let before = chain.nodes_at(1);
+    chain.cache_later = true;
+    chain.install((&(64..96).collect::<Vec<_>>(), &[]), (&[], &[]));
+    let written = chain
+        .nodes_at(2)
+        .difference(&before)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(!written.is_empty());
+
+    drop(chain.later.pop());
+    assert!(
+        written
+            .iter()
+            .all(|id| chain.store().nodes().get(*id).is_some())
+    );
+    drop(chain);
+    remove_test_directory(path);
+}

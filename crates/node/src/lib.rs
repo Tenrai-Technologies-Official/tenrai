@@ -3,6 +3,7 @@
 //! Node services live outside the deterministic TRAIDAG consensus core.
 
 pub(crate) mod api;
+mod block_trace;
 mod chain;
 mod disk_pressure;
 mod genesis;

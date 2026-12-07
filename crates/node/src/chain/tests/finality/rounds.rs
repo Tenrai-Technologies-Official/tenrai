@@ -34,6 +34,8 @@ use tenrai_traidag_storage::{
 mod certificates;
 #[path = "finality/durable_vote_replay.rs"]
 mod durable_vote_replay;
+#[path = "finality/install_thread.rs"]
+mod install_thread;
 #[path = "finality/nil_rounds.rs"]
 mod nil_rounds;
 #[path = "finality/proposals.rs"]

@@ -20,6 +20,7 @@ impl TriePreload {
             .name("trie-preload".to_owned())
             .spawn(move || {
                 tenrai_platform::step_back_this_thread();
+                tenrai_platform::yield_disk_this_thread();
                 let started = Instant::now();
                 match store.preload_shallow_trie(&asked) {
                     Ok(read) => info!(

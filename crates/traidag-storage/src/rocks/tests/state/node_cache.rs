@@ -114,3 +114,43 @@ fn without_a_shallow_part_every_node_takes_the_generations() {
     assert_eq!(cache.shallow_len(), 0);
     assert!(cache.get(id(1)).is_some());
 }
+
+#[test]
+fn a_released_shallow_node_is_read_from_the_generations_until_it_ages_out() {
+    let cache = NodeCache::new(8, 1024, 0).with_shallow_part(64, SHALLOW_NODE_DEPTH);
+    cache.put(id(1_000), branch_at(2));
+    cache.demote(&[id(1_000)]);
+    assert_eq!(
+        cache.shallow_len(),
+        0,
+        "the shallow part keeps live nodes only"
+    );
+    fill(&cache, 0..4);
+    assert!(
+        cache.get(id(1_000)).is_some(),
+        "a reader of the state before still finds it"
+    );
+    assert_eq!(cache.shallow_len(), 0, "a read does not bring it back");
+    fill(&cache, 4..40);
+    assert!(cache.get(id(1_000)).is_none(), "it aged out");
+}
+
+#[test]
+fn many_nodes_go_in_a_few_at_a_time() {
+    let cache = NodeCache::new(10_000, 1 << 20, 0);
+    cache.put_owned((0..3_000).map(|marker| (id(marker), vec![1_u8; 8])));
+    assert!((0..3_000).all(|marker| cache.get(id(marker)).is_some()));
+}
+
+#[test]
+fn a_deleted_node_leaves_every_part_of_the_cache() {
+    let cache = NodeCache::new(8, 1024, 0).with_shallow_part(64, SHALLOW_NODE_DEPTH);
+    cache.put(id(1_000), branch_at(2));
+    cache.put(id(1_001), branch_at(2));
+    cache.demote(&[id(1_000)]);
+    fill(&cache, 0..4);
+    cache.forget(&[id(1_000), id(1_001)]);
+    assert!(cache.get(id(1_000)).is_none());
+    assert!(cache.get(id(1_001)).is_none());
+    assert_eq!(cache.shallow_len(), 0);
+}

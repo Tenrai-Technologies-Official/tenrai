@@ -423,8 +423,11 @@ impl FinalityActor {
         Ok(())
     }
 
-    /// Rebuilds local round state after a concurrent cut commit.
+    /// Rebuild the round after sync. Own installs advance it through `finish_install`.
     pub(crate) fn reconcile_head(&mut self) -> Result<bool, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(false);
+        }
         let head = self.checked_head()?;
         if head == self.observed_head {
             return Ok(false);
@@ -574,15 +577,16 @@ impl FinalityActor {
         self.with_engine_read(CutEngine::next_prefix_run)
     }
 
-    /// The state check of the newest proposal this validator checked, for the prefix worker to
-    /// run while the votes on it are collected; once per proposal. With it comes the next cut's
-    /// prefix on that proposal, to run after the check, unless it has to wait for the install.
+    /// Schedule the proposal's state check and its successor's speculative prefix once.
     pub(in crate::chain) fn next_install_precheck(
         &mut self,
     ) -> Option<(
         crate::chain::install_precheck::InstallPrecheck,
         Option<PrefixRun>,
     )> {
+        if self.installing.is_some() {
+            return None;
+        }
         let (candidate_id, prepared) = self
             .prepared
             .iter()

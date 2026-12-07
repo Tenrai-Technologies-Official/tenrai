@@ -178,6 +178,52 @@ impl CutEngine {
         )
     }
 
+    /// Read the header's verification context and height.
+    pub(crate) fn live_check(
+        &self,
+        header: &tenrai_traidag::WorkHeader,
+    ) -> Result<Option<(u64, LiveCheck)>, CutEngineError> {
+        let height = self
+            .chain
+            .try_finalized_head()?
+            .height()
+            .checked_add(1)
+            .ok_or(crate::chain::follow::FollowError::Height)?;
+        Ok(self
+            .pool
+            .live_check(height, header)?
+            .map(|check| (height, check)))
+    }
+
+    /// Prepare checked work if its anchor and rules still apply.
+    pub(crate) fn prepare_checked_live_work(
+        &mut self,
+        work: &CheckedLiveWork,
+        evidence: LiveWorkEvidence,
+    ) -> Result<Option<PreparedRawWorkAdmission>, CutEngineError> {
+        let head = self.chain.try_finalized_head()?;
+        if head != evidence.state.head() || work.block_id() != evidence.block_id {
+            return Err(CutEngineError::LiveWorkAdmissionStale);
+        }
+        let height = head
+            .height()
+            .checked_add(1)
+            .ok_or(crate::chain::follow::FollowError::Height)?;
+        let Some(verified) = self.pool_mut().accept_checked_live(height, work)? else {
+            return Ok(None);
+        };
+        let snapshot =
+            self.raw_work_authorization_snapshot(height, &verified.header, evidence.state)?;
+        let cache_lease = self.pool().reserve_cache_lease(&verified)?;
+        Ok(Some(PreparedRawWorkAdmission {
+            snapshot,
+            head,
+            availability_height: height,
+            verified,
+            cache_lease,
+        }))
+    }
+
     pub(in crate::chain) fn prepare_live_header_at(
         &mut self,
         height: u64,

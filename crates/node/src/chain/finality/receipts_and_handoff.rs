@@ -106,8 +106,18 @@ impl FinalityActor {
         if self.reconcile_head()? {
             return Ok(false);
         }
-        self.availability_receipt = Some(receipt);
         let (height, view) = self.position();
+        if crate::block_trace::on() {
+            let leader = receipt.proposal().proposer_index();
+            for descriptor in receipt.outcome().descriptors() {
+                crate::block_trace::note(
+                    &descriptor.block_id(),
+                    crate::block_trace::Stage::Certified,
+                    format_args!("height={height} view={view} leader={leader}"),
+                );
+            }
+        }
+        self.availability_receipt = Some(receipt);
         tracing::debug!(
             target: "tenrai_node::finality_timing",
             height,
@@ -172,14 +182,26 @@ impl FinalityActor {
         if self.handoff.is_some() {
             return self.admit_handoff(message);
         }
-        match message {
+        let result = match message {
+            ConsensusMessage::Proposal(_) if self.installing.is_some() => {
+                self.ingress_needs_retry = true;
+                Ok(())
+            }
             ConsensusMessage::Proposal(envelope) => self.admit_proposal(*envelope),
             ConsensusMessage::Vote(vote) => self.admit_vote(vote),
             ConsensusMessage::Certificate(certificate) => self.admit_certificate(certificate),
             ConsensusMessage::HandoffVote(_) | ConsensusMessage::HandoffCertificate(_) => {
                 Err(FinalityError::UnexpectedHandoff)
             }
+        };
+        if let Some(installing) = &self.installing
+            && result
+                .as_ref()
+                .is_err_and(|error| error.requires_finality_halt())
+        {
+            installing.cancel();
         }
+        result
     }
 
     /// Only retained or fully processed payloads may stay deduplicated by the relay.
@@ -203,6 +225,9 @@ impl FinalityActor {
         &mut self,
         permit_finality: bool,
     ) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(FinalityProgress::Pending);
+        }
         if !self.activate_if_eligible()? {
             return Ok(FinalityProgress::Pending);
         }
@@ -291,6 +316,9 @@ impl FinalityActor {
         &mut self,
         permit_finality: bool,
     ) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(FinalityProgress::Pending);
+        }
         // The service's timer belongs to the round it observed before reconciliation.
         // Public sync can install its cut without the cut-feed notice being handled yet.
         let timed_round = self.timeout_round_context();
@@ -333,6 +361,9 @@ impl FinalityActor {
         &mut self,
         permit_finality: bool,
     ) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(FinalityProgress::Pending);
+        }
         // The service's timer belongs to the round it observed before reconciliation.
         // Public sync can install its cut without the cut-feed notice being handled yet.
         let timed_round = self.timeout_round_context();
@@ -370,6 +401,9 @@ impl FinalityActor {
         &mut self,
         permit_finality: bool,
     ) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(FinalityProgress::Pending);
+        }
         // The service's timer belongs to the round it observed before reconciliation.
         // Public sync can install its cut without the cut-feed notice being handled yet.
         let timed_round = self.timeout_round_context();

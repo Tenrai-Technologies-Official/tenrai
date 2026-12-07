@@ -26,12 +26,14 @@ pub(in crate::p2p::swarm::runner) fn dispatch_live_work(
         }
         return;
     }
+    let installing = node.installing();
     while let Ok(permit) = work.live_blocks.clone().try_acquire_owned() {
         let relay = &state.relay;
-        let queued = match state
-            .live_work
-            .take_ready(std::time::Instant::now(), |id| relay.wants(id))
-        {
+        let queued = match state.live_work.take_ready_while(
+            std::time::Instant::now(),
+            |id| relay.wants(id),
+            installing,
+        ) {
             LiveWorkTake::Ready(queued) => queued,
             LiveWorkTake::Deferred => {
                 state
@@ -41,6 +43,15 @@ pub(in crate::p2p::swarm::runner) fn dispatch_live_work(
             }
             LiveWorkTake::Empty => return,
         };
+        crate::block_trace::note(
+            &queued.expected_id,
+            crate::block_trace::Stage::Taken,
+            format_args!(
+                "queue={} free_workers={}",
+                state.live_work.len(),
+                work.live_blocks.available_permits()
+            ),
+        );
         let Some(session_generation) = state
             .sessions
             .get(&queued.peer)

@@ -415,8 +415,9 @@ impl StateReleasePlan {
         self.expired.len()
     }
 
-    pub(super) fn expired_ids(&self) -> &[Hash384] {
-        &self.expired
+    /// The released and the deleted nodes, which the node cache lets go.
+    pub(super) fn into_cache_changes(self) -> (Vec<Hash384>, Vec<Hash384>) {
+        (self.released, self.expired)
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{favor_this_thread, others_step_back, step_back_this_thread};
+use super::{favor_this_thread, others_step_back, step_back_this_thread, yield_disk_this_thread};
 
 #[test]
 fn a_favored_thread_goes_on_working() {
@@ -51,6 +51,37 @@ fn linux_steps_a_thread_back_once_however_often_it_asks() {
     .join()
     .unwrap();
     assert_eq!(after, (before.max(0) + 5).min(19));
+}
+
+#[test]
+fn a_thread_that_yields_the_disk_goes_on_working() {
+    let worked = std::thread::spawn(|| {
+        yield_disk_this_thread();
+        yield_disk_this_thread();
+        std::fs::read_dir(".").is_ok()
+    });
+    assert!(worked.join().unwrap());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linux_moves_only_the_thread_that_yields_the_disk_to_the_idle_class() {
+    use super::imp::{IOPRIO_CLASS_IDLE, IOPRIO_CLASS_SHIFT, IOPRIO_WHO_PROCESS};
+    fn class() -> libc::c_long {
+        // SAFETY: a call with plain values for the calling thread, which 0 names.
+        unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) >> IOPRIO_CLASS_SHIFT }
+    }
+    // A test run started in the idle class already, as under `ionice -c3`, keeps that class.
+    let before = class();
+    let yielded = std::thread::spawn(|| {
+        yield_disk_this_thread();
+        class()
+    })
+    .join()
+    .unwrap();
+    let other = std::thread::spawn(class).join().unwrap();
+    assert_eq!(yielded, libc::c_long::from(IOPRIO_CLASS_IDLE));
+    assert_eq!((class(), other), (before, before));
 }
 
 #[cfg(windows)]

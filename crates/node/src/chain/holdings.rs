@@ -92,6 +92,17 @@ impl HoldingsBook {
                 .reported
                 .is_some_and(|at| now.saturating_duration_since(at) < HELD_LIFETIME)
         });
+        if crate::block_trace::on() {
+            let hex = member.to_hex();
+            let holder = crate::block_trace::short(&hex);
+            for id in ids {
+                crate::block_trace::note(
+                    id,
+                    crate::block_trace::Stage::HeldBy,
+                    format_args!("{holder}"),
+                );
+            }
+        }
         self.members
             .entry(member)
             .or_default()

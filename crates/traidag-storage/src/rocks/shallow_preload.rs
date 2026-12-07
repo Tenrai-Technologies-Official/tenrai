@@ -56,6 +56,7 @@ impl TraiDagStore {
                     scope.spawn(|| {
                         // The node's own work goes first.
                         tenrai_platform::step_back_this_thread();
+                        tenrai_platform::yield_disk_this_thread();
                         while let Some(subtree) = next_subtree(&queue) {
                             if !self.preload_subtree(
                                 *config,

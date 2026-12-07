@@ -6,6 +6,9 @@ impl AttachedFinalityService {
         &mut self,
         allow_local_vote: bool,
     ) -> Result<(), FinalityError> {
+        if self.actor.is_installing() {
+            return Ok(());
+        }
         // Public sync can install a cut before its feed event arrives.
         // Reconcile both rounds with the durable head first.
         self.actor.reconcile_head()?;
@@ -47,6 +50,10 @@ impl AttachedFinalityService {
             LocalActionReadiness::Paused | LocalActionReadiness::Resumed => Ok(false),
             LocalActionReadiness::Ready => {
                 if pacemaker.follow_height(self.actor.position().0) {
+                    return Ok(true);
+                }
+                if self.actor.is_installing() {
+                    pacemaker.rearm_current_phase();
                     return Ok(true);
                 }
                 if self.follows_sync() {

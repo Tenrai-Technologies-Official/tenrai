@@ -127,6 +127,8 @@ pub(super) struct QueuedLiveWork {
     pub(super) work: Box<LiveWork>,
     retry_at: Instant,
     waits_for_cut: bool,
+    /// A retry can wait until the current cut install ends.
+    came_back_busy: bool,
 }
 
 /// What became of offered work; a displaced block can be asked for again.
@@ -141,15 +143,16 @@ pub(super) enum Enqueued {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LiveWorkOutcome {
     Accepted,
-    /// Known already, or the engine was busy.
+    /// Known already, or it waits for a cut.
     Neutral,
+    /// Requeue checked work and return the rate reservation.
+    Busy,
     /// The block comes back once its missing transactions arrive and is charged then.
     Incomplete,
     Rejected,
 }
 
-/// Bounded raw-work backlog between the relay codec and TenQ admission. Rejected work never uses
-/// the rate: the peer's credit pays for it, or else `unproven`.
+/// Bound the live-work backlog, including admission jobs in flight.
 pub(super) struct LiveWorkQueue {
     limits: LiveWorkLimits,
     pending: VecDeque<QueuedLiveWork>,
@@ -240,6 +243,7 @@ impl LiveWorkQueue {
             work: Box::new(work.into()),
             retry_at: Instant::now(),
             waits_for_cut: false,
+            came_back_busy: false,
         });
         match displaced {
             Some((peer, expected_id)) => Enqueued::Displaced { peer, expected_id },
@@ -309,7 +313,7 @@ impl LiveWorkQueue {
         Some((holder, work.expected_id))
     }
 
-    /// Settles what `take_ready` charged; work of a peer removed since then settles nothing.
+    /// Settle the rate charge and free the admission slot.
     pub(super) fn settle(
         &mut self,
         peer: PeerId,
@@ -320,7 +324,8 @@ impl LiveWorkQueue {
         let Some(covered) = self.taken.remove(&(peer, expected_id)) else {
             return;
         };
-        if outcome != LiveWorkOutcome::Neutral {
+        self.release(peer);
+        if !matches!(outcome, LiveWorkOutcome::Neutral | LiveWorkOutcome::Busy) {
             self.early.remove(&(peer, expected_id));
         }
         let work = self.limits.work_bytes;
@@ -331,7 +336,7 @@ impl LiveWorkQueue {
         let credit = match outcome {
             LiveWorkOutcome::Accepted => credit.saturating_add(work).min(self.limits.peer_bytes),
             LiveWorkOutcome::Neutral => return,
-            LiveWorkOutcome::Incomplete => {
+            LiveWorkOutcome::Incomplete | LiveWorkOutcome::Busy => {
                 self.rate.give_back_at(now, bounded_usize(work));
                 return;
             }
@@ -347,14 +352,25 @@ impl LiveWorkQueue {
         }
     }
 
-    /// The oldest ready block, unless the local finality waits for a younger one, as `wanted`
-    /// tells: such blocks go first, at most `MAX_WANTED_IN_A_ROW` in a row ahead of older ready
-    /// work, and other work leaves them the reserve of the rate. Work that waits for a retry, a
-    /// cut or its peer's budget keeps its place, so it holds none of the rest back.
+    #[cfg(test)]
     pub(super) fn take_ready(
         &mut self,
         now: Instant,
         wanted: impl Fn(&Hash384) -> bool,
+    ) -> LiveWorkTake {
+        self.take_ready_while(now, wanted, false)
+    }
+
+    /// The oldest ready block, unless the local finality waits for a younger one, as `wanted`
+    /// tells: such blocks go first, at most `MAX_WANTED_IN_A_ROW` in a row ahead of older ready
+    /// work, and other work leaves them the reserve of the rate. Work that waits for a retry, a
+    /// cut or its peer's budget keeps its place, so it holds none of the rest back; so does work
+    /// that came back busy while a cut is `installing`, so that the new work is checked meanwhile.
+    pub(super) fn take_ready_while(
+        &mut self,
+        now: Instant,
+        wanted: impl Fn(&Hash384) -> bool,
+        installing: bool,
     ) -> LiveWorkTake {
         self.prune_early();
         if self.pending.is_empty() {
@@ -371,6 +387,7 @@ impl LiveWorkQueue {
         let unproven_ready = self.unproven.can_take_at(now, work);
         let ready = |queued: &QueuedLiveWork| {
             !queued.waits_for_cut
+                && !(installing && queued.came_back_busy)
                 && queued.retry_at <= now
                 && (unproven_ready || self.credit.contains_key(&queued.peer))
         };
@@ -411,7 +428,6 @@ impl LiveWorkQueue {
         let covered = self.credit.contains_key(&queued.peer);
         let charged = self.rate.take_at(now, work) && (covered || self.unproven.take_at(now, work));
         debug_assert!(charged, "live-work rate was preflighted");
-        self.release(queued.peer);
         self.taken
             .insert((queued.peer, queued.expected_id), covered);
         LiveWorkTake::Ready(queued)
@@ -434,13 +450,14 @@ impl LiveWorkQueue {
         self.pending.push_back(work);
     }
 
+    /// Takes back work that found the engine busy, into the place it held while taken.
     pub(super) fn requeue(
         &mut self,
         peer: PeerId,
         expected_id: Hash384,
         work: impl Into<LiveWork>,
     ) -> bool {
-        self.readmit(peer, expected_id, work.into(), false)
+        self.readmit(peer, expected_id, work.into(), false, true)
     }
 
     /// Keeps work that builds on a cut this node has not installed yet until the next cut,
@@ -454,7 +471,7 @@ impl LiveWorkQueue {
         let now = Instant::now();
         let since = *self.early.entry((peer, expected_id)).or_insert(now);
         if now.saturating_duration_since(since) <= ANCHOR_WAIT
-            && self.readmit(peer, expected_id, work.into(), true)
+            && self.readmit(peer, expected_id, work.into(), true, false)
         {
             return true;
         }
@@ -511,6 +528,7 @@ impl LiveWorkQueue {
         expected_id: Hash384,
         work: LiveWork,
         waits_for_cut: bool,
+        came_back_busy: bool,
     ) -> bool {
         let bytes = self.limits.work_bytes;
         let peer_used = self.peer_bytes.get(&peer).copied().unwrap_or_default();
@@ -531,6 +549,7 @@ impl LiveWorkQueue {
                 work: Box::new(work),
                 retry_at: now,
                 waits_for_cut,
+                came_back_busy,
             },
             now,
         );
@@ -539,7 +558,11 @@ impl LiveWorkQueue {
 
     pub(super) fn remove_peer(&mut self, peer: PeerId) {
         self.credit.remove(&peer);
+        let taken = self.taken.len();
         self.taken.retain(|(owner, _), _| *owner != peer);
+        for _ in self.taken.len()..taken {
+            self.release(peer);
+        }
         self.early.retain(|(owner, _), _| *owner != peer);
         let mut retained = VecDeque::with_capacity(self.pending.len());
         while let Some(work) = self.pending.pop_front() {
@@ -559,6 +582,27 @@ impl LiveWorkQueue {
 
     pub(super) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Compute request slots after reserving capacity for pending and partial work.
+    pub(super) fn room_for(&self, peer: PeerId, owed: (u64, u64)) -> usize {
+        let peer_held = self
+            .peer_bytes
+            .get(&peer)
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(owed.0);
+        let held = self.queued_bytes.saturating_add(owed.1);
+        let free = self
+            .limits
+            .peer_bytes
+            .saturating_sub(peer_held)
+            .min(self.limits.global_bytes.saturating_sub(held));
+        usize::try_from(free / self.limits.work_bytes.max(1)).unwrap_or(usize::MAX)
+    }
+
+    pub(super) const fn work_bytes(&self) -> u64 {
+        self.limits.work_bytes
     }
 
     fn release(&mut self, peer: PeerId) {
@@ -614,3 +658,7 @@ mod wanted_tests;
 #[cfg(test)]
 #[path = "../tests/work/live_work_retention.rs"]
 mod retention_tests;
+
+#[cfg(test)]
+#[path = "../tests/work/live_work_places.rs"]
+mod places_tests;

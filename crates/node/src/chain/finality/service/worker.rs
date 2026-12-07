@@ -67,6 +67,8 @@ impl AttachedFinalityService {
         let mut storage_paused = false;
         let mut storage_retry_at = Instant::now();
         self.prefixes = Some(PrefixWorker::start());
+        let (installed, mut installs) = tokio::sync::mpsc::unbounded_channel();
+        self.actor.attach_installer(installed);
         let abstained = self.node.abstentions_changed();
         let member_finalized = self.node.member_finalized();
 
@@ -112,8 +114,18 @@ impl AttachedFinalityService {
             let waits_for_view_progress = self.actor.view_join_target()?.is_some();
             note_slow_step("missing work", started);
             let missing_work_check = Instant::now() + MISSING_WORK_CHECK_INTERVAL;
+            let installing = self.actor.is_installing();
 
             tokio::select! {
+                done = installs.recv(), if installing => {
+                    let started = Instant::now();
+                    let since = self.actor.installing_since().map_or(started, Instant::from_std);
+                    let progress = self
+                        .actor
+                        .finish_install(done.ok_or(FinalityError::ServiceThread)?)?;
+                    self.handle_progress(progress, since, &mut pacemaker)?;
+                    note_slow_step("cut install done", started);
+                }
                 () = abstained.notified() => {}
                 () = member_finalized.notified() => {
                     let started = Instant::now();
@@ -285,6 +297,10 @@ impl AttachedFinalityService {
             self.report_availability_ingress(ticket, AvailabilityIngressDisposition::Ahead)?;
             return Ok(());
         }
+        if self.actor.is_installing() {
+            self.report_availability_ingress(ticket, AvailabilityIngressDisposition::Late)?;
+            return Ok(());
+        }
         let allow_local_vote = !self.follows_sync();
         match self
             .availability
@@ -366,6 +382,9 @@ impl AttachedFinalityService {
     /// The relay announces a block once; a validator that missed it, or restarted without it, asks
     /// for exactly the work the waiting proposals name. `true` while such work is still missing.
     pub(super) fn request_missing_work(&mut self) -> Result<bool, FinalityError> {
+        if self.actor.is_installing() {
+            return Ok(false);
+        }
         if self.follows_sync() {
             self.missing_work_requested = None;
             return Ok(false);
@@ -428,6 +447,9 @@ impl AttachedFinalityService {
             LocalActionReadiness::Paused
         ) {
             return Ok(false);
+        }
+        if self.actor.is_installing() {
+            return Ok(true);
         }
         if self.follows_sync() {
             pacemaker.follow_height(self.actor.position().0);

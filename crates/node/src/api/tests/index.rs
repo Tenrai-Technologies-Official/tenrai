@@ -265,3 +265,49 @@ mod forward_history;
 
 #[path = "index/history_ranges.rs"]
 mod history_ranges;
+
+#[tokio::test]
+async fn a_cut_request_waits_a_moment_for_the_address_index() {
+    let path = directory("api-index-wait");
+    let mut engine = engine(&path);
+    engine.advance().unwrap();
+    let chain = engine.chain().clone();
+    let shared = Arc::new(EngineLock::new(engine));
+    let node = NodeHost::new(Arc::clone(&shared));
+    let signer = Arc::new(ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([7; 32])));
+    let (router, feed) = build(node.clone(), signer, RpcLimits::default()).unwrap();
+    indexer::catch_up(&node, &feed).unwrap();
+    for _ in 0..2 {
+        shared.write().unwrap().advance().unwrap();
+    }
+    feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+    let head = chain.finalized_head().unwrap().height();
+    assert!(feed.address_index_height() < Some(head));
+
+    let (status, unavailable) = get(&router, &format!("/v1/cuts/{head}/transactions")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable["message"],
+        "the address index has not reached this cut yet"
+    );
+
+    let indexing = {
+        let (node, feed) = (node.clone(), Arc::clone(&feed));
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::task::spawn_blocking(move || indexer::catch_up(&node, &feed))
+                .await
+                .unwrap()
+                .unwrap();
+        })
+    };
+    let (status, answered) = get(&router, &format!("/v1/cuts/{head}/transactions")).await;
+    indexing.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answered["height"], head);
+
+    drop(router);
+    drop(node);
+    drop(shared);
+    let _ = std::fs::remove_dir_all(path);
+}

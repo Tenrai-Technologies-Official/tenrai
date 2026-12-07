@@ -82,6 +82,10 @@ mod live_work_tests;
 mod compact_admission_tests;
 
 #[cfg(test)]
+#[path = "p2p/tests/relay/checked_admission.rs"]
+mod checked_admission_tests;
+
+#[cfg(test)]
 #[path = "p2p/tests/relay/compact_relay.rs"]
 mod compact_relay_tests;
 

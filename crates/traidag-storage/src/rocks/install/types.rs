@@ -93,6 +93,10 @@ impl StateWrite {
     pub fn value(&self) -> &[u8] {
         &self.value
     }
+
+    pub fn into_parts(self) -> (Hash384, Vec<u8>) {
+        (self.key, self.value)
+    }
 }
 
 /// Append-only auxiliary state written by a validated transition.

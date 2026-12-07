@@ -145,7 +145,7 @@ pub(in crate::p2p::swarm) async fn run(
         history_serve: Arc::new(Semaphore::new(history_serve_capacity)),
         history_serve_capacity,
         sync_validation: Arc::new(Semaphore::new(MAX_BLOCKING_SYNC_VALIDATION_WORK)),
-        live_blocks: Arc::new(Semaphore::new(MAX_BLOCKING_LIVE_BLOCK_WORK)),
+        live_blocks: Arc::new(Semaphore::new(live_block_workers())),
         cut_apply: Arc::new(Semaphore::new(MAX_BLOCKING_CUT_APPLY_WORK)),
         body_serve: Arc::new(Semaphore::new(MAX_BLOCKING_BODY_SERVE_WORK)),
         transactions: Arc::new(Semaphore::new(MAX_BLOCKING_TRANSACTION_WORK)),

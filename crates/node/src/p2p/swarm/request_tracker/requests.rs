@@ -38,6 +38,14 @@ impl PendingByteCapacity {
         true
     }
 
+    /// Bytes reserved for `peer` and for all peers.
+    fn used(&self, peer: PeerId) -> (u64, u64) {
+        (
+            self.per_peer.get(&peer).copied().unwrap_or_default(),
+            self.global_used,
+        )
+    }
+
     pub(super) fn release(&mut self, peer: PeerId, bytes: u64) {
         if bytes == 0 {
             return;
@@ -286,6 +294,12 @@ impl RequestTracker {
             self.capacity.pending(class, peer),
             self.capacity.total(class),
         )
+    }
+
+    /// Bytes of live blocks and of their missing transactions on the way from `peer`, and from
+    /// all peers.
+    pub(in crate::p2p::swarm) fn live_bytes_owed(&self, peer: PeerId) -> (u64, u64) {
+        self.live_bodies.bytes.used(peer)
     }
 
     pub(in crate::p2p::swarm) fn live_work_fetch(

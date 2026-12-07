@@ -669,7 +669,10 @@ impl CutEngine {
         let mut anchors = self.pool.anchors().clone();
         anchors.install(&prepared.certified, prepared.work_anchor.anchor.descriptor)?;
         steps.done("checks");
-        let installed = self.chain.store().install_checked_cut(&prepared.install)?;
+        let (installed, installed_nodes) = self
+            .chain
+            .store()
+            .install_checked_cut_cached_later(prepared.install)?;
         // Clear the stage atomically with the durable head.
         self.staged_cut = None;
         let interval = self
@@ -737,6 +740,15 @@ impl CutEngine {
         );
         let full_anchor = expired.len() - past_window;
         let full_pool = gave_way.len();
+        if crate::block_trace::on() {
+            trace_install(
+                prepared.head.height(),
+                &prepared.registrations,
+                &prepared.work_ids,
+                (&expired, past_window),
+                &gave_way,
+            );
+        }
         expired.extend(gave_way);
         if !expired.is_empty() {
             tracing::debug!(
@@ -839,6 +851,48 @@ impl CutEngine {
             paid: prepared.paid,
             fees: prepared.fees,
             payload: prepared.payload,
+            installed_nodes,
         })
+    }
+}
+
+/// What one installed cut did to each block, for a client that traces blocks.
+/// The first `past_window` expired blocks ran out of their window, the rest found their anchor full.
+fn trace_install(
+    height: u64,
+    registrations: &[WorkRegistration],
+    executed: &[Hash384],
+    (expired, past_window): (&[crate::chain::work_pool::ExpiredWork], usize),
+    gave_way: &[crate::chain::work_pool::ExpiredWork],
+) {
+    use crate::block_trace::{Stage, note};
+    for entry in registrations {
+        note(
+            &entry.registered.block_id(),
+            Stage::Registered,
+            format_args!("height={height}"),
+        );
+    }
+    for id in executed {
+        note(id, Stage::Executed, format_args!("height={height}"));
+    }
+    for (index, work) in expired.iter().enumerate() {
+        let why = if index < past_window {
+            "past_window"
+        } else {
+            "full_anchor"
+        };
+        note(
+            &work.block_id,
+            Stage::Dropped,
+            format_args!("height={height} {why}"),
+        );
+    }
+    for work in gave_way {
+        note(
+            &work.block_id,
+            Stage::Dropped,
+            format_args!("height={height} full_pool"),
+        );
     }
 }

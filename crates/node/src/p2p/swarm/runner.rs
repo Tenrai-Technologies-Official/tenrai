@@ -84,10 +84,13 @@ const SYNC_RESPONSE_BUDGET_SLOTS: usize = 1;
 const RELAY_RESPONSE_BUDGET_SLOTS: usize = 3;
 pub(super) const MAX_RANGE_SERVE_PER_PEER: usize = 1;
 const MAX_BLOCKING_SYNC_VALIDATION_WORK: usize = super::session::SYNC_VALIDATIONS_PER_SESSION;
-/// Live blocks admitted at once. One block's proof of work and signatures are checked outside
-/// the engine lock while the other takes it for a moment, so the queue keeps up with a network
-/// that produces more blocks a second than one admission at a time gets through.
-const MAX_BLOCKING_LIVE_BLOCK_WORK: usize = 2;
+/// Live blocks admitted at once: one per two cores, two to eight. A block's body, proof of work
+/// and signatures are checked outside the engine lock, which each takes only for a moment, so
+/// admissions run side by side; the other half of the cores is left to cut execution and to
+/// transactions.
+fn live_block_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |cores| (cores.get() / 2).clamp(2, 8))
+}
 // A certified chain has one next cut, so two replays can only race each other.
 const MAX_BLOCKING_CUT_APPLY_WORK: usize = 1;
 

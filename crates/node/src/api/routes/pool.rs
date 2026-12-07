@@ -5,6 +5,7 @@ use super::{
     state::ApiState,
     submissions::{CandidateProgress, MiningBusyReason, Outcome},
 };
+use crate::block_trace::{self, Stage};
 use crate::chain::api_limits::RpcLane;
 use crate::p2p::host::Acceptance;
 use axum::{
@@ -244,13 +245,36 @@ pub(crate) async fn mining_candidate(
     State(state): State<ApiState>,
     Json(request): Json<CandidateRequest>,
 ) -> Result<Json<CandidateResponse>, Failure> {
+    let traced = block_trace::on()
+        .then(|| candidate_block_id(&request.header_hex))
+        .flatten();
+    let started = Instant::now();
     let result = admit_candidate(&state, request).await;
+    if let Some(block_id) = traced {
+        let answer = match &result {
+            Ok(response) => response.status.to_owned(),
+            Err(failure) => format!("rejected:{}", failure.message().replace(' ', "_")),
+        };
+        block_trace::note(
+            &block_id,
+            Stage::Submitted,
+            format_args!("{answer} ms={}", started.elapsed().as_millis()),
+        );
+    }
     state.node.submissions().block(match &result {
         Ok(response) if response.status == "known" => Outcome::Known,
         Ok(_) => Outcome::Accepted,
         Err(failure) => Outcome::Rejected(failure.message()),
     });
     result
+}
+
+fn candidate_block_id(header_hex: &str) -> Option<Hash384> {
+    let mut bytes = [0; WORK_HEADER_BYTES];
+    hex::decode_to_slice(header_hex, &mut bytes)
+        .ok()
+        .and_then(|()| WorkHeader::from_bytes(&bytes).ok())
+        .map(|header| header.block_id())
 }
 
 async fn admit_candidate(
@@ -265,14 +289,9 @@ async fn admit_candidate(
     let permit = match state.admit(RpcLane::Mining).await {
         Ok(permit) => permit,
         Err(failure) => {
-            let mut bytes = [0; WORK_HEADER_BYTES];
-            let block_id = hex::decode_to_slice(&request.header_hex, &mut bytes)
-                .ok()
-                .and_then(|_| WorkHeader::from_bytes(&bytes).ok())
-                .map(|header| header.block_id());
             state.node.submissions().mining.busy(
                 MiningBusyReason::LaneTimeout,
-                block_id,
+                candidate_block_id(&request.header_hex),
                 CandidateProgress::default(),
                 started.elapsed(),
             );

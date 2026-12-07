@@ -22,6 +22,6 @@ pub use types::{
 };
 pub(super) use types::{CertifiedCutInstall, ExpectedFinalizedHead};
 pub use validated::{
-    CheckedCutInstall, CutAvailabilityParts, PrecheckedAvailability, ValidatedCutInstall,
-    ValidatedCutInstallError,
+    CheckedCutInstall, CutAvailabilityParts, InstalledNodes, PrecheckedAvailability,
+    ValidatedCutInstall, ValidatedCutInstallError,
 };

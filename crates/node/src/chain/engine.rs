@@ -15,7 +15,9 @@ use super::transaction_status_events::{
     TransactionStatusSubscription, TransactionStatusSubscriptionError,
     TransactionStatusSubscriptions,
 };
-use super::work_pool::{CacheLease, VerifiedRawWork, WorkPool, WorkPoolError};
+use super::work_pool::{
+    CacheLease, CheckedLiveWork, LiveCheck, VerifiedRawWork, WorkPool, WorkPoolError,
+};
 #[cfg(not(test))]
 use rand_core::{OsRng, RngCore};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,6 +101,8 @@ pub struct CutOutcome {
     pub fees: FeeSettlement,
     /// Relay payload for this cut.
     pub payload: super::follow::CutPayload,
+    /// The node cache's share of the install, for the caller to apply after its engine lock.
+    pub installed_nodes: tenrai_traidag_storage::InstalledNodes,
 }
 
 /// Authentication failure found after structural and PoW work checks.
@@ -152,6 +156,7 @@ pub(crate) fn note_engine_lock(
 ) {
     let waited = granted.saturating_duration_since(asked);
     let held = granted.elapsed();
+    crate::block_trace::note_lock(waited, held);
     if waited >= SLOW_ENGINE_LOCK || held >= SLOW_ENGINE_LOCK {
         tracing::debug!(
             target: "tenrai_node::chain::engine::slow_lock",

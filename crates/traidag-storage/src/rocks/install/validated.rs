@@ -25,7 +25,7 @@ use tenrai_traidag::{
 use thiserror::Error;
 
 use super::super::schema;
-pub use super::apply::CheckedCutInstall;
+pub use super::apply::{CheckedCutInstall, InstalledNodes};
 
 mod availability;
 use availability::*;

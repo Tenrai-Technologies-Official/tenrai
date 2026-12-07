@@ -74,6 +74,16 @@ impl PartialWorkQueue {
         self.held
     }
 
+    /// Blocks that wait for their transactions from `peer`, and from all peers.
+    pub(super) fn waiting(&self, peer: PeerId) -> (usize, usize) {
+        (
+            self.peers
+                .get(&peer)
+                .map_or(0, |waiting| waiting.partials.len()),
+            self.held,
+        )
+    }
+
     /// `Err` hands the block back when there is no room; it is fetched again later.
     pub(super) fn push(
         &mut self,

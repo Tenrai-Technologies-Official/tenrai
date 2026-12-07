@@ -13,6 +13,11 @@ pub fn others_step_back() {
     imp::others_step_back();
 }
 
+/// Set idle I/O priority for the calling thread on Linux.
+pub fn yield_disk_this_thread() {
+    imp::yield_disk();
+}
+
 /// Lower the calling thread's scheduling priority for background work.
 /// Windows also lowers its file-cache priority. Use on dedicated threads
 /// because restoring priority can require privileges.
@@ -39,6 +44,8 @@ mod imp {
     }
 
     pub(super) fn others_step_back() {}
+
+    pub(super) fn yield_disk() {}
 
     pub(super) fn step_back() {
         let memory = MEMORY_PRIORITY_INFORMATION {
@@ -70,6 +77,8 @@ mod imp {
 
     pub(super) fn others_step_back() {}
 
+    pub(super) fn yield_disk() {}
+
     pub(super) fn step_back() {
         // SAFETY: a call with plain values that concerns the calling thread alone.
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
@@ -86,6 +95,12 @@ mod imp {
 
     /// The threads that could not rise, until the others have stepped back.
     static NOT_RISEN: Mutex<Option<Vec<libc::pid_t>>> = Mutex::new(Some(Vec::new()));
+
+    /// `ioprio_set` names one thread by its id, 0 for the calling one.
+    pub(super) const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    /// Served when no request of another class waits.
+    pub(super) const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+    pub(super) const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
 
     pub(super) fn favor() {
         // SAFETY: a call with plain values; Linux keeps a nice value per thread, and 0 names the
@@ -122,6 +137,19 @@ mod imp {
         }
     }
 
+    pub(super) fn yield_disk() {
+        // SAFETY: a call with plain values for the calling thread, which 0 names; moving its own
+        // requests to the idle class needs no rights.
+        unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0,
+                IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+            )
+        };
+    }
+
     pub(super) fn step_back() {
         // SAFETY: calls with plain values for the calling thread, which 0 names; raising its own
         // nice value needs no rights. Behind the threads that stepped back, too.
@@ -142,6 +170,8 @@ mod imp {
     pub(super) fn favor() {}
 
     pub(super) fn others_step_back() {}
+
+    pub(super) fn yield_disk() {}
 
     pub(super) fn step_back() {}
 }

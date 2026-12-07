@@ -15,9 +15,11 @@ use tenrai_traidag::{
 };
 use thiserror::Error;
 
+mod live_check;
 mod wanted;
 
 mod verified;
+pub(crate) use live_check::{CheckedLiveWork, FailedLiveCheck, LiveCheck};
 use verified::*;
 
 /// Caches only structural failures of the work under the checked rules.

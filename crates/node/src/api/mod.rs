@@ -47,6 +47,8 @@ mod spends;
 mod staking_routes;
 mod state;
 pub(crate) mod submissions;
+#[path = "routes/trace.rs"]
+pub(crate) mod trace_routes;
 #[path = "routes/transaction.rs"]
 mod transaction_routes;
 mod unbonding;
@@ -595,6 +597,7 @@ fn mining_control_router(state: ApiState, signing: signing::Signing) -> Router {
         .route("/v1/events", get(events))
         .route("/v1/mining/templates", post(pool_routes::mining_template))
         .route("/v1/mining/candidates", post(pool_routes::mining_candidate))
+        .route("/v1/trace/blocks", get(trace_routes::blocks))
         .layer(axum::middleware::from_fn_with_state(
             signing,
             signing::sign_responses,

@@ -41,6 +41,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 mod lifecycle;
+mod live_admission;
 mod own_vote_replay;
 use own_vote_replay::OwnVoteReplay;
 pub(crate) use own_vote_replay::{OwnReplayItem, OwnVoteRound, OwnVoteSnapshot};
@@ -76,6 +77,9 @@ pub struct NodeHost {
     chain: ChainStore,
     /// The engine's pooled blocks and transactions, served without its lock.
     served: Arc<crate::chain::served::ServedIndex>,
+    /// What relayed blocks of each anchor were last checked against, for checks while a cut
+    /// install holds the engine.
+    kept_checks: Arc<live_admission::KeptChecks>,
     /// The last status read, which answers while a cut install holds the store.
     last_status: Arc<Mutex<Option<LocalSyncStatus>>>,
     metrics: Arc<crate::p2p::metrics::SwarmMetrics>,

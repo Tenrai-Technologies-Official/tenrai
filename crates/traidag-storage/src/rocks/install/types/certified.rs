@@ -182,6 +182,10 @@ impl CertifiedCutInstall {
         &self.state_nodes
     }
 
+    pub(in crate::rocks::install) fn into_state_nodes(self) -> Vec<StateWrite> {
+        self.state_nodes
+    }
+
     pub(in crate::rocks::install) fn state_values(&self) -> &[StateWrite] {
         &self.state_values
     }

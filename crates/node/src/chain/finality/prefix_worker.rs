@@ -133,25 +133,41 @@ impl Shared {
         }
     }
 
-    /// The next cut's prefix runs on the new state only once the store accepted it for the
-    /// install on this head.
+    /// Check the install and compute its successor's speculative prefix concurrently.
     fn run_precheck(precheck: InstallPrecheck, next_prefix: Option<PrefixRun>) {
-        let started = Instant::now();
-        let height = precheck.height();
-        match precheck.run() {
-            Ok(true) => {
+        std::thread::scope(|scope| {
+            let alongside = next_prefix.as_ref().and_then(|run| {
+                std::thread::Builder::new()
+                    .name("cut-prefix-next".into())
+                    .spawn_scoped(scope, || Self::run_prefix(run))
+                    .inspect_err(|error| {
+                        tracing::debug!(%error, "no thread for the next cut prefix; it runs after the check");
+                    })
+                    .ok()
+            });
+            let started = Instant::now();
+            let height = precheck.height();
+            let checked = match precheck.run() {
+                Ok(checked) => checked,
+                Err(error) => {
+                    tracing::debug!(height, %error, "cut state could not be checked ahead");
+                    false
+                }
+            };
+            if checked {
                 tracing::debug!(
                     height,
                     millis = started.elapsed().as_millis(),
                     "cut state checked ahead"
                 );
-                if let Some(run) = next_prefix {
-                    Self::run_prefix(&run);
-                }
             }
-            Ok(false) => {}
-            Err(error) => tracing::debug!(height, %error, "cut state could not be checked ahead"),
-        }
+            if alongside.is_none()
+                && checked
+                && let Some(run) = &next_prefix
+            {
+                Self::run_prefix(run);
+            }
+        });
     }
 
     /// A waiting prefix run goes before the paths and a waiting check; all are taken at once.

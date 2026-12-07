@@ -205,6 +205,11 @@ pub(super) fn apply_ready_cut(
 }
 
 pub(super) fn announce_work(state: &mut RunnerState, id: Hash384) {
+    crate::block_trace::note(
+        &id,
+        crate::block_trace::Stage::Relayed,
+        format_args!("peers={}", state.sessions.len()),
+    );
     let now = std::time::Instant::now();
     let object = InventoryId::Work(id);
     state.relay.mark_known(object, now);
@@ -502,9 +507,18 @@ pub(super) fn dispatch_relay(
         let requests = &state.requests;
         let waiting = &state.waiting_transactions;
         let silence = &state.silence;
+        let (live_work, partial_work) = (&state.live_work, &state.partial_work);
         let Some(fetch) = state.relay.next_fetch(now, |peer, slot| {
             // A full pool would only throw the bodies away; they stay queued instead.
             if !transaction_room && matches!(slot, RelaySlot::Transactions) {
+                return FetchReadiness::Deferred;
+            }
+            // Blocks are asked for only while a whole batch finds its place in the live queue
+            // when it arrives, so none is turned away and asked for again.
+            if matches!(slot, RelaySlot::Work)
+                && live_room(live_work, partial_work, requests, peer)
+                    < crate::p2p::wire::MAX_LIVE_WORK_IDS
+            {
                 return FetchReadiness::Deferred;
             }
             relay_fetch_readiness(node, sessions, requests, waiting, silence, peer, slot)
@@ -578,6 +592,30 @@ fn fetches_whole(state: &RunnerState, peer: PeerId, ids: &[Hash384]) -> bool {
     ids.len() <= PeerSession::bodies_per_request()
         && ids.iter().all(|id| state.relay.wants(id))
         && state.requests.has_wanted_body_slot(peer)
+}
+
+/// Blocks the live queue still has places for from `peer`, past those it holds, those on their way
+/// and those waiting for their transactions.
+fn live_room(
+    live_work: &super::super::live_work::LiveWorkQueue,
+    partial_work: &super::super::partial_work::PartialWorkQueue,
+    requests: &RequestTracker,
+    peer: PeerId,
+) -> usize {
+    let (peer_waiting, waiting) = partial_work.waiting(peer);
+    let bytes = |blocks: usize| {
+        u64::try_from(blocks)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(live_work.work_bytes())
+    };
+    let (peer_owed, owed) = requests.live_bytes_owed(peer);
+    live_work.room_for(
+        peer,
+        (
+            peer_owed.saturating_add(bytes(peer_waiting)),
+            owed.saturating_add(bytes(waiting)),
+        ),
+    )
 }
 
 /// A silent peer gets no new fetch: what it was asked for is asked of the next provider.

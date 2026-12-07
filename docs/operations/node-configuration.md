@@ -146,6 +146,21 @@ and logging policy.
 and the miner cut stream. Local miners and the Stratum bridge use it instead of
 the public RPC listener.
 
+To follow work blocks through a node, stream its block trace from the same
+listener, for example
+`curl -sN 'http://127.0.0.1:28702/v1/trace/blocks?seconds=900' > blocks.txt`.
+Each line is `<unix millis> <block> <stage> <detail>`, with the first 24 hex
+digits of the block ID. The stages are `submitted` (a miner or pool handed the
+block to this node, with the answer), `announced` and `queued` (a peer offered
+it), `deferred` (the admission queue was full; it is fetched again later),
+`admitted` (accepted, or the reason it was not), `relayed`, `held_by` (a
+committee member reported holding it), `skipped` and `named` (a local
+availability proposal left it out, with the reason, or named it), `certified`,
+`registered`, `executed` and `dropped` (it left the pool unregistered, with the
+reason). Lines with the block `-` report the trace itself, such as lines that
+did not fit the backlog. Tracing runs only while one client streams, for at most
+two hours, and costs nothing otherwise; a second client gets 409.
+
 Mining requires synchronization within two cuts of the reported peer height.
 The node corroborates that height with two authenticated peers when available.
 A node that was synchronized within the last 30 seconds can still serve work

@@ -19,7 +19,11 @@ pub(crate) async fn cut_changes(
     state: &ApiState,
     height: u64,
 ) -> Result<Arc<[LockChange]>, Failure> {
-    indexed_through(state, height)?;
+    indexed_through(state, height).await?;
+    read_cut_changes(state, height).await
+}
+
+async fn read_cut_changes(state: &ApiState, height: u64) -> Result<Arc<[LockChange]>, Failure> {
     if let Some(held) = state.feed.changes_at(height) {
         return Ok(held);
     }
@@ -37,8 +41,8 @@ pub(crate) async fn spent_in(
     state: &ApiState,
     height: u64,
 ) -> Result<BTreeMap<Hash384, Records>, Failure> {
-    indexed_through(state, height)?;
-    Ok(cut_changes(state, height)
+    indexed_through(state, height).await?;
+    Ok(read_cut_changes(state, height)
         .await
         .map(|changes| in_cut(&changes))
         .unwrap_or_default())

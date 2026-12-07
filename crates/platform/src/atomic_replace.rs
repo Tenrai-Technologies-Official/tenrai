@@ -165,9 +165,64 @@ fn replace(_: &Path, _: &Path) -> io::Result<()> {
     ))
 }
 
-#[cfg(unix)]
+/// Rename without overwriting a concurrent writer.
+#[cfg(target_os = "linux")]
 fn install(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
+    let (from, to) = (c_path(source)?, c_path(destination)?);
+    // SAFETY: both paths are NUL-terminated and live through the call, which only reads them.
+    let renamed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            install_by_link(source, destination)
+        }
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn install(source: &Path, destination: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(source)?, c_path(destination)?);
+    // SAFETY: both paths are NUL-terminated and live through the call, which only reads them.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOTSUP | libc::EINVAL) => install_by_link(source, destination),
+        _ => Err(error),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+fn install(source: &Path, destination: &Path) -> io::Result<()> {
+    install_by_link(source, destination)
+}
+
+/// Publish without replacing an existing destination, then remove the staging name.
+#[cfg(unix)]
+fn install_by_link(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(source, destination)?;
+    fs::remove_file(source)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path holds a NUL byte"))
 }
 
 #[cfg(windows)]

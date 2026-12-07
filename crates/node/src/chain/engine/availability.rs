@@ -1,4 +1,16 @@
 use super::*;
+use crate::block_trace::{self, Stage};
+
+/// Why a local availability proposal left a block out, or that it named it.
+fn trace_choice(work: &VerifiedRawWork, stage: Stage, height: u64, view: u64, why: &str) {
+    if block_trace::on() {
+        block_trace::note(
+            &work.header.block_id(),
+            stage,
+            format_args!("height={height} view={view} {why}"),
+        );
+    }
+}
 
 impl CutEngine {
     fn build_local_availability_transition(
@@ -50,13 +62,24 @@ impl CutEngine {
             quorum_held = held.as_ref().map(BTreeSet::len),
             "local availability candidates"
         );
+        let skip = |work: &VerifiedRawWork, why: &str| {
+            trace_choice(work, Stage::Skipped, height, view, why);
+        };
         for work in settled.into_iter().filter(|work| {
-            held.as_ref()
-                .is_none_or(|held| held.contains(&work.header.block_id()))
+            let quorum = held
+                .as_ref()
+                .is_none_or(|held| held.contains(&work.header.block_id()));
+            if !quorum {
+                skip(work, "not_held_by_quorum");
+            }
+            quorum
         }) {
             let anchor = match self.pool.anchors().resolve(work.header.work_ref(), height) {
                 Ok(anchor) => anchor,
-                Err(tenrai_traidag::AnchorIndexError::RegistrationOutsideWindow) => continue,
+                Err(tenrai_traidag::AnchorIndexError::RegistrationOutsideWindow) => {
+                    skip(&work, "outside_window");
+                    continue;
+                }
                 Err(error) => return Err(WorkPoolError::from(error).into()),
             };
             let anchor_height = anchor.finalized_height();
@@ -65,6 +88,7 @@ impl CutEngine {
                 .checked_add(anchor.registration_window_heights())
                 .ok_or(WorkPoolError::QueueAccounting)?;
             if height >= window_end {
+                skip(&work, "window_ended");
                 continue;
             }
             let remaining = daa
@@ -72,6 +96,7 @@ impl CutEngine {
                 .map_err(WorkPoolError::from)?;
             let reserved_for_anchor = reserved.get(&anchor_height).copied().unwrap_or(0);
             if reserved_for_anchor >= remaining {
+                skip(&work, "anchor_full");
                 continue;
             }
 
@@ -83,6 +108,7 @@ impl CutEngine {
                 .max()
                 .unwrap_or(0);
             if valid_from > window_end {
+                skip(&work, "not_valid_in_window");
                 continue;
             }
             let work_authorizations =
@@ -108,11 +134,19 @@ impl CutEngine {
             let Some(next_authorizations) = authorizations.checked_add(work_authorizations) else {
                 return Err(WorkPoolError::QueueAccounting.into());
             };
-            if next_entries > max_entries
-                || next_encoded_bytes > limits.max_encoded_bytes
-                || next_logical_mass > limits.max_logical_mass
-                || next_authorizations > limits.max_authorizations
-            {
+            let over = if next_entries > max_entries {
+                Some("cap_blocks")
+            } else if next_encoded_bytes > limits.max_encoded_bytes {
+                Some("cap_bytes")
+            } else if next_logical_mass > limits.max_logical_mass {
+                Some("cap_mass")
+            } else if next_authorizations > limits.max_authorizations {
+                Some("cap_authorizations")
+            } else {
+                None
+            };
+            if let Some(over) = over {
+                skip(&work, over);
                 continue;
             }
 
@@ -139,17 +173,29 @@ impl CutEngine {
             profile.availability_queue_limits(),
             limits,
         )?;
+        for work in admitted.iter().skip(kept) {
+            skip(work, "queue_limit");
+        }
         admitted.truncate(kept);
         let finalized = self.finalized_admissions(previous_cut_id, &transition)?;
         if finalized.is_empty() {
+            for work in &admitted {
+                trace_choice(work, Stage::Named, height, view, "local");
+            }
             return Ok(transition);
         }
         tracing::warn!(
             blocks = finalized.len(),
             "the work pool held finalized blocks; the proposal leaves them out"
         );
-        admitted.retain(|work| !finalized.contains(&work.header.block_id()));
-        let (transition, _) = AvailabilityTransition::build_fitting(
+        admitted.retain(|work| {
+            let fresh = !finalized.contains(&work.header.block_id());
+            if !fresh {
+                skip(work, "already_finalized");
+            }
+            fresh
+        });
+        let (transition, kept) = AvailabilityTransition::build_fitting(
             &self.availability_queue,
             context,
             &admitted
@@ -160,6 +206,13 @@ impl CutEngine {
             limits,
         )?;
         self.ensure_availability_admissions_unregistered(previous_cut_id, &transition)?;
+        for (index, work) in admitted.iter().enumerate() {
+            if index < kept {
+                trace_choice(work, Stage::Named, height, view, "local");
+            } else {
+                skip(work, "queue_limit");
+            }
+        }
         Ok(transition)
     }
 

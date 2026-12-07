@@ -3,9 +3,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tenrai_client_api::{
     ApiVersion, BlockSummary, ChainRates, CutSummary, RewardReference, SocketEvent,
@@ -58,7 +58,7 @@ pub(crate) struct Feed {
     blocks: Mutex<VecDeque<BlockSummary>>,
     transactions: Mutex<VecDeque<TransactionSummary>>,
     events: broadcast::Sender<SocketEvent>,
-    address_index: AtomicU64,
+    address_index: watch::Sender<u64>,
     watched: Mutex<BTreeMap<SpendLock, usize>>,
     mempool_listeners: AtomicUsize,
 }
@@ -77,7 +77,7 @@ impl Feed {
             blocks: Mutex::new(VecDeque::with_capacity(RECENT_BLOCKS)),
             transactions: Mutex::new(VecDeque::with_capacity(RECENT_TRANSACTIONS)),
             events: broadcast::channel(EVENT_BUFFER).0,
-            address_index: AtomicU64::new(NO_INDEX),
+            address_index: watch::channel(NO_INDEX).0,
             watched: Mutex::new(BTreeMap::new()),
             mempool_listeners: AtomicUsize::new(0),
         })
@@ -92,12 +92,19 @@ impl Feed {
     }
 
     pub(crate) fn address_index_height(&self) -> Option<u64> {
-        let height = self.address_index.load(Ordering::Acquire);
+        let height = *self.address_index.borrow();
         (height != NO_INDEX).then_some(height)
     }
 
     pub(crate) fn set_address_index_height(&self, height: u64) {
-        self.address_index.store(height, Ordering::Release);
+        self.address_index.send_replace(height);
+    }
+
+    /// Whether the address index reaches `height` within `wait`.
+    pub(crate) async fn address_index_reaches(&self, height: u64, wait: Duration) -> bool {
+        let mut indexed = self.address_index.subscribe();
+        let reached = indexed.wait_for(|indexed| *indexed != NO_INDEX && *indexed >= height);
+        matches!(tokio::time::timeout(wait, reached).await, Ok(Ok(_)))
     }
 
     pub(crate) fn watch(&self, locks: &[SpendLock]) -> Result<(), WatchError> {

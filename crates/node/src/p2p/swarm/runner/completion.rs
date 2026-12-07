@@ -257,14 +257,37 @@ pub(super) fn handle_completion(
                     LiveWorkOutcome::Accepted
                 }
                 crate::p2p::host::LiveWorkAdmission::Accepted(Acceptance::Known)
-                | crate::p2p::host::LiveWorkAdmission::Busy(_)
                 | crate::p2p::host::LiveWorkAdmission::Early(_) => LiveWorkOutcome::Neutral,
+                crate::p2p::host::LiveWorkAdmission::Busy(_) => LiveWorkOutcome::Busy,
                 crate::p2p::host::LiveWorkAdmission::Incomplete(_) => LiveWorkOutcome::Incomplete,
                 crate::p2p::host::LiveWorkAdmission::Rejected(_) => LiveWorkOutcome::Rejected,
             };
             state
                 .live_work
                 .settle(peer, expected_id, outcome, std::time::Instant::now());
+            if crate::block_trace::on() {
+                let name = peer.to_base58();
+                let from = crate::block_trace::short(&name);
+                let answer = match &result {
+                    crate::p2p::host::LiveWorkAdmission::Accepted(Acceptance::Accepted) => {
+                        "accepted".to_owned()
+                    }
+                    crate::p2p::host::LiveWorkAdmission::Accepted(Acceptance::Known) => {
+                        "known".to_owned()
+                    }
+                    crate::p2p::host::LiveWorkAdmission::Busy(_) => "busy".to_owned(),
+                    crate::p2p::host::LiveWorkAdmission::Early(_) => "early".to_owned(),
+                    crate::p2p::host::LiveWorkAdmission::Incomplete(_) => "incomplete".to_owned(),
+                    crate::p2p::host::LiveWorkAdmission::Rejected(error) => {
+                        format!("rejected:{}", error.to_string().replace(' ', "_"))
+                    }
+                };
+                crate::block_trace::note(
+                    &expected_id,
+                    crate::block_trace::Stage::Admitted,
+                    format_args!("peer={from} {answer}"),
+                );
+            }
             match result {
                 crate::p2p::host::LiveWorkAdmission::Accepted(
                     Acceptance::Accepted | Acceptance::Known,
@@ -306,6 +329,7 @@ pub(super) fn handle_completion(
                         );
                     }
                 }
+                // Back into the place it held while taken, with what was checked of it.
                 crate::p2p::host::LiveWorkAdmission::Busy(work) => {
                     state.wanted_timeline.detour(expected_id, Detour::Busy);
                     let fetch = RelayFetch::Work {

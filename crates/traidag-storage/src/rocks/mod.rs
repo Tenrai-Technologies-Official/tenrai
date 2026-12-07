@@ -290,7 +290,7 @@ pub use install::{
     ApplicationColumn, ApplicationRecord, CertifiedCutInstallError, CertifiedCutInstallLimits,
     CertifiedCutInstallLimitsError, CertifiedCutInstallOutcome, CertifiedCutRecordLimits,
     CheckedCutInstall, CutAvailabilityParts, GenesisBootstrapError, GenesisStateBootstrapError,
-    GenesisStateNodes, GenesisStateNodesError, MAX_GENESIS_STATE_BYTES,
+    GenesisStateNodes, GenesisStateNodesError, InstalledNodes, MAX_GENESIS_STATE_BYTES,
     MAX_GENESIS_STATE_NODE_BYTES, MAX_GENESIS_STATE_NODES, PrecheckedAvailability, StateWrite,
     ValidatedCutInstall, ValidatedCutInstallError,
 };

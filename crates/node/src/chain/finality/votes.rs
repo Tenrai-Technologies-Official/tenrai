@@ -393,6 +393,9 @@ impl FinalityActor {
         &mut self,
         certificate: Certificate,
     ) -> Result<FinalityProgress, FinalityError> {
+        if self.installing.is_some() {
+            return Ok(FinalityProgress::Pending);
+        }
         let started = std::time::Instant::now();
         let candidate_id = certificate.body().value_digest();
         if self.blocked_certificates.contains(&candidate_id) {
@@ -404,16 +407,15 @@ impl FinalityActor {
         if prepared.candidate().id() != candidate_id {
             return Err(FinalityError::MissingPreparedProposal);
         }
-        let envelope = prepared.envelope().clone();
         let predecessor = prepared.predecessor();
         if self.head_changed(predecessor)? {
             self.rebase()?;
             return Ok(FinalityProgress::Pending);
         }
-        let retry = ConsensusMessage::Proposal(Box::new(envelope.clone()));
         match self.with_engine_read(|engine| engine.ensure_prepared_proposal_artifacts(prepared)) {
             Ok(()) => {}
             Err(FinalityError::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact))) => {
+                let retry = ConsensusMessage::Proposal(Box::new(prepared.envelope().clone()));
                 if self.can_defer_message(&retry)? {
                     self.defer_message(retry)?;
                 }
@@ -436,52 +438,8 @@ impl FinalityActor {
         }
         let mut steps = super::super::engine::StepClock::new(started);
         steps.done("artifacts");
-        let prepared = self
-            .prepared
-            .remove(&candidate_id)
-            .expect("the prepared proposal was checked above");
-        let prechecked = self
-            .prechecked_availability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let candidate = match self.with_engine_copy(|engine| {
-            engine.prepare_certified_proposal_candidate(prepared, certificate.clone(), prechecked)
-        }) {
-            Ok(candidate) => candidate,
-            Err(FinalityError::Engine(CutEngineError::HeadMoved)) => {
-                self.rebase()?;
-                return Ok(FinalityProgress::Pending);
-            }
-            Err(FinalityError::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact))) => {
-                return Err(FinalityError::Engine(CutEngineError::Pool(
-                    WorkPoolError::MissingArtifact,
-                )));
-            }
-            Err(FinalityError::Engine(error)) => {
-                if self.head_changed(predecessor)? {
-                    self.rebase()?;
-                    return Ok(FinalityProgress::Pending);
-                }
-                tracing::warn!(%error, "certified proposal could not be prepared");
-                self.blocked_certificates.insert(candidate_id);
-                return Ok(FinalityProgress::Pending);
-            }
-            Err(error) => return Err(error),
-        };
-        steps.done("prepare");
-        let chain = self.chain()?;
-        let cleanup_limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
         let body = certificate.body();
-        let signers = certificate
-            .signatures()
-            .iter()
-            .map(|signed| signed.signer_index)
-            .collect::<BTreeSet<_>>();
-        // Journal the certificate so restart can finish an interrupted install.
-        // Peers already hold the precommits. A peer missing them can
-        // request the certificate or obtain the finalized cut during sync.
-        let message = ConsensusMessage::Certificate(certificate);
+        let message = ConsensusMessage::Certificate(certificate.clone());
         let outbound = ValidatorOutboundMessage::new(
             ValidatorOutboundClass::Certificate,
             body.chain_id(),
@@ -492,39 +450,87 @@ impl FinalityActor {
                 .encode()
                 .map_err(|_| FinalityError::OutboundMalformed)?,
         )?;
-        chain.store().record_certified_outbound(body, outbound)?;
-        steps.done("journal");
-
-        let mut retire_through = None;
-        let install = {
-            let (at, asked) = (std::panic::Location::caller(), std::time::Instant::now());
-            let mut engine = self
-                .engine
-                .write_first()
-                .map_err(|_| FinalityError::LockPoisoned)?;
-            let granted = std::time::Instant::now();
-            let install = engine
-                .install_candidate_before_voted_work_retirement(candidate, &mut retire_through);
-            drop(engine);
-            super::super::engine::note_engine_lock(at, asked, granted);
-            install
+        let prepared = self
+            .prepared
+            .remove(&candidate_id)
+            .expect("the prepared proposal was checked above");
+        let prechecked = self
+            .prechecked_availability
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.installing = Some(Installing {
+            certificate: certificate.clone(),
+            predecessor,
+            since: started,
+            cancelled: Arc::clone(&cancelled),
+        });
+        let job = installer::InstallJob {
+            prepared,
+            certificate,
+            prechecked,
+            journal: (body, outbound),
+            cancelled,
+            steps,
         };
-        steps.done("install");
-        // The cut may be durable even if updating the local pool failed.
-        if let Some(height) = retire_through {
-            CutEngine::retire_voted_work(chain.store(), height);
-        }
-        steps.done("voted_work");
-        let outcome = match install {
-            Ok(outcome) => outcome,
-            Err(CutEngineError::HeadMoved) => {
+        let job = match &self.installer {
+            Some(installer) => match installer.submit(job) {
+                None => return Ok(FinalityProgress::Pending),
+                Some(job) => job,
+            },
+            None => job,
+        };
+        let (done, leftovers) = installer::install(&self.engine, job);
+        leftovers.finish(self.chain.store());
+        self.finish_install(done)
+    }
+
+    /// A cut is being installed and the next signing round is still closed.
+    pub(crate) const fn is_installing(&self) -> bool {
+        self.installing.is_some()
+    }
+
+    /// Start of the install for cut pacing.
+    pub(crate) fn installing_since(&self) -> Option<std::time::Instant> {
+        self.installing.as_ref().map(|installing| installing.since)
+    }
+
+    /// Open the next round after the install completes.
+    pub(super) fn finish_install(
+        &mut self,
+        done: installer::InstallDone,
+    ) -> Result<FinalityProgress, FinalityError> {
+        let Some(installing) = self.installing.take() else {
+            return Ok(FinalityProgress::Pending);
+        };
+        let installer::InstallDone { result, mut steps } = done;
+        steps.done("handed_back");
+        let installed = match result {
+            Ok(installed) => installed,
+            Err(installer::InstallFailure::Panicked(panic)) => std::panic::resume_unwind(panic),
+            Err(installer::InstallFailure::Prepare(error)) => {
+                return self.after_failed_prepare(&installing, error);
+            }
+            Err(installer::InstallFailure::Write(FinalityError::Engine(
+                CutEngineError::HeadMoved,
+            ))) => {
                 self.rebase()?;
                 return Ok(FinalityProgress::Pending);
             }
-            Err(error) => return Err(error.into()),
+            Err(installer::InstallFailure::Write(error)) => return Err(error),
         };
-        let head = outcome.head;
-        self.installed_cut = Some(outcome.payload.announcement());
+        let certificate = installing.certificate;
+        let chain = self.chain()?;
+        let cleanup_limits = ProposalEnvelopeLimits::for_rules(chain.rules())?;
+        let body = certificate.body();
+        let signers = certificate
+            .signatures()
+            .iter()
+            .map(|signed| signed.signer_index)
+            .collect::<BTreeSet<_>>();
+        let head = installed.head;
+        self.installed_cut = Some(installed.announcement);
         if let Some(retain_from) = head.height().checked_add(1)
             && let Err(error) = chain
                 .store()
@@ -595,10 +601,51 @@ impl FinalityActor {
         tracing::debug!(
             height = body.height(),
             view = body.view(),
-            millis = started.elapsed().as_millis(),
+            millis = installing.since.elapsed().as_millis(),
             steps = %steps.report(),
             "finality certificate installed"
         );
         Ok(FinalityProgress::Finalized(head))
+    }
+
+    fn after_failed_prepare(
+        &mut self,
+        installing: &Installing,
+        error: FinalityError,
+    ) -> Result<FinalityProgress, FinalityError> {
+        match error {
+            FinalityError::Engine(CutEngineError::HeadMoved) => {
+                self.rebase()?;
+                Ok(FinalityProgress::Pending)
+            }
+            FinalityError::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact)) => Err(
+                FinalityError::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact)),
+            ),
+            FinalityError::Engine(error) => {
+                if self.head_changed(installing.predecessor)? {
+                    self.rebase()?;
+                    return Ok(FinalityProgress::Pending);
+                }
+                tracing::warn!(%error, "certified proposal could not be prepared");
+                self.blocked_certificates
+                    .insert(installing.certificate.body().value_digest());
+                Ok(FinalityProgress::Pending)
+            }
+            error => Err(error),
+        }
+    }
+}
+
+pub(super) struct Installing {
+    certificate: Certificate,
+    predecessor: FinalizedHead,
+    since: std::time::Instant,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Installing {
+    pub(super) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }

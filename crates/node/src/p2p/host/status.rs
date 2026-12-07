@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::submissions::{CandidateProgress, CandidateValidation, MiningBusyReason};
+use crate::block_trace;
 
 impl NodeHost {
     /// What this node's swarm has moved.
@@ -382,69 +383,31 @@ impl NodeHost {
         match work {
             LiveWork::Full(raw) => self.try_submit_live_raw(raw),
             LiveWork::Compact(compact) => self.try_submit_compact(compact),
+            LiveWork::Checked(checked) => self.try_submit_checked(*checked),
         }
     }
 
-    /// Rebuilds a compact block from the mempool. A peer is asked for the rest only once the
-    /// block's proof of work holds, so a forged header costs no transfer.
-    fn try_submit_compact(&self, compact: CompactWork) -> LiveWorkAdmission {
-        if let Err(error) = self.require_optional_ingress() {
-            return LiveWorkAdmission::Rejected(error);
-        }
+    /// Admits work a peer sent with the checks under the engine lock, for the first block of an
+    /// anchor that has to be restored or whose epoch cache has to be prepared. Each step waits a
+    /// moment for the engine and comes back busy after that, so the block is queued again instead
+    /// of sitting behind a long cut install.
+    pub(super) fn try_submit_live_raw_locked(
+        &self,
+        raw: RawWorkPayload,
+        mut steps: Option<block_trace::Steps>,
+    ) -> LiveWorkAdmission {
+        block_trace::add(&mut steps, "locked", "yes");
         let soon = || Instant::now() + LIVE_WORK_ENGINE_WAIT;
-        let candidates = match self.read_by(soon(), |engine| {
-            compact
-                .transactions
-                .iter()
-                .map(|listed| engine.mempool().get(listed.transaction_id).cloned())
-                .collect::<Vec<_>>()
-        }) {
-            Ok(candidates) => candidates,
-            Err(HostError::Busy) => return LiveWorkAdmission::Busy(LiveWork::Compact(compact)),
-            Err(error) => return LiveWorkAdmission::Rejected(error),
-        };
-        let limits = self.chain.rules().widest().execution_rules().work_body();
-        let partial = match compact.with_candidates(candidates).rebuild(limits) {
-            Ok(Rebuilt::Work(raw)) => return self.try_submit_live_raw(raw),
-            Ok(Rebuilt::Missing(partial)) => partial,
-            Err(error) => return LiveWorkAdmission::Rejected(error.into()),
-        };
-        let checked = self.write_by(soon(), |engine| {
-            engine.prepare_live_header(partial.header())
-        });
+        let checked = self.precheck_live_work(&raw.header, soon());
+        block_trace::mark(&mut steps, "precheck", true);
         match checked {
-            Ok(Ok((cache, anchor))) => match cache.verify(partial.header(), anchor) {
-                Ok(_) => LiveWorkAdmission::Incomplete(Box::new(partial)),
-                Err(error) => LiveWorkAdmission::Rejected(
-                    crate::chain::work_pool::WorkPoolError::TenQ(error).into(),
-                ),
-            },
-            // An unknown anchor leaves the proof of work unchecked, so nothing is fetched yet.
-            Ok(Err(CutEngineError::Pool(crate::chain::work_pool::WorkPoolError::Anchor(
-                tenrai_traidag::AnchorIndexError::UnknownWorkReference,
-            )))) => LiveWorkAdmission::Early(LiveWork::Compact(partial.into_compact())),
-            Ok(Err(error)) => LiveWorkAdmission::Rejected(error.into()),
-            Err(HostError::Busy) => {
-                LiveWorkAdmission::Busy(LiveWork::Compact(partial.into_compact()))
-            }
-            Err(error) => LiveWorkAdmission::Rejected(error),
-        }
-    }
-
-    /// Admits work a peer sent. Each step waits a moment for the engine, as the engine is rarely
-    /// free at the instant a block arrives, and comes back busy after that, so the block is
-    /// queued again instead of sitting behind a long cut install.
-    pub(crate) fn try_submit_live_raw(&self, raw: RawWorkPayload) -> LiveWorkAdmission {
-        if let Err(error) = self.require_optional_ingress() {
-            return LiveWorkAdmission::Rejected(error);
-        }
-        let soon = || Instant::now() + LIVE_WORK_ENGINE_WAIT;
-        match self.precheck_live_work(&raw.header, soon()) {
             Ok(_) => {}
             Err(HostError::Busy) => return LiveWorkAdmission::Busy(raw.into()),
             Err(error) => return LiveWorkAdmission::Rejected(error),
         }
-        let prepared = match self.prepare_live_work_by(&raw.header, &raw.body, soon()) {
+        let prepared = self.prepare_live_work_by(&raw.header, &raw.body, soon());
+        block_trace::mark(&mut steps, "prepare", true);
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(HostError::Engine(CutEngineError::Pool(
                 crate::chain::work_pool::WorkPoolError::Anchor(
@@ -454,19 +417,23 @@ impl NodeHost {
             Err(HostError::Busy) => return LiveWorkAdmission::Busy(raw.into()),
             Err(error) => return LiveWorkAdmission::Rejected(error),
         };
-        let authorized = match self.try_authorize_live_raw(prepared) {
+        let authorized = self.try_authorize_live_raw(prepared);
+        block_trace::mark(&mut steps, "authorize", false);
+        let authorized = match authorized {
             Ok(authorized) => authorized,
             Err(HostError::Busy) => return LiveWorkAdmission::Busy(raw.into()),
             Err(error) => return LiveWorkAdmission::Rejected(error),
         };
-        let result =
-            match self.optional_write_by(soon(), |engine| engine.commit_live_work(authorized)) {
-                Ok(Err(CutEngineError::LiveWorkAdmissionStale)) | Err(HostError::Busy) => {
-                    return LiveWorkAdmission::Busy(raw.into());
-                }
-                Ok(result) => result,
-                Err(error) => return LiveWorkAdmission::Rejected(error),
-            };
+        let committed =
+            self.optional_write_by(soon(), |engine| engine.commit_live_work(authorized));
+        block_trace::mark(&mut steps, "commit", true);
+        let result = match committed {
+            Ok(Err(CutEngineError::LiveWorkAdmissionStale)) | Err(HostError::Busy) => {
+                return LiveWorkAdmission::Busy(raw.into());
+            }
+            Ok(result) => result,
+            Err(error) => return LiveWorkAdmission::Rejected(error),
+        };
         let announcement = raw.clone();
         match self.finish_live_work(announcement, result) {
             Ok(acceptance) => LiveWorkAdmission::Accepted(acceptance),
@@ -491,7 +458,7 @@ impl NodeHost {
         }
     }
 
-    fn try_authorize_live_raw(
+    pub(super) fn try_authorize_live_raw(
         &self,
         prepared: PreparedRawWorkAdmission,
     ) -> Result<AuthorizedRawWorkAdmission, HostError> {
@@ -509,7 +476,7 @@ impl NodeHost {
         }
     }
 
-    fn finish_live_work(
+    pub(super) fn finish_live_work(
         &self,
         announcement: RawWorkPayload,
         result: Result<(), crate::chain::engine::CutEngineError>,

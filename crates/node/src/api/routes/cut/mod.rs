@@ -25,6 +25,8 @@ use tenrai_traidag_storage::{FinalizedTransactionOutcome, LockEventKind};
 pub(super) mod funding;
 
 const DEFAULT_CHANGE_PAGE: u32 = 1_024;
+/// Maximum wait for a finalized cut to reach the address index.
+const INDEX_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,19 +42,28 @@ pub(crate) struct ChangePageQuery {
     limit: Option<u32>,
 }
 
-pub(crate) fn indexed_through(state: &ApiState, height: u64) -> Result<(), Failure> {
+/// Wait briefly for the index if the requested cut is already finalized.
+pub(crate) async fn indexed_through(state: &ApiState, height: u64) -> Result<(), Failure> {
     let indexed = state
         .feed
         .address_index_height()
         .ok_or(Failure::unavailable(
             "the address index is still being built",
         ))?;
-    if height > indexed {
-        return Err(Failure::unavailable(
-            "the address index has not reached this cut yet",
-        ));
+    if height <= indexed {
+        return Ok(());
     }
-    Ok(())
+    if height <= state.snapshot()?.head.height()
+        && state
+            .feed
+            .address_index_reaches(height, INDEX_CATCH_UP_WAIT)
+            .await
+    {
+        return Ok(());
+    }
+    Err(Failure::unavailable(
+        "the address index has not reached this cut yet",
+    ))
 }
 
 /// Only cuts still in memory; a follower that fell further behind reads `changes` instead.
@@ -60,7 +71,7 @@ pub(crate) async fn addresses(
     State(state): State<ApiState>,
     Path(height): Path<u64>,
 ) -> Result<Json<CutAddresses>, Failure> {
-    indexed_through(&state, height)?;
+    indexed_through(&state, height).await?;
     let changes = state.feed.changes_at(height).ok_or(Failure::not_found(
         "the node no longer holds the address changes of this cut",
     ))?;

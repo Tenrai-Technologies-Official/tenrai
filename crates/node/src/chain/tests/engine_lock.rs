@@ -95,3 +95,38 @@ fn while_a_writer_waits_to_go_first_the_others_wait_behind_it() {
         "the reader behind it saw the install"
     );
 }
+
+#[test]
+fn an_install_shows_while_it_waits_for_the_lock_and_while_it_holds_it() {
+    for install_turn in [false, true] {
+        let lock = Arc::new(EngineLock::with_install_turn(0_u64, install_turn));
+        assert!(!lock.installing());
+        let reader = lock.read().unwrap();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let install = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                let mut value = lock.write_first().unwrap();
+                *value = 1;
+                taken_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        };
+        let asked = Instant::now();
+        while !lock.installing() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(10),
+                "the install never asked"
+            );
+            std::thread::yield_now();
+        }
+        drop(reader);
+        taken_rx.recv().unwrap();
+        assert!(lock.installing(), "the install holds the lock");
+        release_tx.send(()).unwrap();
+        install.join().unwrap();
+        assert!(!lock.installing());
+        assert_eq!(*lock.read().unwrap(), 1);
+    }
+}

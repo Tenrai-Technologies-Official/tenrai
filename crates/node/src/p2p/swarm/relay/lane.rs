@@ -149,6 +149,17 @@ fn handle_relay_request(
         }
         PeerMessage::WorkInventory(ids) => {
             send_response(swarm, route, PeerMessage::Ack);
+            if crate::block_trace::on() {
+                let name = peer.to_base58();
+                let from = crate::block_trace::short(&name);
+                for id in &ids {
+                    crate::block_trace::note(
+                        id,
+                        crate::block_trace::Stage::Announced,
+                        format_args!("peer={from}"),
+                    );
+                }
+            }
             let ids = ids.into_iter().map(InventoryId::Work).collect();
             inventory_check::check(node, swarm, state, peer, ids);
         }
@@ -653,6 +664,7 @@ pub(super) fn queue_live_work(
     let enqueued = state
         .live_work
         .enqueue(peer, expected_id, work, |id| relay.wants(id));
+    trace_enqueued(peer, expected_id, &enqueued, state.live_work.len());
     let (peer, expected_id) = match enqueued {
         Enqueued::Queued => return,
         Enqueued::Displaced { peer, expected_id } => (peer, expected_id),
@@ -666,6 +678,42 @@ pub(super) fn queue_live_work(
         now,
     );
     state.metrics.record_deferred(MessageClass::WorkBody);
+}
+
+fn trace_enqueued(peer: PeerId, expected_id: Hash384, enqueued: &Enqueued, queued: usize) {
+    use crate::block_trace::{Stage, note, on, short};
+    if !on() {
+        return;
+    }
+    let name = peer.to_base58();
+    let from = short(&name);
+    match enqueued {
+        Enqueued::Queued => note(
+            &expected_id,
+            Stage::Queued,
+            format_args!("peer={from} queue={queued}"),
+        ),
+        Enqueued::Displaced {
+            expected_id: displaced,
+            ..
+        } => {
+            note(
+                &expected_id,
+                Stage::Queued,
+                format_args!("peer={from} queue={queued}"),
+            );
+            note(
+                displaced,
+                Stage::Deferred,
+                format_args!("displaced queue={queued}"),
+            );
+        }
+        Enqueued::Refused => note(
+            &expected_id,
+            Stage::Deferred,
+            format_args!("peer={from} refused queue={queued}"),
+        ),
+    }
 }
 
 /// `None` if the peer named work nobody asked for. A short batch is honest.

@@ -35,6 +35,7 @@ impl NodeHost {
             engine,
             chain,
             served,
+            kept_checks: Arc::default(),
             last_status: Arc::default(),
             metrics: crate::p2p::metrics::SwarmMetrics::new(),
             network: Default::default(),
@@ -538,6 +539,41 @@ impl NodeHost {
                 Err(error) => return Err(lock_error(error)),
             }
         }
+    }
+
+    /// `write_by`, giving up at once while a cut install waits for the engine or holds it, so
+    /// that work which can wait does not stand in line behind it.
+    #[track_caller]
+    pub(super) fn optional_write_before_install<T>(
+        &self,
+        deadline: Instant,
+        with: impl FnOnce(&mut CutEngine) -> T,
+    ) -> Result<T, HostError> {
+        let (at, asked) = (std::panic::Location::caller(), Instant::now());
+        loop {
+            if self.engine.installing() {
+                return Err(HostError::Busy);
+            }
+            match self.engine.try_write() {
+                Ok(mut engine) => {
+                    let granted = Instant::now();
+                    self.require_optional_ingress()?;
+                    let result = with(&mut engine);
+                    drop(engine);
+                    note_engine_lock(at, asked, granted);
+                    return Ok(result);
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(error) => return Err(lock_error(error)),
+            }
+        }
+    }
+
+    /// Whether a cut install waits for the engine or holds it.
+    pub(crate) fn installing(&self) -> bool {
+        self.engine.installing()
     }
 
     #[track_caller]

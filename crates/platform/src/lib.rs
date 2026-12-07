@@ -47,7 +47,9 @@ pub use private_directory::{create_private_directory, validate_private_directory
 pub use single_link::validate_single_link_file;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite_sector::sqlite_sector_size;
-pub use thread_priority::{favor_this_thread, others_step_back, step_back_this_thread};
+pub use thread_priority::{
+    favor_this_thread, others_step_back, step_back_this_thread, yield_disk_this_thread,
+};
 pub use thread_time::thread_cpu_time;
 pub use unbuffered_io::unbuffered_writes_in;
 pub use window::{hold_window, owns_console_window};

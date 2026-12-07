@@ -133,6 +133,24 @@ fn stale_authorized_work_cannot_enter_the_pool() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// Tries `attempt` again while the store's expiry job holds the install lock, as the host does.
+fn unless_store_busy<T>(
+    mut attempt: impl FnMut() -> Result<T, crate::chain::engine::CutEngineError>,
+) -> Result<T, crate::chain::engine::CutEngineError> {
+    use crate::chain::bootstrap::ChainStoreError;
+    use crate::chain::engine::CutEngineError;
+    use tenrai_traidag_storage::FinalizedStateStoreError::Busy;
+    loop {
+        match attempt() {
+            Err(
+                CutEngineError::FinalizedState(Busy)
+                | CutEngineError::Chain(ChainStoreError::FinalizedState(Busy)),
+            ) => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+}
+
 #[test]
 fn live_evidence_is_bound_to_the_block_and_predecessor() {
     use crate::chain::engine::{CutEngineError, LiveWorkEvidence};
@@ -148,16 +166,20 @@ fn live_evidence_is_bound_to_the_block_and_predecessor() {
     .unwrap();
     let header = header_for_body(&node, &body, 0);
     let other = header_for_body(&node, &body, 1);
-    let evidence = LiveWorkEvidence::read(node.chain(), &header).unwrap();
     assert!(matches!(
-        node.try_prepare_live_work(&other, &body, evidence),
+        unless_store_busy(|| {
+            let evidence = LiveWorkEvidence::read(node.chain(), &header)?;
+            node.try_prepare_live_work(&other, &body, evidence)
+        }),
         Err(CutEngineError::LiveWorkAdmissionStale)
     ));
 
-    let evidence = LiveWorkEvidence::read(node.chain(), &header).unwrap();
-    node.advance().unwrap();
     assert!(matches!(
-        node.try_prepare_live_work(&header, &body, evidence),
+        unless_store_busy(|| {
+            let evidence = LiveWorkEvidence::read(node.chain(), &header)?;
+            node.advance().unwrap();
+            node.try_prepare_live_work(&header, &body, evidence)
+        }),
         Err(CutEngineError::LiveWorkAdmissionStale)
     ));
     assert!(node.pool().is_empty());

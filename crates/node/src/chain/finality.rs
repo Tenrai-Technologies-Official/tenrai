@@ -59,6 +59,7 @@ const HANDOFF_SIGNER_ID_DOMAIN: &[u8] = b"TRAI_HANDOFF_SIGNER_ID_V1";
 mod availability;
 mod catchup;
 mod handoff;
+mod installer;
 mod recovery;
 mod service;
 pub(crate) use service::PrefixWorker;
@@ -304,6 +305,9 @@ pub(crate) struct FinalityActor {
     /// Availability records of the newest prepared proposal, checked by the store while the
     /// votes on it are collected.
     prechecked_availability: Arc<std::sync::Mutex<Option<PrecheckedAvailability>>>,
+    /// Optional worker for certified cut installs.
+    installer: Option<installer::CutInstaller>,
+    installing: Option<votes::Installing>,
 }
 
 impl FinalityActor {
@@ -379,7 +383,18 @@ impl FinalityActor {
             private_holders: None,
             installed_cut: None,
             prechecked_availability: Arc::default(),
+            installer: None,
+            installing: None,
         })
+    }
+
+    /// Start the installer and send completion to `done`.
+    fn attach_installer(
+        &mut self,
+        done: tokio::sync::mpsc::UnboundedSender<installer::InstallDone>,
+    ) {
+        self.installer =
+            installer::CutInstaller::start(Arc::clone(&self.engine), self.chain.clone(), done);
     }
 
     /// Double signatures seen since the last call.
@@ -456,7 +471,7 @@ impl FinalityActor {
         let Some(round) = self
             .round
             .as_ref()
-            .filter(|round| round.finalized().is_none())
+            .filter(|round| round.finalized().is_none() && self.installing.is_none())
         else {
             return Ok(None);
         };

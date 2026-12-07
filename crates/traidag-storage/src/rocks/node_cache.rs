@@ -12,9 +12,10 @@ use tenrai_traidag::patricia::node_depth;
 /// otherwise evict these frequently visited nodes between cuts.
 pub(crate) const SHALLOW_NODE_DEPTH: u16 = 18;
 
-/// Nodes are content addressed and never deleted, so a hit is always right.
-/// Two generations: a full one ages out, entries still in use move back on their next hit.
-/// Nodes close to a root stay in the shallow part instead; see `SHALLOW_NODE_DEPTH`.
+/// Nodes added per hold of the cache lock when a cut's nodes go in.
+const PUT_TURN: usize = 1024;
+
+/// Content-addressed cache with a shallow trie tier and two aging generations.
 pub(crate) struct NodeCache {
     generations: Mutex<Generations>,
     entry_limit: usize,
@@ -72,6 +73,14 @@ struct Generation {
     bytes: usize,
 }
 
+impl Generation {
+    fn remove(&mut self, id: &Hash384, overhead: usize) -> Option<Arc<Vec<u8>>> {
+        let bytes = self.entries.remove(id)?;
+        self.bytes = self.bytes.saturating_sub(bytes.len() + overhead);
+        Some(bytes)
+    }
+}
+
 impl NodeCache {
     pub(crate) fn new(entry_limit: usize, byte_limit: usize, entry_overhead: usize) -> Self {
         Self {
@@ -119,7 +128,9 @@ impl NodeCache {
             return Some(bytes.clone());
         }
         let bytes = generations.take_previous(id)?;
-        generations.insert(id, bytes.clone(), self.entry_limit, self.byte_limit);
+        let aged = generations.insert_general(id, bytes.clone(), self.entry_limit, self.byte_limit);
+        drop(generations);
+        drop(aged);
         Some(bytes)
     }
 
@@ -146,36 +157,64 @@ impl NodeCache {
     }
 
     pub(crate) fn put(&self, id: Hash384, bytes: Arc<Vec<u8>>) {
-        if let Ok(mut generations) = self.generations.lock() {
-            generations.insert(id, bytes, self.entry_limit, self.byte_limit);
-        }
+        let aged = self.generations.lock().ok().and_then(|mut generations| {
+            generations.insert(id, bytes, self.entry_limit, self.byte_limit)
+        });
+        drop(aged);
     }
 
+    #[cfg(test)]
     pub(crate) fn put_all<'a>(&self, nodes: impl IntoIterator<Item = (Hash384, &'a [u8])>) {
-        if let Ok(mut generations) = self.generations.lock() {
-            for (id, bytes) in nodes {
-                generations.insert(
-                    id,
-                    Arc::new(bytes.to_vec()),
-                    self.entry_limit,
-                    self.byte_limit,
-                );
+        self.put_owned(nodes.into_iter().map(|(id, bytes)| (id, bytes.to_vec())));
+    }
+
+    /// Insert in batches and free evicted generations outside the lock.
+    pub(crate) fn put_owned(&self, nodes: impl IntoIterator<Item = (Hash384, Vec<u8>)>) {
+        let mut nodes = nodes
+            .into_iter()
+            .map(|(id, bytes)| (id, Arc::new(bytes)))
+            .peekable();
+        while nodes.peek().is_some() {
+            let turn = nodes.by_ref().take(PUT_TURN).collect::<Vec<_>>();
+            let mut aged = Vec::new();
+            if let Ok(mut generations) = self.generations.lock() {
+                for (id, bytes) in turn {
+                    aged.extend(generations.insert(id, bytes, self.entry_limit, self.byte_limit));
+                }
             }
+            drop(aged);
         }
     }
 
-    /// Drops nodes the new head no longer holds from the shallow part, where nothing else ages
-    /// them out; the generations age out whatever else they hold.
+    /// Move released nodes out of the shallow tier while historical reads can still use them.
+    pub(crate) fn demote(&self, ids: &[Hash384]) {
+        for turn in ids.chunks(PUT_TURN) {
+            let mut aged = Vec::new();
+            if let Ok(mut generations) = self.generations.lock() {
+                let overhead = generations.entry_overhead;
+                for id in turn {
+                    if let Some(bytes) = generations.shallow.remove(id, overhead) {
+                        aged.extend(generations.insert_general(
+                            *id,
+                            bytes,
+                            self.entry_limit,
+                            self.byte_limit,
+                        ));
+                    }
+                }
+            }
+            drop(aged);
+        }
+    }
+
+    /// Evict deleted nodes from all tiers.
     pub(crate) fn forget(&self, ids: &[Hash384]) {
         if let Ok(mut generations) = self.generations.lock() {
             let overhead = generations.entry_overhead;
             for id in ids {
-                if let Some(bytes) = generations.shallow.entries.remove(id) {
-                    generations.shallow.bytes = generations
-                        .shallow
-                        .bytes
-                        .saturating_sub(bytes.len() + overhead);
-                }
+                generations.shallow.remove(id, overhead);
+                generations.current.remove(id, overhead);
+                generations.previous.remove(id, overhead);
             }
         }
     }
@@ -286,7 +325,12 @@ impl Generations {
     /// Keeps a branch or extension close to a root in the shallow part; `false` for any other
     /// node, which goes to the generations. A full shallow part starts over, and the nodes the
     /// next cuts read come back first.
-    fn insert_shallow(&mut self, id: Hash384, bytes: &Arc<Vec<u8>>) -> bool {
+    fn insert_shallow(
+        &mut self,
+        id: Hash384,
+        bytes: &Arc<Vec<u8>>,
+        aged: &mut Option<Generation>,
+    ) -> bool {
         let cost = bytes.len() + self.entry_overhead;
         if cost > self.shallow_limit
             || !node_depth(bytes).is_some_and(|depth| depth <= self.shallow_depth)
@@ -297,7 +341,7 @@ impl Generations {
             return true;
         }
         if self.shallow.bytes + cost > self.shallow_limit {
-            self.shallow = Generation::default();
+            *aged = Some(std::mem::take(&mut self.shallow));
             self.shallow_resets += 1;
         }
         self.shallow.entries.insert(id, bytes.clone());
@@ -315,14 +359,33 @@ impl Generations {
         Some(bytes)
     }
 
-    fn insert(&mut self, id: Hash384, bytes: Arc<Vec<u8>>, entry_limit: usize, byte_limit: usize) {
-        if self.insert_shallow(id, &bytes) {
-            return;
+    /// Return the evicted generation for disposal outside the lock.
+    fn insert(
+        &mut self,
+        id: Hash384,
+        bytes: Arc<Vec<u8>>,
+        entry_limit: usize,
+        byte_limit: usize,
+    ) -> Option<Generation> {
+        let mut aged = None;
+        if self.insert_shallow(id, &bytes, &mut aged) {
+            return aged;
         }
+        self.insert_general(id, bytes, entry_limit, byte_limit)
+    }
+
+    /// Adds to the generations only, also a node close to a root.
+    fn insert_general(
+        &mut self,
+        id: Hash384,
+        bytes: Arc<Vec<u8>>,
+        entry_limit: usize,
+        byte_limit: usize,
+    ) -> Option<Generation> {
         let overhead = self.entry_overhead;
         let bytes_len = bytes.len() + overhead;
         if bytes_len > byte_limit {
-            return;
+            return None;
         }
 
         let existing_len = self
@@ -338,9 +401,8 @@ impl Generations {
         let needs_turnover = !self.current.entries.contains_key(&id)
             && (self.current.entries.len() >= entry_limit
                 || next_bytes.is_none_or(|used| used > byte_limit));
-        if needs_turnover {
-            self.previous = std::mem::take(&mut self.current);
-        }
+        let aged = needs_turnover
+            .then(|| std::mem::replace(&mut self.previous, std::mem::take(&mut self.current)));
 
         let existing_len = self
             .current
@@ -353,13 +415,14 @@ impl Generations {
             .checked_sub(existing_len)
             .and_then(|used| used.checked_add(bytes_len))
         else {
-            return;
+            return aged;
         };
         if next_bytes > byte_limit {
-            return;
+            return aged;
         }
 
         self.current.entries.insert(id, bytes);
         self.current.bytes = next_bytes;
+        aged
     }
 }

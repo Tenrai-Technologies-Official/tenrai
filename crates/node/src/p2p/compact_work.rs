@@ -1,4 +1,5 @@
 use crate::chain::follow::RawWorkPayload;
+use crate::chain::work_pool::CheckedLiveWork;
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
     PAYLOAD_COLLECTION_DOMAIN, ParentSet, WireTransaction, WorkBody, WorkBodyError, WorkBodyLimits,
@@ -41,6 +42,8 @@ pub enum CompactWorkError {
 pub(crate) enum LiveWork {
     Full(RawWorkPayload),
     Compact(CompactWork),
+    /// A block whose body and proof of work held, which found the engine busy.
+    Checked(Box<CheckedLiveWork>),
 }
 
 impl From<RawWorkPayload> for LiveWork {
@@ -52,6 +55,12 @@ impl From<RawWorkPayload> for LiveWork {
 impl From<CompactWork> for LiveWork {
     fn from(work: CompactWork) -> Self {
         Self::Compact(work)
+    }
+}
+
+impl From<CheckedLiveWork> for LiveWork {
+    fn from(work: CheckedLiveWork) -> Self {
+        Self::Checked(Box::new(work))
     }
 }
 

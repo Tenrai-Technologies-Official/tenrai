@@ -14,7 +14,7 @@ use tenrai_primitives::SpendLock;
 use tenrai_traidag::transaction::SPEND_CONTEXT;
 use tenrai_traidag::{
     ParentSet, RewardLock, TenQError, WireTransaction, Witness, WorkBody, WorkBodyLimits,
-    WorkHeader, tag_extranonce,
+    WorkHeader, WorkRegistrationError, tag_extranonce,
 };
 
 pub(crate) struct Node {
@@ -345,7 +345,9 @@ fn invalid_live_proof_is_rejected_without_waiting_for_the_engine_write_lock() {
     assert!(is_peer_misconduct(&error), "{error}");
     assert!(matches!(
         error,
-        crate::p2p::host::HostError::Work(WorkPoolError::TenQ(TenQError::TargetNotMet))
+        crate::p2p::host::HostError::Work(WorkPoolError::Registration(
+            WorkRegistrationError::TenQ(TenQError::TargetNotMet)
+        ))
     ));
     close(host, shared, path);
 }

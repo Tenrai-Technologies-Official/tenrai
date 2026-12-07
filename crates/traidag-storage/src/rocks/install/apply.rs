@@ -30,6 +30,7 @@ use super::super::{
     StoreInstallLockGuard, TraiDagStore,
     archive_checkpoint::ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
     availability_history::{AVAILABILITY_HISTORY_RECORD_PREFIX_BYTES, AvailabilityHistoryRecord},
+    node_cache::NodeCache,
     schema,
     state_release::{PrecheckedState, StateReleasePlan},
 };
@@ -63,6 +64,63 @@ pub struct CheckedCutInstall {
 impl CheckedCutInstall {
     pub fn state_nodes(&self) -> &[StateWrite] {
         self.install.state_nodes()
+    }
+}
+
+/// Cache updates for a durable cut. Apply or drop after releasing the engine lock.
+pub struct InstalledNodes {
+    cache: Arc<NodeCache>,
+    height: u64,
+    released: Vec<Hash384>,
+    expired: Vec<Hash384>,
+    written: Vec<StateWrite>,
+}
+
+impl InstalledNodes {
+    pub fn apply(mut self) {
+        self.apply_now();
+    }
+
+    fn apply_now(&mut self) {
+        let (released, expired, written) = (
+            std::mem::take(&mut self.released),
+            std::mem::take(&mut self.expired),
+            std::mem::take(&mut self.written),
+        );
+        if released.is_empty() && expired.is_empty() && written.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        self.cache.demote(&released);
+        self.cache.forget(&expired);
+        let nodes = written.len();
+        self.cache
+            .put_owned(written.into_iter().map(StateWrite::into_parts));
+        tracing::debug!(
+            height = self.height,
+            nodes,
+            released = released.len(),
+            micros = started.elapsed().as_micros(),
+            "store cached the nodes of a cut"
+        );
+    }
+}
+
+impl Drop for InstalledNodes {
+    fn drop(&mut self) {
+        self.apply_now();
+    }
+}
+
+impl std::fmt::Debug for InstalledNodes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InstalledNodes")
+            .field("height", &self.height)
+            .field("written", &self.written.len())
+            .field("released", &self.released.len())
+            .field("expired", &self.expired.len())
+            .finish()
     }
 }
 
@@ -223,7 +281,27 @@ impl TraiDagStore {
         self.assert_new_records(&prepared, prechecked.is_some())?;
         let release = self.plan_install_release(&prepared, current, prechecked)?;
         let frames = self.frame_state_nodes(prepared.state_nodes)?;
-        self.write_install(prepared, current, &release, frames.as_deref())
+        let height = prepared.height();
+        let outcome = self.write_install(prepared, current, &release, frames.as_deref())?;
+        self.installed_nodes_of(height, release, request.state_nodes().to_vec())
+            .apply();
+        Ok(outcome)
+    }
+
+    fn installed_nodes_of(
+        &self,
+        height: u64,
+        release: StateReleasePlan,
+        written: Vec<StateWrite>,
+    ) -> InstalledNodes {
+        let (released, expired) = release.into_cache_changes();
+        InstalledNodes {
+            cache: Arc::clone(&self.nodes),
+            height,
+            released,
+            expired,
+            written,
+        }
     }
 
     /// Every check of `install_certified_cut` without the write, so callers can run the slow
@@ -266,6 +344,33 @@ impl TraiDagStore {
 
     /// Writes a checked cut after confirming that its durable predecessor is still current.
     pub fn install_checked_cut(
+        &self,
+        checked: &CheckedCutInstall,
+    ) -> Result<CertifiedCutInstallOutcome, CertifiedCutInstallError> {
+        let outcome = self.write_checked_cut(checked)?;
+        let height = checked.install.record().candidate().commitment().height();
+        self.installed_nodes_of(
+            height,
+            checked.release.clone(),
+            checked.state_nodes().to_vec(),
+        )
+        .apply();
+        Ok(outcome)
+    }
+
+    /// Install the cut and hand deferred cache updates back to the caller.
+    pub fn install_checked_cut_cached_later(
+        &self,
+        checked: CheckedCutInstall,
+    ) -> Result<(CertifiedCutInstallOutcome, InstalledNodes), CertifiedCutInstallError> {
+        let outcome = self.write_checked_cut(&checked)?;
+        let height = checked.install.record().candidate().commitment().height();
+        let nodes =
+            self.installed_nodes_of(height, checked.release, checked.install.into_state_nodes());
+        Ok((outcome, nodes))
+    }
+
+    fn write_checked_cut(
         &self,
         checked: &CheckedCutInstall,
     ) -> Result<CertifiedCutInstallOutcome, CertifiedCutInstallError> {
@@ -414,11 +519,13 @@ impl TraiDagStore {
         else {
             return Ok(false);
         };
+        let checking = std::time::Instant::now();
         self.assert_state_records(
             schema::CF_STATE_NODE,
             &state_nodes,
             CertifiedCutInstallError::StateNodeConflict,
         )?;
+        let records = checking.elapsed();
         let (released, changes) = crate::rocks::reads::side_by_side(
             || {
                 self.state_history
@@ -429,6 +536,13 @@ impl TraiDagStore {
             || self.prechecked_anchor_changes(current, &after_state, &state_nodes),
         );
         running.finish(PrecheckedState::new(released, changes));
+        tracing::debug!(
+            height = after_state.height(),
+            nodes = state_nodes.len(),
+            records = records.as_millis(),
+            releases = checking.elapsed().saturating_sub(records).as_millis(),
+            "store checked a cut's state ahead"
+        );
         Ok(true)
     }
 
@@ -465,24 +579,12 @@ impl TraiDagStore {
         self.note_state_release(release);
         let deferring = std::time::Instant::now();
         self.defer_expiry_with(prepared.state_nodes, release);
-        let caching = std::time::Instant::now();
-        self.nodes().forget(release.released_ids());
-        // A read can cache a released node during the history window.
-        // Evict it when the store deletes it.
-        self.nodes().forget(release.expired_ids());
-        self.nodes().put_all(
-            prepared
-                .state_nodes
-                .iter()
-                .map(|record| (record.key(), record.value())),
-        );
         tracing::debug!(
             height = prepared.height(),
             batch = syncing.saturating_duration_since(batching).as_millis(),
             sync = synced.saturating_duration_since(syncing).as_millis(),
             release_us = deferring.saturating_duration_since(synced).as_micros(),
-            deferred_us = caching.saturating_duration_since(deferring).as_micros(),
-            cache_us = caching.elapsed().as_micros(),
+            deferred_us = deferring.elapsed().as_micros(),
             released = release.released(),
             taken_back = release.taken_back(),
             deleted = release.deleted(),
