@@ -27,6 +27,7 @@ const NODE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const HISTORY_RECOVERY_EXIT_CODE: u8 = 75;
 
 fn main() {
+    process_memory::bound_heap_arenas();
     // Keep high-resolution timers active for QUIC pacing until shutdown.
     let fine_timers = tenrai_platform::fine_timers();
     let code = run_on_node_thread(node_main).unwrap_or_else(|error| {

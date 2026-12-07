@@ -174,15 +174,16 @@ to loopback or restrict access to the Prometheus host with a firewall. See
 the [node metrics](../../bins/tenraid/README.md#metrics) for the series and
 scrape behavior.
 
-`heap_trim_above_mib` is off by default. On Linux with glibc, a number of at
-least 64 makes the node check once a minute how much freed heap stays
-resident, its anonymous resident memory less what glibc reports in use, and
-hand it back to the system with `malloc_trim` once it is more than that many
-MiB. The resident size then follows the memory in use instead of its peak.
-Each trim briefly holds the allocator's locks, which can raise allocation
-latency while it runs, so measure a node under load before turning it on.
+On Linux with glibc, the node checks once a minute whether to call
+`malloc_trim`. It estimates resident free heap from anonymous RSS and
+allocator usage, capped by the free space glibc reports in its arenas.
+`heap_trim_above_mib` defaults to 1024 when missing or `null`. Set it to
+`0` to disable trimming or to at least 64 to set a custom threshold.
 `tenrai_node_heap_trims_total` and `tenrai_node_heap_trim_seconds_total`
-count the trims and the time they took.
+record trim activity and duration.
+
+At startup the node caps glibc arenas at twice the available CPU count,
+with a minimum of 8 and a maximum of 64.
 
 ## Storage roles
 

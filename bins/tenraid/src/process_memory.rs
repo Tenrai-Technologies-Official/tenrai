@@ -67,9 +67,20 @@ fn parse_anonymous_rss(status: &str) -> Option<u64> {
         .checked_mul(1024)
 }
 
-/// With `heap_trim_above_mib` set, gives freed heap back to the system once more than that of it
-/// stays resident, so the resident size follows the memory in use. Trimming costs latency while it
-/// runs, so it stays off unless chosen.
+/// Limit glibc arenas before starting worker threads.
+pub(crate) fn bound_heap_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    glibc::set_arena_max(arena_max(
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    ));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn arena_max(cores: usize) -> i32 {
+    i32::try_from(cores.saturating_mul(2).clamp(8, 64)).unwrap_or(64)
+}
+
+/// Return unused heap pages once the estimated resident free heap reaches the threshold.
 pub(crate) fn start_trimming(above: Option<u64>) {
     let Some(above) = above else {
         return;
@@ -91,7 +102,8 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                     let (Some(rss), Some(heap)) = (anonymous_rss(), sample_glibc()) else {
                         return;
                     };
-                    let kept = resident_free(rss, heap.allocated_bytes);
+                    // Anonymous RSS also includes memory outside the allocator.
+                    let kept = resident_free(rss, heap.allocated_bytes).min(heap.arena_free_bytes);
                     if !needs_trim(kept, above) {
                         continue;
                     }
@@ -200,6 +212,23 @@ mod glibc {
     }
 
     type TrimHeap = unsafe extern "C" fn(usize) -> i32;
+
+    type SetOption = unsafe extern "C" fn(i32, i32) -> i32;
+
+    /// glibc's `M_ARENA_MAX`.
+    const ARENA_MAX: i32 = -8;
+
+    pub(super) fn set_arena_max(arenas: i32) {
+        // SAFETY: null is RTLD_DEFAULT and the name is NUL terminated.
+        let symbol = unsafe { dlsym(ptr::null_mut(), c"mallopt".as_ptr()) };
+        if symbol.is_null() {
+            return;
+        }
+        // SAFETY: the resolved glibc function has the signature above.
+        let set = unsafe { mem::transmute::<*mut c_void, SetOption>(symbol) };
+        // SAFETY: an option of the allocator, set before the node starts its threads.
+        unsafe { set(ARENA_MAX, arenas) };
+    }
 
     fn resolve_malloc_trim() -> Option<TrimHeap> {
         // SAFETY: null is RTLD_DEFAULT and the name is NUL terminated.

@@ -43,7 +43,7 @@ pub(crate) struct ConfigFile {
     /// Missing means off.
     #[serde(default)]
     pub(crate) metrics_bind: Option<String>,
-    /// Missing means off: glibc keeps the heap it freed.
+    /// Missing or null means 1024; 0 turns trimming off.
     #[serde(default)]
     pub(crate) heap_trim_above_mib: Option<u32>,
     #[serde(default)]
@@ -296,13 +296,16 @@ pub(crate) fn load(path: Option<&Path>, data_dir: &Path) -> Result<(ConfigFile, 
 }
 
 /// Command-line values win over the file, the file over the defaults.
-/// The free heap glibc may keep before the node trims it, in bytes.
+/// The freed heap glibc may keep resident before the node trims it, in bytes; `None` is off.
 fn heap_trim_above(mib: Option<u32>) -> Result<Option<u64>> {
-    match mib {
-        Some(mib) if mib < 64 => bail!("heap_trim_above_mib must be at least 64"),
-        mib => Ok(mib.map(|mib| u64::from(mib) << 20)),
+    match mib.unwrap_or(DEFAULT_HEAP_TRIM_ABOVE_MIB) {
+        0 => Ok(None),
+        mib if mib < 64 => bail!("heap_trim_above_mib must be 0 or at least 64"),
+        mib => Ok(Some(u64::from(mib) << 20)),
     }
 }
+
+const DEFAULT_HEAP_TRIM_ABOVE_MIB: u32 = 1024;
 
 pub(crate) fn resolve(
     config: ConfigFile,

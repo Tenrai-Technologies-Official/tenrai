@@ -49,3 +49,10 @@ fn anonymous_rss_comes_from_the_status_file_in_bytes() {
         None
     );
 }
+
+#[test]
+fn the_heap_keeps_two_arenas_per_core_within_bounds() {
+    assert_eq!(arena_max(1), 8);
+    assert_eq!(arena_max(8), 16);
+    assert_eq!(arena_max(64), 64);
+}
