@@ -2,8 +2,8 @@
 
 The stratum protocol between miners and bridges, and the node endpoints a bridge builds its work
 from. `tenrai-miner` and `tenrai-stratum-bridge` implement it; other software that follows this
-document works with either. [tenrai-mining-v2](tenrai-mining-v2.md) carries the same messages in
-binary frames over TLS.
+document works with either. [tenrai-mining-v2](tenrai-mining-v2.md) carries the same core session
+in binary frames over TLS and defines optional V2 messages for pool standby jobs.
 
 ## Transport
 

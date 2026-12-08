@@ -36,6 +36,10 @@ tenrai-miner --benchmark
 Use `--pool` when the operator controls the block payout address. In solo and
 bridge modes, the miner requires the work to pay `-a`.
 
+When a V2 pool offers [standby jobs](../../protocol/tenrai-mining-v2.md#standby-jobs),
+the miner enables them automatically. It can start the next job as soon as it
+finds a block. Older servers continue to send ordinary jobs.
+
 Solo mining starts when the node is synchronized. The miner waits while the
 node catches up or is unreachable and retries automatically. For a lone
 development node, start the node with `tenraid run --network development --mine-when-not-synced`.
@@ -46,7 +50,7 @@ development node, start the node with `tenraid run --network development --mine-
 | --- | --- | --- |
 | `-a, --mining-address` | asked for | Payout address, also read from `TENRAI_MINING_ADDRESS`. Through a bridge the login is `<address>.<worker>` and every block pays this address; a pool pays it out of its own wallet |
 | `-s, --node <HOST[:PORT]>` | `127.0.0.1:28702`, testnet 28707, development 28712 | Node mining-control endpoint for solo mining; a URL works too |
-| `--stratum <URL,...>` | | Comma-separated bridge URLs in failover order. Omit the scheme to use `stratum+tls://`. Use `stratum+tcp://` only on loopback. |
+| `--stratum <URL,...>` | | Comma-separated bridge or pool URLs in failover order. Omit the scheme to use `stratum+tls://`. Use `stratum+tcp://` only on loopback. |
 | `-w, --worker` | host name | Worker name sent to the bridge: letters, digits, `.`, `_`, `-`, at most 32 |
 | `-p, --password` | empty | Bridge password; `d=<difficulty>` or `<password>,d=<difficulty>` asks for a fixed share difficulty |
 | `--pool` | off | Mine for a pool: accept work that pays the pool address the server announces; without it only work paying `-a` is mined |

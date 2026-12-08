@@ -2,8 +2,9 @@
 
 Tenrai Mining V2 carries the login, job and share semantics of
 [V1](tenrai-mining-v1.md) in typed TLS frames. It has a Tenrai-specific
-handshake and wire format. `tenrai-miner`, `tenrai-stratum-bridge` and the
-reference pool implement it. V1 is the default.
+handshake and wire format. `tenrai-miner`, `tenrai-stratum-bridge`, the Tenrai
+pool and the reference pool implement it. The miner defaults to V1 when the
+URL omits the scheme.
 
 ## Transport
 
@@ -61,12 +62,15 @@ must match the chain ID in the setup reply; Mainnet miners also enforce the comp
 | OpenChannel; one channel per connection | `mining.authorize` |
 | SetTarget and NewJob | `mining.set_target`, `mining.notify` |
 | SubmitShare with a sequence number that grows by one per share | `mining.submit` |
-| SubmitShares.Success with `accepted = 1` acknowledges `last_sequence_number` alone. Aggregated success acknowledges the unanswered shares up to that number. SubmitShares.Error rejects one. | `true` or an error |
+| SubmitShares.Success with `accepted = 1` acknowledges `last_sequence_number` alone. A value greater than 1 acknowledges the unanswered shares up to that number. A value of 0 acknowledges nothing. SubmitShares.Error rejects one. | `true` or an error |
 | Reconnect before the server stops; a miner follows it to the same host only | |
 
 Fields, hashing, targets and codes are those of [tenrai-mining-v1](tenrai-mining-v1.md#errors).
 
 ## Standby jobs
+
+The Tenrai pool and reference pool offer standby jobs to compatible miners.
+The bridge sends replacement work as an ordinary NewJob.
 
 A server that supports standby jobs sends StandbyOffer immediately before its successful setup
 reply. After the channel opens, a miner can request a window from 1 through the offered maximum
@@ -76,7 +80,7 @@ offer and continue with ordinary jobs.
 
 StandbyJob names the job it replaces and always describes a single-block job. The same chain,
 height, target, predecessor and age checks apply as in V1. A batch carries 2 to 6 block proofs
-within the enabled window, in predecessor order with increasing sequence numbers. Each proof
-has its own share acknowledgement. The pool verifies and records proofs under the same rules
-as for V1. The miner can start hashing the standby job after finding its predecessor. It
-tracks which proofs the pool accepted and discards obsolete work.
+within the enabled window, in predecessor order with increasing sequence numbers. A standby job
+can appear in a batch only when marked `batchable`. Each proof has its own share acknowledgement.
+The miner can start hashing the standby job after finding its predecessor. It tracks which proofs
+the pool accepted and discards obsolete work.

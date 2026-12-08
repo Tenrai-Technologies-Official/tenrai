@@ -196,3 +196,7 @@ Per-worker series cover the fastest 1,000 workers. Totals include every worker.
 JSON-RPC. [Tenrai Mining V2](../../protocol/tenrai-mining-v2.md) uses binary
 frames over TLS. The specifications define jobs, targets, nonces,
 submissions and rejection codes.
+
+The bridge can prepare replacement work internally for either protocol. It
+sends the replacement as a new active job after a block find. The V2 pool
+standby extension sends jobs ahead of the block find.
