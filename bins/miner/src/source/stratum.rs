@@ -489,6 +489,9 @@ impl Session<'_> {
                             return Err(Reconnect { host, port }.into());
                         }
                         Event::Standby(notice) => self.cache_standby(notice),
+                        Event::Standard(ClientEvent::Standby { replaces, job, batchable }) => {
+                            self.cache_standby(StandbyNotice { replaces, job, batchable });
+                        }
                     }
                 }
                 Some(solution) = found.recv() => {
@@ -527,17 +530,20 @@ impl Session<'_> {
                     let burst_offered = self.prefix.is_none()
                         && self.pool.protocol == Protocol::V1
                         && result.get("empty_burst_v1") == Some(&Value::Bool(true));
+                    let (standby_key, batch_key) = match self.pool.protocol {
+                        Protocol::V1 => ("standby_v1", "standby_batch_v1"),
+                        Protocol::V2 => ("standby_v2", "standby_batch_v2"),
+                    };
                     let standby_offered = self.prefix.is_none()
-                        && self.pool.protocol == Protocol::V1
-                        && result.get("standby_v1") == Some(&Value::Bool(true));
+                        && result.get(standby_key) == Some(&Value::Bool(true));
                     let standby_window = result
                         .get("standby_window")
                         .and_then(Value::as_u64)
                         .unwrap_or(1)
                         .clamp(1, MAX_STANDBY_WINDOW as u64)
                         as usize;
-                    let standby_batch = standby_window > 1
-                        && result.get("standby_batch_v1") == Some(&Value::Bool(true));
+                    let standby_batch =
+                        standby_window > 1 && result.get(batch_key) == Some(&Value::Bool(true));
                     let result: SubscribeResult = serde_json::from_value(result)?;
                     let expected = self.pool.protocol.id();
                     ensure!(

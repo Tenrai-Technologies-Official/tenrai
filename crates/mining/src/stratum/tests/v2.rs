@@ -95,6 +95,41 @@ fn every_message() -> Vec<Message> {
             channel_id: CHANNEL,
             job_id: [0xab; 48],
         },
+        Message::StandbyOffer {
+            window: 6,
+            batch: true,
+        },
+        Message::EnableStandby {
+            channel_id: CHANNEL,
+            request_id: 3,
+            window: 6,
+            batch: true,
+        },
+        Message::EnableStandbyResult {
+            channel_id: CHANNEL,
+            request_id: 3,
+            accepted: true,
+        },
+        Message::StandbyJob {
+            job: job(),
+            replaces: [0xcd; 48],
+            batchable: true,
+        },
+        Message::SubmitBlockBatch {
+            channel_id: CHANNEL,
+            proofs: vec![
+                message::BlockProof {
+                    sequence_number: 4,
+                    job_id: [0xcd; 48],
+                    nonce: [1; 32],
+                },
+                message::BlockProof {
+                    sequence_number: 5,
+                    job_id: [0xab; 48],
+                    nonce: [2; 32],
+                },
+            ],
+        },
     ]
 }
 
@@ -467,6 +502,36 @@ fn the_client_codec_answers_in_v1_terms() {
         assert_eq!(client.decode(&mut input).unwrap(), Some(event));
     }
     assert_eq!(client.decode(&mut input).unwrap(), None);
+
+    for id in 6..=7 {
+        client.encode(share(id), &mut output).unwrap();
+    }
+    for message in [
+        Message::SubmitSharesSuccess {
+            channel_id: CHANNEL,
+            last_sequence_number: 7,
+            accepted: 1,
+        },
+        Message::SubmitSharesError {
+            channel_id: CHANNEL,
+            sequence_number: 6,
+            code: 21,
+            message: "job not found or stale".into(),
+        },
+    ] {
+        message.encode(&mut input).unwrap();
+    }
+    assert_eq!(
+        client.decode(&mut input).unwrap(),
+        Some(response(json!(7), Ok(Value::Bool(true))))
+    );
+    assert_eq!(
+        client.decode(&mut input).unwrap(),
+        Some(response(
+            json!(6),
+            Err((21, "job not found or stale".into()))
+        ))
+    );
 }
 
 #[test]

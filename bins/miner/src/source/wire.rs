@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tenrai_mining::stratum::{
-    ClientMessage, JobNotice, MAX_LINE_BYTES, Protocol, ServerMessage,
+    BlockSubmission, ClientMessage, JobNotice, MAX_LINE_BYTES, Protocol, ServerMessage,
     v2::{ClientCodec, ClientEvent},
 };
 use tokio::{
@@ -96,23 +96,27 @@ where
         window: usize,
         batch: bool,
     ) -> Result<()> {
-        let params = if batch {
-            json!([window, true])
-        } else if window > 1 {
-            json!([window])
-        } else {
-            json!([])
-        };
-        self.extension(id, "mining.enable_standby", params).await
+        self.send(ClientMessage::EnableStandby {
+            id: Value::from(id),
+            window: (window > 1 || batch).then_some(window as u64),
+            batch,
+        })
+        .await
     }
 
     pub(super) async fn enable_empty_burst(&mut self, id: u64) -> Result<()> {
-        self.extension(id, "mining.enable_empty_burst", json!([]))
+        let Self::V1(framed) = self else {
+            anyhow::bail!("empty bursts require Stratum V1");
+        };
+        let line = json!({"id": id, "method": "mining.enable_empty_burst", "params": []});
+        timeout(WRITE_TIMEOUT, framed.send(line.to_string()))
             .await
+            .context("Stratum write timed out")??;
+        Ok(())
     }
 
     pub(super) async fn submit_batch(&mut self, submissions: Vec<ClientMessage>) -> Result<()> {
-        let mut params = Vec::with_capacity(submissions.len());
+        let mut proofs = Vec::with_capacity(submissions.len());
         for submit in submissions {
             let ClientMessage::Submit {
                 id, job_id, nonce, ..
@@ -120,25 +124,10 @@ where
             else {
                 anyhow::bail!("only proofs can be submitted in a batch");
             };
-            params.push(json!([id, job_id, nonce]));
+            proofs.push(BlockSubmission { id, job_id, nonce });
         }
-        let id = params
-            .first()
-            .and_then(|row| row[0].as_u64())
-            .context("empty proof batch")?;
-        self.extension(id, "mining.submit_batch", Value::Array(params))
-            .await
-    }
-
-    async fn extension(&mut self, id: u64, method: &str, params: Value) -> Result<()> {
-        let Self::V1(framed) = self else {
-            anyhow::bail!("prepared jobs require Stratum V1");
-        };
-        let line = json!({"id": id, "method": method, "params": params});
-        timeout(WRITE_TIMEOUT, framed.send(line.to_string()))
-            .await
-            .context("Stratum write timed out")??;
-        Ok(())
+        anyhow::ensure!(proofs.len() >= 2, "a proof batch needs at least two blocks");
+        self.send(ClientMessage::SubmitBatch(proofs)).await
     }
 
     /// `None` once the server closed the connection.

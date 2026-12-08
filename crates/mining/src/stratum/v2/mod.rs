@@ -5,7 +5,7 @@ mod message;
 mod server;
 
 pub use client::{ClientCodec, ClientEvent};
-pub use message::{Job, Message};
+pub use message::{BlockProof, Job, Message};
 pub use server::ServerCodec;
 
 use thiserror::Error;

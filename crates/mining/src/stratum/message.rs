@@ -44,6 +44,12 @@ pub enum ClientMessage {
         login: String,
         password: String,
     },
+    EnableStandby {
+        id: Value,
+        window: Option<u64>,
+        batch: bool,
+    },
+    SubmitBatch(Vec<BlockSubmission>),
     Submit {
         id: Value,
         worker: String,
@@ -54,6 +60,13 @@ pub enum ClientMessage {
         id: Value,
         method: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockSubmission {
+    pub id: Value,
+    pub job_id: String,
+    pub nonce: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +175,24 @@ impl ClientMessage {
                 job_id,
                 nonce,
             } => (id, "mining.submit", json!([worker, job_id, nonce])),
+            Self::EnableStandby { id, window, batch } => {
+                let params = match (window, batch) {
+                    (Some(window), true) => json!([window, true]),
+                    (Some(window), false) => json!([window]),
+                    (None, _) => json!([]),
+                };
+                (id, "mining.enable_standby", params)
+            }
+            Self::SubmitBatch(proofs) => (
+                proofs.first().map_or(&Value::Null, |proof| &proof.id),
+                "mining.submit_batch",
+                Value::Array(
+                    proofs
+                        .iter()
+                        .map(|proof| json!([proof.id, proof.job_id, proof.nonce]))
+                        .collect(),
+                ),
+            ),
             Self::Unknown { id, method } => (id, method.as_str(), json!([])),
         };
         json!({"id": id, "method": method, "params": params}).to_string()

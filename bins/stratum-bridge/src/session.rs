@@ -299,6 +299,17 @@ where
                 self.send(ServerMessage::reject(id, RejectReason::Unauthorized))
                     .await
             }
+            ClientMessage::EnableStandby { id, .. } => {
+                self.send(ServerMessage::reject(id, RejectReason::Unsupported))
+                    .await
+            }
+            ClientMessage::SubmitBatch(proofs) => {
+                for proof in proofs {
+                    self.send(ServerMessage::reject(proof.id, RejectReason::Unsupported))
+                        .await?;
+                }
+                Ok(())
+            }
             ClientMessage::Unknown { id, method } => {
                 tracing::debug!(
                     "{} sent unsupported method {}",

@@ -42,10 +42,16 @@ must match the chain ID in the setup reply; Mainnet miners also enforce the comp
 | `0x11` | OpenChannel.Success | server → miner | `request_id u32`, `channel_id u32` |
 | `0x12` | OpenChannel.Error | server → miner | `request_id u32`, `code u16`, `message str` |
 | `0x15` | NewJob | server → miner, channel | `channel_id u32`, `job_id [48]`, `header bytes64k`, `share_target [32]`, `target [32]`, `registration_height u64`, `network str`, `clean bool` |
+| `0x16` | SingleBlockJob | server to miner, channel | `channel_id u32`, `job_id [48]`. Precedes the single-block NewJob. |
 | `0x1a` | SubmitShare | miner → server, channel | `channel_id u32`, `sequence_number u32`, `job_id [48]`, `nonce [32]` |
 | `0x1c` | SubmitShares.Success | server → miner, channel | `channel_id u32`, `last_sequence_number u32`, `accepted u32` |
 | `0x1d` | SubmitShares.Error | server → miner, channel | `channel_id u32`, `sequence_number u32`, `code u16`, `message str` |
 | `0x21` | SetTarget | server → miner, channel | `channel_id u32`, `share_target [32]` |
+| `0x30` | StandbyOffer | server to miner | `window u8`, `batch bool` |
+| `0x31` | EnableStandby | miner to server, channel | `channel_id u32`, `request_id u32`, `window u8`, `batch bool` |
+| `0x32` | EnableStandbyResult | server to miner, channel | `channel_id u32`, `request_id u32`, `accepted bool` |
+| `0x33` | StandbyJob | server to miner, channel | NewJob fields, then `predecessor_job_id [48]` and `batchable bool` |
+| `0x34` | SubmitBlockBatch | miner to server, channel | `channel_id u32`, `count u8`, then `count` entries of `sequence_number u32`, `job_id [48]`, `nonce [32]` |
 
 ## Session
 
@@ -55,7 +61,22 @@ must match the chain ID in the setup reply; Mainnet miners also enforce the comp
 | OpenChannel; one channel per connection | `mining.authorize` |
 | SetTarget and NewJob | `mining.set_target`, `mining.notify` |
 | SubmitShare with a sequence number that grows by one per share | `mining.submit` |
-| SubmitShares.Success accepts every unanswered share up to `last_sequence_number`; SubmitShares.Error rejects one | `true` or an error |
+| SubmitShares.Success with `accepted = 1` acknowledges `last_sequence_number` alone. Aggregated success acknowledges the unanswered shares up to that number. SubmitShares.Error rejects one. | `true` or an error |
 | Reconnect before the server stops; a miner follows it to the same host only | |
 
 Fields, hashing, targets and codes are those of [tenrai-mining-v1](tenrai-mining-v1.md#errors).
+
+## Standby jobs
+
+A server that supports standby jobs sends StandbyOffer immediately before its successful setup
+reply. After the channel opens, a miner can request a window from 1 through the offered maximum
+of 6. Batching requires an offer that enables it and a window of at least 2. A miner starts
+using standby jobs only after EnableStandbyResult accepts the request. Older miners skip the
+offer and continue with ordinary jobs.
+
+StandbyJob names the job it replaces and always describes a single-block job. The same chain,
+height, target, predecessor and age checks apply as in V1. A batch carries 2 to 6 block proofs
+within the enabled window, in predecessor order with increasing sequence numbers. Each proof
+has its own share acknowledgement. The pool verifies and records proofs under the same rules
+as for V1. The miner can start hashing the standby job after finding its predecessor. It
+tracks which proofs the pool accepted and discards obsolete work.

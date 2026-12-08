@@ -618,7 +618,7 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         panic!("expected a subscribe reply");
     };
     result["standby_v1"] = json!(true);
-    result["standby_window"] = json!(6);
+    result["standby_window"] = json!(2);
     result["standby_batch_v1"] = json!(true);
     session
         .handle(ServerMessage::reply(id, result))
@@ -635,6 +635,15 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
     next.batchable = true;
     let next_notice = next.job.clone();
     session.cache_standby(next);
+    let mut third = standby_notice();
+    third.replaces = next_notice.job_id.clone();
+    third.job.job_id = "ef".repeat(48);
+    let mut header = hex::decode(&third.job.header).unwrap();
+    *header.last_mut().unwrap() = 2;
+    third.job.header = hex::encode(header);
+    third.batchable = true;
+    let third_notice = third.job.clone();
+    session.cache_standby(third);
 
     let (client, peer) = tokio::io::duplex(8192);
     let mut wire = Wire::new(client, Protocol::V1);
@@ -656,8 +665,14 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         .send_solution(&mut wire, next.solution(0, 0, 0, [0; 32]))
         .await
         .unwrap();
-    let frame: Value = serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap();
+    let line = timeout(Duration::from_millis(100), peer.next())
+        .await
+        .expect("the batch is sent when the negotiated window fills")
+        .unwrap()
+        .unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(frame["method"], "mining.submit_batch");
+    assert_eq!(frame["params"].as_array().unwrap().len(), 2);
     let first = ENABLE_EMPTY_BURST_ID + 1;
     assert_eq!(frame["id"], first);
     assert_eq!(frame["params"][0][0], first);
@@ -682,6 +697,10 @@ async fn batch_submits_only_an_ordered_confirmed_head_and_marked_successors() {
         .unwrap();
     session
         .handle(ServerMessage::reply(json!(first + 1), json!(true)))
+        .await
+        .unwrap();
+    session
+        .handle(ServerMessage::Notify(third_notice))
         .await
         .unwrap();
     assert!(session.pending.is_empty());
@@ -1175,10 +1194,39 @@ async fn a_v2_server_has_to_answer_in_v2() {
         .unwrap();
     let snapshot = stats.measure(Duration::from_secs(5), true);
     assert_eq!(snapshot.connection.protocol, Some("v2"));
+    assert!(session.standby_support == ExtensionSupport::Disabled);
     assert_eq!(
         snapshot.connection.url.as_deref(),
         Some("stratum2+tls://pool.example:28722")
     );
+}
+
+#[tokio::test]
+async fn v2_uses_an_offered_standby_window() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let pool = Pool::parse("stratum2+tls://pool.example:28722", Ports::MAINNET).unwrap();
+    let (shared, mut tenq) = (shared(&settings, &work, &stats), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session
+        .handle(ServerMessage::reply(
+            json!(SUBSCRIBE_ID),
+            json!({
+                "protocol": tenrai_mining::stratum::v2::PROTOCOL,
+                "nonce_prefix": "0007",
+                "pow_algorithm_id": TENQ_ALGORITHM_ID,
+                "spec_revision": TENQ_SPEC_REVISION,
+                "chain_id": "09".repeat(48),
+                "standby_v2": true,
+                "standby_window": 6,
+                "standby_batch_v2": true,
+            }),
+        ))
+        .await
+        .unwrap();
+
+    assert!(session.standby_support == ExtensionSupport::Offered);
+    assert_eq!(session.standby_window, 6);
+    assert!(session.standby_batch);
 }
 
 fn pool_subscribed(pool_address: &str) -> ServerMessage {

@@ -9,7 +9,8 @@ pub use difficulty::{
 };
 pub use login::{DEFAULT_WORKER, join_login, parse_worker, split_login, worker_name};
 pub use message::{
-    ClientMessage, JobNotice, ProtocolError, RejectReason, ServerMessage, SubscribeResult,
+    BlockSubmission, ClientMessage, JobNotice, ProtocolError, RejectReason, ServerMessage,
+    SubscribeResult,
 };
 
 pub const PROTOCOL: &str = "tenrai-mining-v1";

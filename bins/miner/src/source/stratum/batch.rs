@@ -1,6 +1,5 @@
 use super::{
-    ExtensionSupport, JOB_MAX_AGE, JobStatus, MAX_STANDBY_WINDOW, SUBMITS_PER_SECOND, Session,
-    Solution, Wire,
+    ExtensionSupport, JOB_MAX_AGE, JobStatus, SUBMITS_PER_SECOND, Session, Solution, Wire,
 };
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -48,9 +47,9 @@ impl Session<'_> {
     }
 
     pub(super) fn batch_ready(&self, batch: &BatchCollection) -> bool {
-        let count = self.batch_prefix(batch.head, MAX_STANDBY_WINDOW).len();
+        let count = self.batch_prefix(batch.head, self.standby_window).len();
         count == 0
-            || count == MAX_STANDBY_WINDOW
+            || count == self.standby_window
             || batch.deadline <= Instant::now()
             || !self
                 .promoted
@@ -115,7 +114,7 @@ impl Session<'_> {
         }
         self.prune_sent(Instant::now());
         let limit = SUBMITS_PER_SECOND.saturating_sub(self.sent.len());
-        let serials = self.batch_prefix(batch.head, limit.min(MAX_STANDBY_WINDOW));
+        let serials = self.batch_prefix(batch.head, limit.min(self.standby_window));
         if serials.len() < 2 {
             return self.flush_confirmed(wire, false).await;
         }
