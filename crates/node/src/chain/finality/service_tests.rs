@@ -655,13 +655,21 @@ fn storage_pressure_defers_finality_startup_until_storage_recovers() {
     pacemaker.proposal_wait = GrowingWait::new(Instant::now(), Duration::ZERO);
     assert!(pacemaker.timed_out());
     assert_eq!(monitor.observe_probe_result(Ok(301)), DiskPressure::Healthy);
+    let resumed = Instant::now();
     assert!(
         service
             .resume_if_storage_ready(&mut pacemaker, &mut storage_paused)
             .unwrap()
     );
-    assert!(pacemaker.finality_not_before > Instant::now());
-    assert!(!pacemaker.timed_out());
+    // The interval and the proposal wait start again at the resume, however long the proposal
+    // it then builds and signs takes.
+    let waits = pacemaker.waits;
+    assert!(pacemaker.finality_not_before >= resumed + waits.cut_interval);
+    assert!(
+        !pacemaker
+            .proposal_wait
+            .is_due(resumed + waits.proposal_timeout - Duration::from_millis(1))
+    );
     assert!(service.recovery_loaded);
     assert!(service.availability.is_active());
     assert!(service.actor.round().has_proposal_at(0));
