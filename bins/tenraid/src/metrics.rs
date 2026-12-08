@@ -15,6 +15,7 @@ use tenrai_node::{
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 mod memory;
+mod reads;
 
 const SUBMISSIONS: &str = "tenrai_node_submissions_total";
 const STEPS: &str = "tenrai_node_cut_step_seconds";
@@ -129,6 +130,7 @@ impl NodeMetrics {
         self.pools(&mut out);
         self.network_traffic(&mut out);
         self.steps(&mut out);
+        reads::render(&mut out, &self.chain);
         let memory = self.memory.read().ok().and_then(|sample| sample.clone());
         if let Some(memory) = memory {
             memory.render(&mut out);

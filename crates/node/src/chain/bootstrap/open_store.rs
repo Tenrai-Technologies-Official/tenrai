@@ -227,6 +227,11 @@ impl ChainStore {
         Ok(self.store.preload_shallow_trie(&roots, stop))
     }
 
+    /// The RocksDB tickers, where a measurement build keeps statistics.
+    pub fn rocks_tickers(&self) -> Vec<(String, u64)> {
+        self.store.rocks_tickers()
+    }
+
     pub fn sample_memory(
         &self,
         include_table_readers: bool,

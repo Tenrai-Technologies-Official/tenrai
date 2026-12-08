@@ -113,6 +113,7 @@ fn failure(error: LockIndexError) -> Failure {
         LockIndexError::HistoryNotHeld => {
             Failure::not_held("this node does not hold every original history range")
         }
+        LockIndexError::Disabled => Failure::unavailable(crate::api::error::ADDRESS_INDEX_OFF),
         _ => Failure::internal(),
     }
 }

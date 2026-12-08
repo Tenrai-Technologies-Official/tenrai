@@ -17,6 +17,8 @@ pub(crate) mod holdings;
 pub(crate) mod install_precheck;
 pub mod mempool;
 pub mod mining;
+#[path = "transactions/payment_checks.rs"]
+pub(crate) mod payment_checks;
 pub(crate) mod private_stage;
 pub(crate) mod private_updates;
 #[path = "snapshots/journal.rs"]
@@ -35,6 +37,7 @@ pub(crate) mod snapshot_packages;
 pub(crate) mod snapshot_slot;
 pub mod stake;
 pub(crate) mod stake_cache;
+pub mod step_costs;
 pub mod stream;
 mod template_stats;
 pub mod tenq_dataset;

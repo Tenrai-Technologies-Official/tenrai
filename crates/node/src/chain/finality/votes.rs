@@ -492,7 +492,9 @@ impl FinalityActor {
     }
 
     /// Install a prepared cut during sync without advancing the voting round.
-    pub(crate) fn install_current_certificate(&mut self) -> Result<FinalityProgress, FinalityError> {
+    pub(crate) fn install_current_certificate(
+        &mut self,
+    ) -> Result<FinalityProgress, FinalityError> {
         if self.installing.is_some() || self.handoff.is_some() || self.protected_recovery_pending {
             return Ok(FinalityProgress::Pending);
         }

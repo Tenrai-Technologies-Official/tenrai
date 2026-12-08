@@ -27,6 +27,7 @@ impl TraiDagStore {
         last: Option<LockEventCursor>,
         limit: usize,
     ) -> Result<LockHistoryRangesPage, LockIndexError> {
+        self.require_address_index()?;
         self.lock_history_ranges_at(
             &self.db.snapshot(),
             ranges,

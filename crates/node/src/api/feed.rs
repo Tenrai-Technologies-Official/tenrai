@@ -59,6 +59,8 @@ pub(crate) struct Feed {
     transactions: Mutex<VecDeque<TransactionSummary>>,
     events: broadcast::Sender<SocketEvent>,
     address_index: watch::Sender<u64>,
+    /// Set when the node runs without the address index.
+    address_index_off: std::sync::atomic::AtomicBool,
     watched: Mutex<BTreeMap<SpendLock, usize>>,
     mempool_listeners: AtomicUsize,
 }
@@ -78,6 +80,7 @@ impl Feed {
             transactions: Mutex::new(VecDeque::with_capacity(RECENT_TRANSACTIONS)),
             events: broadcast::channel(EVENT_BUFFER).0,
             address_index: watch::channel(NO_INDEX).0,
+            address_index_off: std::sync::atomic::AtomicBool::new(false),
             watched: Mutex::new(BTreeMap::new()),
             mempool_listeners: AtomicUsize::new(0),
         })
@@ -89,6 +92,25 @@ impl Feed {
 
     pub(crate) const fn started_at_millis(&self) -> u64 {
         self.started_at_millis
+    }
+
+    pub(crate) fn turn_address_index_off(&self) {
+        self.address_index_off
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn address_index_is_off(&self) -> bool {
+        self.address_index_off
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Why an address read cannot be answered while the index has no height.
+    pub(crate) fn address_index_missing(&self) -> super::error::Failure {
+        if self.address_index_is_off() {
+            super::error::Failure::unavailable(super::error::ADDRESS_INDEX_OFF)
+        } else {
+            super::error::Failure::unavailable("the address index is still being built")
+        }
     }
 
     pub(crate) fn address_index_height(&self) -> Option<u64> {

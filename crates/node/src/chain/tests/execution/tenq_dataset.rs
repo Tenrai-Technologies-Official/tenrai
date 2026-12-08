@@ -122,6 +122,46 @@ async fn a_next_epoch_without_room_waits_for_its_start_and_full_verification_sta
 }
 
 #[tokio::test]
+async fn a_start_checks_work_from_light_caches_until_the_service_builds_the_datasets() {
+    let path = directory("tenq-dataset-light-start");
+    let shared = Arc::new(EngineLock::new(engine(&path)));
+    let settings = TenQDatasetSettings {
+        build_threads: 1,
+        prefetch_heights: 0,
+    };
+
+    prepare_tenq_light_caches(Arc::clone(&shared), settings)
+        .await
+        .unwrap();
+    {
+        let engine = shared.read().unwrap();
+        let required = required_keys(&engine, settings).unwrap();
+        assert!(!required.is_empty());
+        for key in &required {
+            let cache = engine.pool().epoch_cache(*key).expect("a light cache");
+            assert!(!cache.has_dataset());
+            assert_eq!(cache.verifier(), TenQVerifier::Auto);
+        }
+        assert_eq!(engine.pool().verifier(), TenQVerifier::Auto);
+    }
+
+    refresh(&shared, None, settings, || None, &mut Short::new())
+        .await
+        .unwrap();
+    let engine = shared.read().unwrap();
+    assert!(
+        required_keys(&engine, settings)
+            .unwrap()
+            .iter()
+            .all(|key| engine.pool().has_epoch_dataset(*key))
+    );
+    assert_eq!(engine.pool().verifier(), TenQVerifier::Full);
+    drop(engine);
+    drop(shared);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn initial_preparation_attaches_the_current_epoch_dataset() {
     let path = directory("tenq-dataset-prepare");
     let shared = Arc::new(EngineLock::new(engine(&path)));

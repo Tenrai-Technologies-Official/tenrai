@@ -18,10 +18,10 @@ use tenrai_node::{
     PeerSnapshotRuntimeOptions, PublicApi, ResponseSigner, TraiDagNetwork, attach_finality_service,
     attach_validator_overlay, development_seats, finish_signing_handover,
     forget_stale_snapshot_download, load_heartbeat_fee_seed, load_or_create_mldsa_identity,
-    load_validator_seed, note_signing_handover, prepare_tenq_datasets, run_development_validator,
-    run_history_check, run_public_swarm, serve_traidag_http_with_mining_control_and_public_api,
-    snapshot_recovery_sources, spawn_retention_service_with_disk_pressure,
-    spawn_tenq_dataset_service,
+    load_validator_seed, note_signing_handover, prepare_tenq_light_caches,
+    run_development_validator, run_history_check, run_public_swarm,
+    serve_traidag_http_with_mining_control_and_public_api, snapshot_recovery_sources,
+    spawn_retention_service_with_disk_pressure, spawn_tenq_dataset_service,
 };
 use tenrai_primitives::params::node::VERIFIED_SIGNATURE_ENTRIES;
 use tracing::{debug, info, warn};
@@ -338,9 +338,9 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         );
     }
     if !tenq_prepared_during_recovery && let Some(settings) = runtime.tenq_dataset {
-        prepare_tenq_datasets(Arc::clone(&engine), settings)
+        prepare_tenq_light_caches(Arc::clone(&engine), settings)
             .await
-            .context("cannot prepare the TenQ full dataset")?;
+            .context("cannot prepare the TenQ caches")?;
     }
     let _tenq_dataset = runtime
         .tenq_dataset
@@ -507,6 +507,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
             PublicApi {
                 browser_access: runtime.browser_access,
                 landing_page: runtime.api_landing_page,
+                address_index: runtime.address_index,
             },
         ) => {
             result.context("HTTP server stopped")?;

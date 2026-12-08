@@ -13,6 +13,9 @@ use tenrai_traidag::{
     AvailabilityTransitionError, PaymentError, StakeAdmissionError, WorkRegistrationError,
 };
 
+/// What every address read answers on a node that runs without the address index.
+pub(crate) const ADDRESS_INDEX_OFF: &str = "the address index is turned off on this node";
+
 const RETRY_AFTER_MILLIS: u64 = 250;
 
 /// A failed API call, answered with the shared `ApiError` document.
@@ -63,6 +66,16 @@ impl Failure {
 
     pub(crate) const fn forbidden(message: &'static str) -> Self {
         Self::new(StatusCode::FORBIDDEN, ApiErrorCode::InvalidRequest, message)
+    }
+
+    /// A failure for any read of the address index, which says so when the node runs without it.
+    pub(crate) fn of_address_index(error: &tenrai_traidag_storage::LockIndexError) -> Self {
+        match error {
+            tenrai_traidag_storage::LockIndexError::Disabled => {
+                Self::unavailable(ADDRESS_INDEX_OFF)
+            }
+            _ => Self::internal(),
+        }
     }
 
     pub(crate) const fn unavailable(message: &'static str) -> Self {

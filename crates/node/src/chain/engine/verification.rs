@@ -130,6 +130,8 @@ impl CutEngine {
             locator,
             evidence_state,
             evaluation_height,
+            payments: self.payment_checks.clone(),
+            warm_ahead: self.warm_ahead.requests(),
         })
     }
 
@@ -484,12 +486,13 @@ impl CutEngine {
     }
 
     /// Finds local mempool inputs displaced by state-changing execution.
+    /// The inputs the applied transactions of a cut spend, each with the transaction that spent it.
     pub(super) fn applied_transaction_inputs(
         &self,
         candidate_id: Hash384,
         receipts: &[TransparentWorkReceipt],
-    ) -> Result<BTreeSet<OutPoint>, CutEngineError> {
-        let mut inputs = BTreeSet::new();
+    ) -> Result<tenrai_traidag_storage::CutSpenders, CutEngineError> {
+        let mut inputs = tenrai_traidag_storage::CutSpenders::new();
         for work in receipts {
             let (_, body) = self.work_parts_for(candidate_id, work.block_id())?;
             if body.transactions().len() != work.receipts().len() {
@@ -500,7 +503,14 @@ impl CutEngine {
                     return Err(CutEngineError::ExecutionReceiptMismatch);
                 }
                 if receipt.effective_fee().is_some() {
-                    inputs.extend(transaction.body().inputs().iter().copied());
+                    let spender = transaction.transaction_id();
+                    inputs.extend(
+                        transaction
+                            .body()
+                            .inputs()
+                            .iter()
+                            .map(|input| (*input, spender)),
+                    );
                 }
             }
         }

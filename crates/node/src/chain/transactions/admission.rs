@@ -90,6 +90,7 @@ struct TransactionAdmissionSnapshot {
     /// What resolving the context needs when no transaction did yet.
     anchors: Option<FinalizedAnchorIndex>,
     contexts: AdmissionContexts,
+    payments: super::payment_checks::PaymentChecks,
 }
 
 impl TransactionAdmissionSnapshot {
@@ -254,7 +255,13 @@ impl TransactionCandidate {
 impl PreparedTransactionAdmission {
     /// Runs stateful checks without holding the cut-engine lock.
     pub(crate) fn validate(mut self) -> Result<Self, CutEngineError> {
-        let fee = validate_against_snapshot(&self.snapshot, &self.candidate.transaction)?;
+        let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+            tenrai_traidag::read_purpose::ReadPurpose::PoolCheck,
+        );
+        let fee =
+            crate::chain::step_costs::timed(crate::chain::step_costs::Step::PoolCheck, || {
+                validate_against_snapshot(&self.snapshot, &self.candidate.transaction)
+            })?;
         if fee.mass() != self.mass {
             return Err(TransactionAdmissionError::FeeMassMismatch.into());
         }
@@ -264,6 +271,20 @@ impl PreparedTransactionAdmission {
 
     fn active_anchor(&self) -> FinalizedAnchorDescriptor {
         self.snapshot.active_anchor
+    }
+
+    /// The state the transaction was checked on, once its anchor's context is resolved.
+    fn checked_state(&self) -> Option<tenrai_traidag::StateCommitment> {
+        let snapshot = &self.snapshot;
+        snapshot
+            .context
+            .clone()
+            .or_else(|| {
+                snapshot
+                    .contexts
+                    .for_anchor(snapshot.locator, snapshot.active_anchor)
+            })
+            .map(|context| context.resolved.state())
     }
 }
 
@@ -355,6 +376,7 @@ impl CutEngine {
             anchors: context.is_none().then(|| self.pool().anchors().clone()),
             context,
             contexts,
+            payments: self.payment_checks().clone(),
         })
     }
 
@@ -367,13 +389,24 @@ impl CutEngine {
         if self.work_anchor() != Some(prepared.active_anchor()) {
             return Err(TransactionAdmissionError::SnapshotStale.into());
         }
-        self.accept_admitted_transaction(
+        // Its paths load ahead of its cut from the state it was checked on, without the store's
+        // install lock.
+        let warm = prepared.checked_state().map(|state| {
+            let outputs =
+                crate::chain::engine::warm_paths::touched_by([&prepared.candidate.transaction]);
+            (state, outputs)
+        });
+        let transaction_id = self.accept_admitted_transaction(
             prepared.candidate.transaction,
             prepared.candidate.wire_bytes,
             prepared.mass,
             fee,
             prepared.candidate.submitted_here,
-        )
+        )?;
+        if let Some((state, outputs)) = warm {
+            self.warm_ahead_of_cut(state, outputs);
+        }
+        Ok(transaction_id)
     }
 
     /// Removes native operations invalidated by a newly finalized anchor.
@@ -466,18 +499,29 @@ fn validate_against_snapshot(
     let rules = PaymentRules::from_execution_rules(profile.execution_rules());
 
     if transaction.body().transaction_type() == TransactionType::Payment {
-        return register_payment(
-            transaction.clone(),
-            rules,
-            payment_anchor,
-            &utxos,
-            &reader,
-            &keys,
-            &reader,
-        )
-        .map(|registration| registration.fee())
-        .map_err(TransactionAdmissionError::from)
-        .map_err(Into::into);
+        // A check that passed under the same rules and anchor gives the same answer.
+        let witness_id = transaction.witness_id();
+        if let Some(fee) = snapshot.payments.fee(witness_id, rules, payment_anchor) {
+            return Ok(fee);
+        }
+        let fee =
+            crate::chain::step_costs::timed(crate::chain::step_costs::Step::PoolPayment, || {
+                register_payment(
+                    transaction.clone(),
+                    rules,
+                    payment_anchor,
+                    &utxos,
+                    &reader,
+                    &keys,
+                    &reader,
+                )
+            })
+            .map(|registration| registration.fee())
+            .map_err(TransactionAdmissionError::from)?;
+        snapshot
+            .payments
+            .note(witness_id, rules, payment_anchor, Some(fee));
+        return Ok(fee);
     }
 
     let stake = PosState::from_roots(

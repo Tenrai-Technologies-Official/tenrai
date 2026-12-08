@@ -3,6 +3,7 @@
   "mining_bind": "127.0.0.1:28702",
   "browser_origins": [],
   "api_landing_page": true,
+  "address_index": true,
   "rpc": {
     "status_slots": 64,
     "state_query_slots": 16,

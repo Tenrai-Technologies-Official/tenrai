@@ -489,6 +489,11 @@ impl TraiDagStore {
                 std::thread::sleep(BUSY_PAUSE);
                 continue;
             }
+            if !nodes.is_empty() {
+                // Still under the install lock, so no install writes between the delete and
+                // the count that tells it its checked nodes may be gone.
+                self.state_history.note_node_deletions();
+            }
             self.nodes().forget(nodes);
             if last
                 && let Ok(mut pending) = self.state_history.pending.lock()

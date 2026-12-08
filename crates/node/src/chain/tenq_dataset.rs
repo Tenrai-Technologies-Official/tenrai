@@ -113,6 +113,39 @@ fn spawn(
     ))
 }
 
+/// Makes the light caches of the epochs in use before a node begins work admission, outside
+/// the engine lock. Work is checked from them until the dataset service has built the full
+/// datasets: both checks give the same answer, the light one only takes longer. A restart
+/// then no longer waits minutes for a dataset before the node takes part again.
+pub async fn prepare_tenq_light_caches(
+    engine: SharedCutEngine,
+    settings: TenQDatasetSettings,
+) -> Result<(), TenQDatasetServiceError> {
+    settings.validate()?;
+    let missing = {
+        let engine = engine
+            .read()
+            .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+        required_keys(&engine, settings)?
+            .into_iter()
+            .filter(|key| engine.pool().epoch_cache(*key).is_none())
+            .collect::<Vec<_>>()
+    };
+    let mut caches = Vec::with_capacity(missing.len());
+    for key in missing {
+        caches.push(prepare(key).await?);
+    }
+    let mut engine = engine
+        .write()
+        .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+    for cache in caches {
+        engine.pool_mut().adopt_epoch_cache(cache)?;
+    }
+    engine.pool_mut().set_verifier(TenQVerifier::Auto);
+    tracing::info!("work is checked from the TenQ light caches until the full datasets are built");
+    Ok(())
+}
+
 /// Builds the selected epoch datasets before a public node begins work admission.
 pub async fn prepare_tenq_datasets(
     engine: SharedCutEngine,
@@ -359,12 +392,20 @@ async fn build(
     );
     let started = Instant::now();
     let cache = prepare(key).await?;
-    let (mut cache, built) = tokio::task::spawn_blocking(move || {
-        let built = cache.build_dataset_parallel(settings.build_threads);
-        (cache, built)
-    })
-    .await
-    .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
+    let (sent, built) = tokio::sync::oneshot::channel();
+    // Built beside a running node, the dataset yields the CPU to cut and vote work; its build
+    // workers inherit the lower priority of this thread of its own.
+    std::thread::Builder::new()
+        .name("tenq-dataset".into())
+        .spawn(move || {
+            tenrai_platform::step_back_this_thread();
+            let built = cache.build_dataset_parallel(settings.build_threads);
+            let _ = sent.send((cache, built));
+        })
+        .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
+    let (mut cache, built) = built
+        .await
+        .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
     match built {
         Ok(dataset) => {
             cache.attach_shared(dataset)?;

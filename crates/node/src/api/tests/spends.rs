@@ -445,3 +445,49 @@ async fn a_final_transaction_is_answered_while_the_engine_is_held() {
     drop(shared);
     let _ = std::fs::remove_dir_all(&path);
 }
+
+/// The install hands the address index who spent what, the same as the index reads from the
+/// cut's transaction records and blocks otherwise.
+#[tokio::test]
+async fn the_install_hands_the_index_the_spenders_it_would_read_from_the_blocks() {
+    let path = directory("api-held-spenders");
+    let fixture = funded_manifest();
+    let public_key = fixture.owner.public_key();
+    let mut node = reopen_with_manifest(&path, &fixture.manifest).unwrap();
+    node.advance().unwrap();
+    mine_to(&mut node, 2, mldsa65_commitment(public_key.as_bytes()), 0);
+    let mut paid = Vec::new();
+    for _ in 0..REGISTRATION_WINDOW_PROBE {
+        paid.extend(node.advance_detailed().unwrap().paid);
+        if !paid.is_empty() {
+            break;
+        }
+    }
+    let reward = paid.pop().expect("the mined block is paid");
+    let payment = signed_payment(&node, reward.outpoint, reward.amount, &fixture.owner);
+    node.admit_transaction_bytes(&payment.canonical_bytes())
+        .unwrap();
+    let template = node
+        .work_template(SpendLock::key_mldsa65([0x72; 40]).unwrap(), 1)
+        .unwrap();
+    let rules = node.chain().rules().genesis().execution_rules();
+    let body =
+        WorkBody::from_bytes(&hex::decode(template.body_hex).unwrap(), rules.work_body()).unwrap();
+    mine_body(&mut node, template.registration_height, body);
+    for _ in 0..REGISTRATION_WINDOW_PROBE {
+        if node.advance_detailed().unwrap().fees.total_atoms > 0 {
+            break;
+        }
+    }
+    let chain = node.chain().clone();
+    let height = chain.finalized_head().unwrap().height();
+    let held = chain
+        .store()
+        .held_cut_spenders(height)
+        .expect("the install held the cut's spenders");
+    assert_eq!(held.get(&reward.outpoint), Some(&payment.transaction_id()));
+    let read = indexer::transparent_spenders_at(&chain, height).unwrap();
+    assert_eq!(*held, read);
+    drop(node);
+    let _ = std::fs::remove_dir_all(path);
+}

@@ -91,6 +91,15 @@ impl CutEngine {
         Ok(transaction_id)
     }
 
+    /// Loads, ahead of the cut that runs them, the paths of `outputs` under `state`.
+    pub(crate) fn warm_ahead_of_cut(
+        &self,
+        state: tenrai_traidag::StateCommitment,
+        outputs: Vec<tenrai_traidag::OutPoint>,
+    ) {
+        self.warm_ahead.request(&self.chain, state, outputs);
+    }
+
     /// The transactions displaced since the last call; each is reported once.
     pub(crate) fn take_displaced_transactions(&mut self) -> Vec<Hash384> {
         std::mem::take(&mut self.displaced_transactions)
@@ -113,6 +122,13 @@ impl CutEngine {
         &self,
     ) -> &super::super::transaction_admission::AdmissionContexts {
         &self.admission_contexts
+    }
+
+    /// Payments that passed their check, for the pool and block admission alike.
+    pub(in crate::chain) const fn payment_checks(
+        &self,
+    ) -> &super::super::payment_checks::PaymentChecks {
+        &self.payment_checks
     }
 
     pub(crate) fn anchor_locator(&self, work_ref: Hash384) -> Option<FinalizedStateLocator> {
@@ -201,6 +217,8 @@ impl CutEngine {
                 cut_pace: self.cut_pace,
                 prefixes: self.prefixes.clone(),
                 admission_contexts: self.admission_contexts.clone(),
+                payment_checks: self.payment_checks.clone(),
+                warm_ahead: Arc::clone(&self.warm_ahead),
                 stake_payout_cache: self.stake_payout_cache.clone(),
                 served: Arc::clone(&self.served),
                 private: self.private.clone(),
@@ -359,6 +377,10 @@ impl CutEngine {
         receipt: AvailabilityReceipt,
         private_choice: super::super::private_stage::PrivateChoice<'_>,
     ) -> Result<CutCandidateBuild, CutEngineError> {
+        let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+            tenrai_traidag::read_purpose::ReadPurpose::Proposal,
+        );
+        let _reading = self.chain.store().reading_for_a_cut();
         let head = self.chain.finalized_head()?;
         let registration_height = head
             .height()

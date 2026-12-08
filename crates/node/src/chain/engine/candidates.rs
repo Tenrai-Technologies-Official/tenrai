@@ -24,8 +24,14 @@ impl CutEngine {
         &self,
         envelope: ProposalEnvelope,
     ) -> Result<PreparedProposalCandidate, CutEngineError> {
+        let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+            tenrai_traidag::read_purpose::ReadPurpose::ProposalCheck,
+        );
+        let _reading = self.chain.store().reading_for_a_cut();
         #[cfg(test)]
         PROPOSAL_RUNS.with(|runs| runs.set(runs.get() + 1));
+        #[cfg(test)]
+        super::wait_while_replays_held(envelope.candidate().id());
         let mut timing =
             tracing::enabled!(target: "tenrai_node::cut_profile", tracing::Level::DEBUG)
                 .then(|| StepClock::new(std::time::Instant::now()));
@@ -413,8 +419,8 @@ impl CutEngine {
         let certified_for_anchor = certified.clone();
         let transaction_ids = self.executed_transaction_ids(&produced.work_ids)?;
         let candidate_id = produced.candidate.id();
-        let mut applied_inputs =
-            self.applied_transaction_inputs(candidate_id, &execution_receipts)?;
+        let spenders = self.applied_transaction_inputs(candidate_id, &execution_receipts)?;
+        let mut applied_inputs = spenders.keys().copied().collect::<BTreeSet<_>>();
         if let Some(private) = &produced.private {
             applied_inputs.extend(
                 private
@@ -593,6 +599,7 @@ impl CutEngine {
             work_ids: produced.work_ids,
             transaction_ids,
             applied_inputs,
+            spenders,
             availability_transactions,
             registered_transactions,
             execution_receipts,
@@ -673,6 +680,9 @@ impl CutEngine {
             .chain
             .store()
             .install_checked_cut_cached_later(prepared.install)?;
+        self.chain
+            .store()
+            .hold_cut_spenders(prepared.head.height(), prepared.spenders);
         // Clear the stage atomically with the durable head.
         self.staged_cut = None;
         let interval = self

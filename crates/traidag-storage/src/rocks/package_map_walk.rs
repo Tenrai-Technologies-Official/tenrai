@@ -13,10 +13,11 @@ use tenrai_traidag::{
     SnapshotFrame, SnapshotNamespace, SnapshotStateNodeLimits, patricia::StateMap,
 };
 
-/// Use fewer readers when reusing an earlier package. Full walks need more
-/// parallel reads to finish before the next snapshot and release retained state.
-const READERS_BESIDE: usize = 2;
-const READERS_ALONE: usize = 4;
+/// Readers of a map walk. Between cuts all of them read, while a cut reads two of them (see
+/// `walk_turn`). Beside an earlier package they read only what that package lacks: they idle when
+/// it is recent and are all needed when it is old: beside a package 100,000 cuts old, an export
+/// on a slow disk read with two readers for more than seven hours while the disk was 59 % busy.
+const READERS: usize = 6;
 
 pub(super) struct PackageMapWalk<'a> {
     pub(super) map: &'a StateMap,
@@ -60,16 +61,15 @@ impl PackageMapWalk<'_> {
                 // Once the earlier package ends early, the readers read what it was to supply too.
                 let elsewhere = |id: Hash384| failed.get().is_none() && held.may_hold(id);
                 let elsewhere = Some(&elsewhere as &(dyn Fn(Hash384) -> bool + Sync));
-                with_readers_ahead(config, root, reader, READERS_BESIDE, elsewhere, |ahead| {
+                with_readers_ahead(config, root, reader, READERS, elsewhere, |ahead| {
                     let earlier = package.namespace_nodes(namespace, &failed);
                     walk_map_frames_beside(map, ahead, limits, earlier, push)
                 })?
             }
             None => {
-                let walked =
-                    with_readers_ahead(config, root, reader, READERS_ALONE, None, |ahead| {
-                        walk_map_frames(map, ahead, limits, push)
-                    })?;
+                let walked = with_readers_ahead(config, root, reader, READERS, None, |ahead| {
+                    walk_map_frames(map, ahead, limits, push)
+                })?;
                 (walked, 0)
             }
         };

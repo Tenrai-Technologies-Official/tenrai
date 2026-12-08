@@ -82,6 +82,10 @@ impl InstallPrecheck {
 
     /// `true` once the result waits for the install; `false` when the head moved on.
     pub(crate) fn run(mut self) -> Result<bool, CertifiedCutInstallError> {
+        let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+            tenrai_traidag::read_purpose::ReadPurpose::Precheck,
+        );
+        let _reading = self.chain.store().reading_for_a_cut();
         let checked = self.chain.store().precheck_install_state(
             &self.head,
             &self.after,

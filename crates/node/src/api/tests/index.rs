@@ -311,3 +311,54 @@ async fn a_cut_request_waits_a_moment_for_the_address_index() {
     drop(shared);
     let _ = std::fs::remove_dir_all(path);
 }
+
+/// A run without the address index answers every address read that it is off, also where an
+/// earlier run left an index behind, and holds nothing for it.
+#[tokio::test]
+async fn a_node_without_the_address_index_says_so_and_never_answers_from_an_old_one() {
+    let path = directory("api-index-off");
+    let mut engine = engine(&path);
+    engine.advance().unwrap();
+    let chain = engine.chain().clone();
+    let shared = Arc::new(EngineLock::new(engine));
+    let node = NodeHost::new(Arc::clone(&shared));
+    let signer = Arc::new(ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([7; 32])));
+    let (router, feed) = build(node.clone(), Arc::clone(&signer), RpcLimits::default()).unwrap();
+    feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+    indexer::catch_up(&node, &feed).unwrap();
+    let balance = format!("/v1/address/{GENESIS_ADDRESS}/balance");
+    assert_eq!(get(&router, &balance).await.0, StatusCode::OK);
+
+    let public = crate::api::PublicApi {
+        address_index: false,
+        ..crate::api::PublicApi::default()
+    };
+    let (router, _, feed) =
+        crate::api::build_with_mining_control(node, signer, RpcLimits::default(), public).unwrap();
+    feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+    assert!(feed.address_index_is_off());
+    for path in [
+        balance,
+        format!("/v1/address/{GENESIS_ADDRESS}/utxos"),
+        format!("/v1/address/{GENESIS_ADDRESS}/history"),
+    ] {
+        let (status, body) = get(&router, &path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(body.to_string().contains("turned off"), "{path}: {body}");
+    }
+    let (status, body) = post(
+        &router,
+        "/v1/address/balances",
+        serde_json::to_value(tenrai_client_api::AddressBatchRequest {
+            api_version: tenrai_client_api::ApiVersion::V1,
+            addresses: vec![GENESIS_ADDRESS.to_owned()],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.to_string().contains("turned off"), "{body}");
+    assert!(chain.store().held_cut_spenders(1).is_none());
+    drop(router);
+    let _ = std::fs::remove_dir_all(path);
+}

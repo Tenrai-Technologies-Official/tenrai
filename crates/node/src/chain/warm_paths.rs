@@ -1,14 +1,56 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
     BlockStatus, OutPoint, RegistrationQueue, RuleSchedule, SettlementState, StateCommitment,
     UtxoMap, WireTransaction, ordered_index::OrderedIndexNodeReader, patricia::NodeReader,
-    select_execution_prefix, work_reward_outpoint,
+    select_execution_prefix, utxo_map_key, work_reward_outpoint,
 };
 use tenrai_traidag_storage::FinalizedStateView;
 
-/// Maximum number of concurrent path readers.
-const THREADS: usize = 16;
+/// Readers of one load a cut waits for. A disk gives no more reads per second past a short
+/// queue, only slower ones, and the cut's own reads stand in that queue too.
+const THREADS: usize = 8;
+
+/// Readers of loads no cut is sure to need, the paths of waiting transactions, all together.
+/// The reads of the next cut come first.
+const SPECULATIVE_READERS: usize = 4;
+
+/// What a load is for: the next cut, or a later cut that may need it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Load {
+    Awaited,
+    Ahead,
+}
+
+/// The speculative readers reading now.
+static AHEAD_READERS: Mutex<usize> = Mutex::new(0);
+static AHEAD_READER_FREED: Condvar = Condvar::new();
+
+/// A place among the speculative readers, held while one group of paths loads.
+struct AheadReader;
+
+impl AheadReader {
+    fn take() -> Self {
+        let mut reading = AHEAD_READERS.lock().unwrap_or_else(PoisonError::into_inner);
+        while *reading >= SPECULATIVE_READERS {
+            reading = AHEAD_READER_FREED
+                .wait(reading)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *reading += 1;
+        Self
+    }
+}
+
+impl Drop for AheadReader {
+    fn drop(&mut self) {
+        let mut reading = AHEAD_READERS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reading = reading.saturating_sub(1);
+        drop(reading);
+        AHEAD_READER_FREED.notify_one();
+    }
+}
 
 /// The threads, or as many as a measurement sets in `TENRAI_WARM_PATH_THREADS` (1 to 64).
 fn threads() -> usize {
@@ -64,7 +106,14 @@ pub(super) fn warm_cut_paths<R: NodeReader + OrderedIndexNodeReader + Sync>(
         .map(|block_id| work_reward_outpoint(chain_id, *block_id))
         .collect();
     blocks.extend(rewarded);
-    warm(reader, view.state(), blocks, outputs);
+    warm(
+        reader,
+        view.state(),
+        blocks,
+        outputs,
+        threads(),
+        Load::Awaited,
+    );
 }
 
 /// The outputs these transactions spend, and where the ones they create go.
@@ -95,7 +144,18 @@ pub(in crate::chain) fn warm_spent_outputs<R: NodeReader + Sync>(
     state: StateCommitment,
     outputs: Vec<OutPoint>,
 ) {
-    warm(reader, state, Vec::new(), outputs);
+    warm(reader, state, Vec::new(), outputs, threads(), Load::Awaited);
+}
+
+/// As [`warm_spent_outputs`] on at most `readers` threads, for loads no cut waits for yet;
+/// they share the speculative readers.
+pub(in crate::chain) fn warm_outputs_on<R: NodeReader + Sync>(
+    reader: &R,
+    state: StateCommitment,
+    outputs: Vec<OutPoint>,
+    readers: usize,
+) {
+    warm(reader, state, Vec::new(), outputs, readers, Load::Ahead);
 }
 
 /// The blocks a cut registers get status records of their own; their paths load in parallel
@@ -105,42 +165,71 @@ pub(in crate::chain) fn warm_registered_blocks<R: NodeReader + Sync>(
     state: StateCommitment,
     blocks: Vec<Hash384>,
 ) {
-    warm(reader, state, blocks, Vec::new());
+    warm(reader, state, blocks, Vec::new(), threads(), Load::Awaited);
+}
+
+/// Each output once and in the order of its trie key: a transaction carried by several blocks
+/// touches the same outputs again, and one group of neighbouring keys shares the nodes near their
+/// leaves instead of two readers loading them at once.
+pub(super) fn unique_in_trie_order(mut outputs: Vec<OutPoint>) -> Vec<OutPoint> {
+    outputs.sort_unstable_by_key(|outpoint| (utxo_map_key(*outpoint), *outpoint));
+    outputs.dedup();
+    outputs
 }
 
 fn warm<R: NodeReader + Sync>(
     reader: &R,
     state: StateCommitment,
-    blocks: Vec<Hash384>,
+    mut blocks: Vec<Hash384>,
     outputs: Vec<OutPoint>,
+    workers: usize,
+    load: Load,
 ) {
     let status = BlockStatus::from_root(state.block_status_root());
     let utxos = UtxoMap::from_root(state.utxo().root());
+    blocks.sort_unstable();
+    blocks.dedup();
+    let outputs = unique_in_trie_order(outputs);
     let paths: Vec<Path> = blocks
         .into_iter()
         .map(Path::Status)
         .chain(outputs.into_iter().map(Path::Output))
         .collect();
+    in_groups(&paths, workers, load, |group| {
+        for path in group {
+            if let Path::Status(block_id) = path {
+                let _ = status.read_change_path(reader, *block_id);
+            }
+        }
+        utxos.prefetch_change_paths(
+            reader,
+            group.iter().filter_map(|path| match path {
+                Path::Output(outpoint) => Some(*outpoint),
+                Path::Status(_) => None,
+            }),
+        );
+    });
+}
+
+/// Reads `paths` in groups on up to `workers` threads. A load ahead of the cuts reads on the
+/// shared speculative readers, one place per group; a load a cut waits for takes no place,
+/// so it never queues behind them.
+fn in_groups<T: Sync>(paths: &[T], workers: usize, load: Load, read: impl Fn(&[T]) + Sync) {
     let next = AtomicUsize::new(0);
-    let workers = threads();
+    let workers = match load {
+        Load::Awaited => workers.max(1),
+        Load::Ahead => workers.clamp(1, SPECULATIVE_READERS),
+    };
     let group_size = paths.len().div_ceil(workers).clamp(1, 128);
     let groups = paths.chunks(group_size);
+    let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         for _ in 0..workers.min(groups.len()) {
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
                 while let Some(group) = groups.clone().nth(next.fetch_add(1, Ordering::Relaxed)) {
-                    for path in group {
-                        if let Path::Status(block_id) = path {
-                            let _ = status.read_change_path(reader, *block_id);
-                        }
-                    }
-                    utxos.prefetch_change_paths(
-                        reader,
-                        group.iter().filter_map(|path| match path {
-                            Path::Output(outpoint) => Some(*outpoint),
-                            Path::Status(_) => None,
-                        }),
-                    );
+                    let _place = (load == Load::Ahead).then(AheadReader::take);
+                    read(group);
                 }
             });
             if worker.is_err() {
@@ -149,3 +238,7 @@ fn warm<R: NodeReader + Sync>(
         }
     });
 }
+
+#[cfg(test)]
+#[path = "warm_paths_tests.rs"]
+mod tests;

@@ -98,7 +98,7 @@ pub(crate) async fn utxos(
             let page = chain
                 .store()
                 .lock_utxos(lock, after, limit)
-                .map_err(|_| Failure::internal())?;
+                .map_err(|error| Failure::of_address_index(&error))?;
             let head = indexed(page.head)?;
             let anchor = page_anchor(head);
             cursor_anchor_matches(requested_anchor, anchor)?;
@@ -132,7 +132,7 @@ pub(crate) async fn balance(
             let (head, balance) = chain
                 .store()
                 .lock_balance(lock)
-                .map_err(|_| Failure::internal())?;
+                .map_err(|error| Failure::of_address_index(&error))?;
             Ok(Json(AddressBalance {
                 api_version: ApiVersion::V1,
                 address: text,
@@ -169,7 +169,7 @@ pub(crate) async fn balances(
             let (head, rows) = chain
                 .store()
                 .lock_balance_batch(&locks)
-                .map_err(|_| Failure::internal())?;
+                .map_err(|error| Failure::of_address_index(&error))?;
             let indexed_height = indexed(head)?.height;
             let balances = targets
                 .into_iter()
@@ -200,7 +200,7 @@ pub(crate) async fn utxo_batch(
             let (head, pages) = chain
                 .store()
                 .lock_utxo_batch(&locks, MAX_BATCH_UTXOS_PER_ADDRESS)
-                .map_err(|_| Failure::internal())?;
+                .map_err(|error| Failure::of_address_index(&error))?;
             let indexed_height = indexed(head)?.height;
             let addresses = targets
                 .into_iter()
@@ -245,7 +245,7 @@ pub(crate) async fn history(
             let page = chain
                 .store()
                 .lock_history(lock, before, limit)
-                .map_err(|_| Failure::internal())?;
+                .map_err(|error| Failure::of_address_index(&error))?;
             let head = indexed(page.head)?;
             let next_cursor = page
                 .more
@@ -254,7 +254,7 @@ pub(crate) async fn history(
             let history_from = chain
                 .store()
                 .lock_changes_from()
-                .map_err(|_| Failure::internal())?
+                .map_err(|error| Failure::of_address_index(&error))?
                 .unwrap_or(0);
             Ok(Json(AddressHistoryPage {
                 api_version: ApiVersion::V1,
@@ -300,7 +300,7 @@ fn read_changes(
         let (head, balance) = chain
             .store()
             .lock_balance(*lock)
-            .map_err(|_| Failure::internal())?;
+            .map_err(|error| Failure::of_address_index(&error))?;
         held.push(balance.utxos > 0);
         let height = indexed(head)?.height;
         if *indexed_height.get_or_insert(height) != height {
@@ -312,7 +312,7 @@ fn read_changes(
         let page = chain
             .store()
             .lock_history(*lock, None, MAX_CHANGE_EVENTS_PER_ADDRESS + 1)
-            .map_err(|_| Failure::internal())?;
+            .map_err(|error| Failure::of_address_index(&error))?;
         if indexed(page.head)?.height != height {
             return Ok(None);
         }
@@ -331,7 +331,7 @@ fn read_changes(
     let from = chain
         .store()
         .lock_changes_from()
-        .map_err(|_| Failure::internal())?
+        .map_err(|error| Failure::of_address_index(&error))?
         .unwrap_or(0);
     if after.saturating_add(1) < from && indexed_height.is_some_and(|height| height > after) {
         changes.clear();

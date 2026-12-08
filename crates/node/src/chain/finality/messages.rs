@@ -95,6 +95,16 @@ impl FinalityActor {
         }
     }
 
+    /// Drops a deferred message that can no longer be admitted.
+    pub(super) fn forget_deferred(&mut self, message: &ConsensusMessage) {
+        let Ok(id) = message.id() else {
+            return;
+        };
+        if let Some(entry) = self.deferred.remove(&id) {
+            self.deferred_bytes = self.deferred_bytes.saturating_sub(entry.encoded_len);
+        }
+    }
+
     pub(super) fn clear_deferred(&mut self) {
         self.deferred.clear();
         self.deferred_bytes = 0;
@@ -352,6 +362,8 @@ impl FinalityActor {
         self.authorized_handoff = None;
         self.availability_receipt = None;
         self.prepared.clear();
+        self.checking.clear();
+        self.failed_checks.clear();
         self.protected_values.clear();
         self.protected_values_context = None;
         self.durable_round_recovery = None;

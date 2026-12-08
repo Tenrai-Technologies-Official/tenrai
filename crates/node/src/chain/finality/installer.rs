@@ -84,10 +84,15 @@ impl CutInstaller {
             .stack_size(INSTALL_THREAD_STACK_BYTES)
             .spawn(move || {
                 tenrai_platform::favor_this_thread();
+                tenrai_traidag::read_purpose::set_thread_read_purpose(
+                    tenrai_traidag::read_purpose::ReadPurpose::Install,
+                );
                 while let Ok(job) = queued.recv() {
-                    let (result, leftovers) = match std::panic::catch_unwind(AssertUnwindSafe(
-                        || install(&engine, job),
-                    )) {
+                    let reading = chain.store().reading_for_a_cut();
+                    let installed =
+                        std::panic::catch_unwind(AssertUnwindSafe(|| install(&engine, job)));
+                    drop(reading);
+                    let (result, leftovers) = match installed {
                         Ok(installed) => installed,
                         Err(panic) => {
                             let steps = StepClock::new(Instant::now());
@@ -139,6 +144,9 @@ impl Drop for CutInstaller {
 
 /// Prepare off-lock and serialize the canonical write with the engine.
 pub(super) fn install(engine: &SharedCutEngine, job: InstallJob) -> (InstallDone, Leftovers) {
+    let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+        tenrai_traidag::read_purpose::ReadPurpose::Install,
+    );
     let InstallJob {
         prepared,
         certificate,

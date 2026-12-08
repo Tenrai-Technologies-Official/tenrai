@@ -86,14 +86,24 @@ struct Chain {
     /// Retain cache updates for the test to apply later.
     cache_later: bool,
     later: Vec<crate::InstalledNodes>,
+    /// Runs with the ids of a cut's state nodes once they were checked and before they are
+    /// written, where a check and its install are apart.
+    after_check: Option<AfterCheck>,
 }
+
+/// What a test does between the check of a cut's state nodes and their write.
+type AfterCheck = Box<dyn FnMut(&TraiDagStore, &[Hash384])>;
 
 impl Chain {
     fn open(path: &Path) -> Self {
         let identity = identity();
+        Self::on(initialized_store(path, identity), identity)
+    }
+
+    fn on(store: TraiDagStore, identity: StoreIdentity) -> Self {
         let head = genesis(identity);
         Self {
-            store: Some(initialized_store(path, identity)),
+            store: Some(store),
             identity,
             utxos: StateMap::new(UTXO_MAP),
             statuses: StateMap::new(BLOCK_STATUS_MAP),
@@ -108,6 +118,7 @@ impl Chain {
             holding: false,
             cache_later: false,
             later: Vec::new(),
+            after_check: None,
         }
     }
 
@@ -194,6 +205,7 @@ impl Chain {
             ValueRoot::new(self.utxos.root(), utxo_total),
             self.statuses.root(),
         );
+        let ids = writes.iter().map(StateWrite::key).collect::<Vec<_>>();
         if self.precheck {
             assert!(
                 self.store()
@@ -204,6 +216,7 @@ impl Chain {
                     )
                     .unwrap()
             );
+            self.checked(&ids);
         }
         let record = record_with_state(self.identity, self.previous, height, 20, state);
         let install = request(
@@ -215,6 +228,9 @@ impl Chain {
         );
         if height.is_multiple_of(2) {
             let checked = self.store().check_certified_cut(install, limits()).unwrap();
+            if !self.precheck {
+                self.checked(&ids);
+            }
             if self.cache_later {
                 let (_, nodes) = self
                     .store()
@@ -232,6 +248,12 @@ impl Chain {
         self.previous = record.cut_id();
         self.head = head_for(&record);
         self.roots.push((self.utxos.root(), self.statuses.root()));
+    }
+
+    fn checked(&mut self, ids: &[Hash384]) {
+        if let (Some(after_check), Some(store)) = (self.after_check.as_mut(), self.store.as_ref()) {
+            after_check(store, ids);
+        }
     }
 
     fn reachable(&self, config: PatriciaConfig, root: Hash384) -> BTreeSet<Hash384> {
@@ -758,6 +780,9 @@ mod heap_replay;
 
 #[path = "state_release/precheck_wait.rs"]
 mod precheck_wait;
+
+#[path = "state_release/held_nodes.rs"]
+mod held_nodes;
 
 #[test]
 fn the_node_cache_takes_a_cut_when_its_share_is_applied() {

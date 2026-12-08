@@ -1,4 +1,5 @@
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::verified_signatures::{VerifiedSignatures, remembered};
 use libcrux_ml_dsa::ml_dsa_65::{self, MLDSA65SigningKey};
@@ -147,19 +148,40 @@ impl MlDsa65PublicKey {
             .as_ref()
             .is_some_and(|(passed, key)| passed.contains(key))
         {
+            REMEMBERED.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
         let verification_key = ml_dsa_65::MLDSA65VerificationKey::new(self.0);
         let signature = ml_dsa_65::MLDSA65Signature::new(signature.0);
 
-        ml_dsa_65::portable::verify(&verification_key, message, context, &signature)
-            .map_err(|_| VerificationError::InvalidSignature)?;
+        let started = std::time::Instant::now();
+        let verified = ml_dsa_65::portable::verify(&verification_key, message, context, &signature);
+        VERIFIED.fetch_add(1, Ordering::Relaxed);
+        VERIFIED_NANOS.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        verified.map_err(|_| VerificationError::InvalidSignature)?;
         if let Some((passed, key)) = passed {
             passed.insert(key);
         }
         Ok(())
     }
+}
+
+static VERIFIED: AtomicU64 = AtomicU64::new(0);
+static VERIFIED_NANOS: AtomicU64 = AtomicU64::new(0);
+static REMEMBERED: AtomicU64 = AtomicU64::new(0);
+
+/// ML-DSA-65 signature checks since the start: those verified, the time they took, and those a
+/// remembered pass answered.
+pub fn signature_checks() -> (u64, std::time::Duration, u64) {
+    (
+        VERIFIED.load(Ordering::Relaxed),
+        std::time::Duration::from_nanos(VERIFIED_NANOS.load(Ordering::Relaxed)),
+        REMEMBERED.load(Ordering::Relaxed),
+    )
 }
 
 /// Fixed-size ML-DSA-65 signature.

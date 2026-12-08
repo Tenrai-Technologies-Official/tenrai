@@ -503,3 +503,6 @@ fn a_build_does_not_stand_in_for_another_cut_on_its_head() {
 
 #[path = "catchup_drop_tests.rs"]
 mod ingress_drop_tests;
+
+#[path = "catchup_check_tests.rs"]
+mod check_tests;

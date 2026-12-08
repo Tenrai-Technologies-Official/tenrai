@@ -161,10 +161,15 @@ impl<'a> FinalizedStateView<'a> {
             .store
             .get_value(schema::CF_STATE_VALUE, root.as_bytes())?
             .ok_or(FinalizedStateStoreError::RegistrationQueueMissing)?;
-        let queue = RegistrationQueue::from_bytes(&bytes, self.profile().queue_limits())?;
+        let limits = self.profile().queue_limits();
+        if let Some(queue) = self.store.checked_queue(root, limits, &bytes) {
+            return Ok(queue);
+        }
+        let queue = RegistrationQueue::from_bytes(&bytes, limits)?;
         if queue.root() != root {
             return Err(FinalizedStateStoreError::RegistrationQueueRootMismatch);
         }
+        self.store.note_checked_queue(root, limits, bytes, &queue);
         Ok(queue)
     }
 
@@ -348,8 +353,11 @@ impl StateNodeReader<'_> {
     }
 
     fn read_bounded_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, FinalizedStateStoreError> {
+        let asked = std::time::Instant::now();
         if let Some(cached) = self.store.nodes().get(id) {
-            return Ok(Some(cached.as_ref().clone()));
+            let copy = cached.as_ref().clone();
+            tenrai_traidag::read_purpose::note_cached_time(asked.elapsed());
+            return Ok(Some(copy));
         }
         let started = std::time::Instant::now();
         let node = self.store.get_value(CF_STATE_NODE, id.as_bytes())?;
@@ -369,6 +377,10 @@ impl StateNodeReader<'_> {
             return Err(FinalizedStateStoreError::StateNodeBounds);
         }
         if let Some(bytes) = &node {
+            tenrai_traidag::read_purpose::note_stored_node(
+                tenrai_traidag::patricia::node_depth(bytes),
+                self.store.nodes().seen_before(id),
+            );
             self.store
                 .nodes()
                 .put(id, std::sync::Arc::new(bytes.clone()));
@@ -388,8 +400,11 @@ impl StateNodeReader<'_> {
             .iter()
             .enumerate()
             .map(|(index, id)| {
+                let asked = std::time::Instant::now();
                 if let Some(bytes) = self.store.nodes().get(*id) {
-                    Some(bytes.as_ref().clone())
+                    let copy = bytes.as_ref().clone();
+                    tenrai_traidag::read_purpose::note_cached_time(asked.elapsed());
+                    Some(copy)
                 } else {
                     missed.push((index, *id));
                     None
@@ -442,12 +457,11 @@ impl StateNodeScanReader<'_> {
         if let Some(cached) = self.store.nodes().get(id) {
             return Ok(Some(cached.as_ref().clone()));
         }
-        if self.view.is_some() {
-            self.store.step_aside_for_cuts();
-        }
+        let turn = self.view.map(|_| self.store.walk_turn());
         let node = self
             .store
             .get_value_uncached(CF_STATE_NODE, id.as_bytes(), self.view)?;
+        drop(turn);
         if node
             .as_ref()
             .is_some_and(|bytes| bytes.is_empty() || bytes.len() > MAX_STATE_NODE_BYTES)

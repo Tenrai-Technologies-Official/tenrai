@@ -124,6 +124,7 @@ pub(super) fn catch_up(node: &NodeHost, feed: &Feed) -> Result<(), IndexError> {
             }
             Err(error) => return Err(error.into()),
         }
+        store.release_index_hold_through(height);
         feed.push_changes(height, lock_changes(&update));
         publish(&chain, feed, height, &update);
         current = next;
@@ -220,10 +221,22 @@ fn cut_update(
     let view = store
         .finalized_state_at(chain.genesis(), chain.rules(), after)
         .map_err(storage)?;
+    // The nodes the install wrote and replaced are held while the index keeps up with it.
+    let reader = store.held_state_nodes(height);
     let changes = UtxoMap::from_root(view.state().utxo().root())
-        .changes_since(&view.state_nodes(), before_root, MAX_DIFF_NODES)
+        .changes_since(&reader, before_root, MAX_DIFF_NODES)
         .map_err(storage)?;
     let spenders = spenders_at(chain, height)?;
+    let (from_memory, from_store) = reader.reads();
+    tracing::debug!(
+        height,
+        held = reader.holds_the_cut(),
+        from_memory,
+        from_store,
+        spent = changes.spent.len(),
+        created = changes.created.len(),
+        "address index read a cut"
+    );
     let update = LockIndexUpdate {
         spent: changes
             .spent
@@ -242,8 +255,33 @@ fn cut_update(
     ))
 }
 
-/// Maps each input consumed at `height` to the applied transaction that consumed it.
+/// Maps each input consumed at `height` to the applied transaction that consumed it. The install
+/// holds the transparent ones while the index keeps up; otherwise the cut's blocks are read again.
 fn spenders_at(chain: &ChainStore, height: u64) -> Result<BTreeMap<OutPoint, Hash384>, IndexError> {
+    let store = chain.store();
+    let held = store.held_cut_spenders(height);
+    let mut spenders = BTreeMap::new();
+    for facts in store
+        .private_funding_at_height(height, chain.rules())
+        .map_err(storage)?
+    {
+        let transaction = facts.transaction();
+        for input in transaction.body().inputs() {
+            spenders.insert(*input, transaction.body().transaction_id());
+        }
+    }
+    match held {
+        Some(held) => spenders.extend(held.iter().map(|(input, spender)| (*input, *spender))),
+        None => spenders.extend(transparent_spenders_at(chain, height)?),
+    }
+    Ok(spenders)
+}
+
+/// The same for the transparent inputs, read from the cut's transaction records and blocks.
+pub(super) fn transparent_spenders_at(
+    chain: &ChainStore,
+    height: u64,
+) -> Result<BTreeMap<OutPoint, Hash384>, IndexError> {
     let store = chain.store();
     let mut applied = BTreeMap::<Hash384, BTreeSet<Hash384>>::new();
     let mut after = None;
@@ -265,15 +303,6 @@ fn spenders_at(chain: &ChainStore, height: u64) -> Result<BTreeMap<OutPoint, Has
         }
     }
     let mut spenders = BTreeMap::new();
-    for facts in store
-        .private_funding_at_height(height, chain.rules())
-        .map_err(storage)?
-    {
-        let transaction = facts.transaction();
-        for input in transaction.body().inputs() {
-            spenders.insert(*input, transaction.body().transaction_id());
-        }
-    }
     for (work_id, transactions) in applied {
         let Some((_, body, _)) = store
             .retained_work(chain.rules(), work_id)

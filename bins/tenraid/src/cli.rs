@@ -188,6 +188,12 @@ pub(crate) struct RunArgs {
     pub(crate) no_api_landing_page: bool,
     #[arg(
         long,
+        help_heading = "API",
+        help = "Run without the address index: no address balances, outputs, history or address notifications"
+    )]
+    pub(crate) no_address_index: bool,
+    #[arg(
+        long,
         value_name = "IP[:PORT]",
         help_heading = "API",
         help = format!("Serve Prometheus metrics at /metrics on this address, port {NODE_METRICS_PORT} unless given [default: off]")

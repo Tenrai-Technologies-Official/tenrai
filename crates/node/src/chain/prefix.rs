@@ -2,10 +2,10 @@ use super::super::bootstrap::ChainStore;
 use super::super::follow::FollowError;
 use super::super::work_pool::VerifiedRawWork;
 use super::{CutEngine, CutEngineError};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
 use tenrai_primitives::params::node::{PREFIX_PREPARE_WORKERS, PREFIX_PREPARE_WORKERS_MAX};
 use tenrai_traidag::ordered_index::{OrderedIndexError, OrderedIndexNodeReader};
@@ -46,6 +46,18 @@ thread_local! {
     pub(crate) static PREFIX_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How long a build or a check waits for another thread's run or load on the same head: twice
+/// as long as the slowest of the recent runs took, within these bounds, and the longest before
+/// any run ended. A run that takes longer is not waited out: the waiter runs the prefix itself,
+/// and a load of paths, which only spares reads, counts as done.
+const SHORTEST_SHARED_WAIT: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const LONGEST_SHARED_WAIT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const LONGEST_SHARED_WAIT: Duration = Duration::from_secs(2);
+/// The runs whose times set that wait.
+const RECENT_RUNS: usize = 16;
+
 /// The executed prefixes of the next cuts, each shared by the build and every check of a cut on
 /// its head. It keeps two: the prefix on the finalized head, and the one on a cut still voted on,
 /// run before that cut is installed. So a later view at the same height still finds the first.
@@ -53,6 +65,11 @@ thread_local! {
 pub(crate) struct PrefixCache {
     slots: Mutex<[Slot; 2]>,
     changed: Condvar,
+    /// The head whose next cut's paths load or loaded last, and whether they are loaded.
+    paths: Mutex<Option<(FinalizedHead, bool)>>,
+    paths_loaded: Condvar,
+    /// How long the last runs took.
+    recent_runs: Mutex<VecDeque<Duration>>,
 }
 
 /// Where a build or a check got its prefix.
@@ -101,6 +118,7 @@ impl PrefixCache {
         head: FinalizedHead,
         run: impl FnOnce() -> Result<ExecutedPrefix, CutEngineError>,
     ) -> Result<(Arc<ExecutedPrefix>, PrefixSource), CutEngineError> {
+        let until = Instant::now() + self.shared_wait();
         let mut slots = self.lock();
         let mut waited = false;
         let free = loop {
@@ -114,11 +132,20 @@ impl PrefixCache {
                     return Ok((prefix.clone(), source));
                 }
                 Some(_) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        tracing::warn!(
+                            height = head.height().saturating_add(1),
+                            "a prefix run on this head takes too long; this thread runs it itself"
+                        );
+                        break None;
+                    }
                     waited = true;
                     slots = self
                         .changed
-                        .wait(slots)
-                        .unwrap_or_else(PoisonError::into_inner);
+                        .wait_timeout(slots, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
                 None => break slot_for(&slots, head),
             }
@@ -132,6 +159,7 @@ impl PrefixCache {
         let running = Running {
             cache: self,
             head,
+            started: Instant::now(),
             finished: false,
         };
         Ok((running.finish(run())?, PrefixSource::Ran))
@@ -166,6 +194,85 @@ impl PrefixCache {
     fn lock(&self) -> MutexGuard<'_, [Slot; 2]> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// How long to wait for another thread's run or load before going on without it.
+    fn shared_wait(&self) -> Duration {
+        self.recent_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .max()
+            .map_or(LONGEST_SHARED_WAIT, |slowest| {
+                slowest
+                    .saturating_mul(2)
+                    .clamp(SHORTEST_SHARED_WAIT, LONGEST_SHARED_WAIT)
+            })
+    }
+
+    fn note_run(&self, took: Duration) {
+        let mut recent = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if recent.len() == RECENT_RUNS {
+            recent.pop_front();
+        }
+        recent.push_back(took);
+    }
+
+    /// Takes the loading of the paths the cut after `head` reads. None once they loaded, also
+    /// after waiting for a load underway: the paths of one head load once, and a cut that needs
+    /// them while they load waits for that load instead of reading the same nodes again.
+    pub(crate) fn load_paths(&self, head: FinalizedHead) -> Option<PathsLoading<'_>> {
+        let until = Instant::now() + self.shared_wait();
+        let mut paths = self.paths_lock();
+        let mut waited = false;
+        loop {
+            let state = *paths;
+            match state {
+                Some((at, true)) if at == head => return None,
+                Some((at, false)) if at == head => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    waited = true;
+                    paths = self
+                        .paths_loaded
+                        .wait_timeout(paths, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                // A newer head took over while this one waited; its paths are not needed.
+                _ if waited => return None,
+                _ => break,
+            }
+        }
+        *paths = Some((head, false));
+        Some(PathsLoading { cache: self, head })
+    }
+
+    fn paths_lock(&self) -> MutexGuard<'_, Option<(FinalizedHead, bool)>> {
+        self.paths.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The loading of one head's paths. They count as loaded once it is dropped, also when it
+/// stopped early: loading them only spares the cut reads it would make anyway.
+pub(crate) struct PathsLoading<'a> {
+    cache: &'a PrefixCache,
+    head: FinalizedHead,
+}
+
+impl Drop for PathsLoading<'_> {
+    fn drop(&mut self) {
+        let mut paths = self.cache.paths_lock();
+        if *paths == Some((self.head, false)) {
+            *paths = Some((self.head, true));
+        }
+        drop(paths);
+        self.cache.paths_loaded.notify_all();
+    }
 }
 
 /// Reuse completed slots only. A running job owns its slot until it wakes its waiters.
@@ -189,6 +296,7 @@ fn slot_for(slots: &[Slot; 2], head: FinalizedHead) -> Option<usize> {
 struct Running<'a> {
     cache: &'a PrefixCache,
     head: FinalizedHead,
+    started: Instant,
     finished: bool,
 }
 
@@ -200,7 +308,10 @@ impl Running<'_> {
         self.finished = true;
         let result = result.map(Arc::new);
         let settled = match &result {
-            Ok(prefix) => Slot::Ready(self.head, prefix.clone()),
+            Ok(prefix) => {
+                self.cache.note_run(self.started.elapsed());
+                Slot::Ready(self.head, prefix.clone())
+            }
             Err(_) => Slot::Empty,
         };
         self.cache.settle(self.head, settled);
@@ -251,8 +362,9 @@ impl PrefixRun {
 
     /// Runs the prefix unless this head's run is held or going on; `true` if it ran here.
     pub(crate) fn precompute(&self) -> Result<bool, CutEngineError> {
+        let _reading = self.chain.store().reading_for_a_cut();
         let (_, source) = self.cache.get_or_run(self.head, || self.execute())?;
-        warm_cut(&self.chain, self.head, &self.queue);
+        warm_cut(&self.chain, self.head, &self.queue, &self.cache);
         Ok(source == PrefixSource::Ran)
     }
 
@@ -336,6 +448,9 @@ impl PrefixRun {
         let mut timings = PrefixTimings::default();
         let executed = std::thread::scope(|scope| -> Result<ExecutedPrefix, CutEngineError> {
             let warm = Mutex::new(Some(scope.spawn(|| {
+                tenrai_traidag::read_purpose::set_thread_read_purpose(
+                    tenrai_traidag::read_purpose::ReadPurpose::PrefixWarm,
+                );
                 super::warm_paths::warm_spent_outputs(reader, state, self.touched_outputs(rules))
             })));
             // The spends execute once their paths are loaded, so they read none from disk.
@@ -404,22 +519,33 @@ pub(crate) struct CutPaths {
     chain: ChainStore,
     head: FinalizedHead,
     queue: RegistrationQueue,
+    cache: Arc<PrefixCache>,
 }
 
 impl CutPaths {
     /// Loads them while the validator still waits for the cut.
     pub(crate) fn warm(&self) {
-        warm_cut(&self.chain, self.head, &self.queue);
+        let _reading = self.chain.store().reading_for_a_cut();
+        warm_cut(&self.chain, self.head, &self.queue, &self.cache);
     }
 }
 
-/// Loads the state the next cut settles, once `head` is the finalized head.
-fn warm_cut(chain: &ChainStore, head: FinalizedHead, queue: &RegistrationQueue) {
+/// Loads the state the next cut settles, once `head` is the finalized head. They load once per
+/// head: right after the install, and a cut that needs them meanwhile waits for that load.
+fn warm_cut(
+    chain: &ChainStore,
+    head: FinalizedHead,
+    queue: &RegistrationQueue,
+    cache: &PrefixCache,
+) {
     let rules = chain.rules();
     let Ok(view) = chain.store().finalized_state(chain.genesis(), rules) else {
         return;
     };
-    if view.head() == head {
+    if view.head() != head {
+        return;
+    }
+    if let Some(_loading) = cache.load_paths(head) {
         super::warm_paths::warm_cut_paths(rules, &view, &view.state_nodes(), queue);
     }
 }
@@ -540,6 +666,7 @@ impl CutEngine {
             chain: self.chain.clone(),
             head: self.chain.finalized_head()?,
             queue: self.queue.clone(),
+            cache: self.prefixes.clone(),
         })
     }
 
@@ -640,14 +767,25 @@ impl CutEngine {
         epoch_state: &EpochState,
         stake: &PosState,
     ) -> Result<Arc<ExecutedPrefix>, CutEngineError> {
+        let _reading = self.chain.store().reading_for_a_cut();
         let head = predecessor.head();
         let height = head.height().saturating_add(1);
         let started = Instant::now();
-        let run = || self.prefix_run()?.execute();
-        // Warm the execution and settlement paths while the prefix runs.
+        let run = || {
+            let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+                tenrai_traidag::read_purpose::ReadPurpose::Prefix,
+            );
+            self.prefix_run()?.execute()
+        };
+        // Warm the execution and settlement paths while the prefix runs, unless they loaded
+        // since the install.
+        let purpose = tenrai_traidag::read_purpose::read_purpose();
         let prefix = std::thread::scope(|scope| {
             let warming = std::thread::Builder::new()
-                .spawn_scoped(scope, || warm_cut(&self.chain, head, &self.queue))
+                .spawn_scoped(scope, || {
+                    tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
+                    warm_cut(&self.chain, head, &self.queue, &self.prefixes)
+                })
                 .ok();
             let prefix = (|| -> Result<_, CutEngineError> {
                 let (mut executed, mut source) = self.prefixes.get_or_run(head, run)?;

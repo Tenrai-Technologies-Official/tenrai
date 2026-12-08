@@ -47,9 +47,7 @@ pub(crate) async fn indexed_through(state: &ApiState, height: u64) -> Result<(),
     let indexed = state
         .feed
         .address_index_height()
-        .ok_or(Failure::unavailable(
-            "the address index is still being built",
-        ))?;
+        .ok_or_else(|| state.feed.address_index_missing())?;
     if height <= indexed {
         return Ok(());
     }

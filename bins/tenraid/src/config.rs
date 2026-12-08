@@ -37,6 +37,10 @@ pub(crate) struct ConfigFile {
     /// Missing means on.
     #[serde(default)]
     pub(crate) api_landing_page: Option<bool>,
+    /// The index of outputs and history by address that wallets and explorers read. Missing
+    /// means on.
+    #[serde(default)]
+    pub(crate) address_index: Option<bool>,
     /// Missing means off: mining control waits until the node is synchronized.
     #[serde(default)]
     pub(crate) mine_when_not_synced: Option<bool>,
@@ -171,6 +175,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) rpc_limits: RpcLimits,
     pub(crate) browser_access: BrowserAccess,
     pub(crate) api_landing_page: bool,
+    pub(crate) address_index: bool,
     pub(crate) mine_when_not_synced: bool,
     pub(crate) metrics_bind: Option<SocketAddr>,
     pub(crate) heap_trim_above: Option<u64>,
@@ -226,6 +231,7 @@ fn default_document(network: TraiDagNetwork, storage: StorageChoice) -> serde_js
         "mining_bind": SocketAddr::from(([127, 0, 0, 1], ports.mining)),
         "browser_origins": [],
         "api_landing_page": true,
+        "address_index": true,
         "mine_when_not_synced": false,
         "metrics_bind": null,
         "heap_trim_above_mib": null,
@@ -318,6 +324,7 @@ pub(crate) fn resolve(
         mining_bind,
         browser_origins,
         api_landing_page,
+        address_index,
         mine_when_not_synced,
         metrics_bind,
         heap_trim_above_mib,
@@ -428,6 +435,7 @@ pub(crate) fn resolve(
         rpc_limits,
         browser_access,
         api_landing_page: api_landing_page.unwrap_or(true) && !args.no_api_landing_page,
+        address_index: address_index.unwrap_or(true) && !args.no_address_index,
         mine_when_not_synced: mine_when_not_synced.unwrap_or(false) || args.mine_when_not_synced,
         metrics_bind: bind(
             args.metrics_bind.as_ref().or(metrics_bind.as_ref()),

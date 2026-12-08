@@ -106,6 +106,8 @@ pub(super) struct PrivateRelay {
     /// Items staged for future cuts, with their source.
     ahead: BTreeMap<Tsp2ItemId, (PrivateItemSource, Vec<u8>)>,
     checking: BTreeMap<Tsp2ItemId, (PrivateItemSource, Option<PrivateFetchTicket>, Instant)>,
+    /// Earliest retry for peers with no offers currently due.
+    quiet: HashMap<PeerId, Instant>,
     /// Rotate peers when a required item has no recorded offer.
     next_peer: usize,
     turned: Option<Instant>,
@@ -114,6 +116,7 @@ pub(super) struct PrivateRelay {
 
 impl PrivateRelay {
     pub(super) fn offer(&mut self, peer: PeerId, ids: Vec<Tsp2ItemId>, now: Instant) {
+        self.quiet.remove(&peer);
         self.offers.add(peer, ids, now);
     }
 
@@ -196,6 +199,7 @@ impl PrivateRelay {
     pub(super) fn forget_peer(&mut self, peer: PeerId) {
         self.announced.remove(&peer);
         self.fetching.remove(&peer);
+        self.quiet.remove(&peer);
         self.offers.forget_peer(peer);
     }
 
@@ -313,19 +317,34 @@ impl PrivateRelay {
         });
     }
 
-    fn offers_unasked(&self, peer: PeerId, now: Instant) -> bool {
-        !self.offers_wait(peer, now)
-            && self.offers.of(peer).any(|id| {
-                !self
-                    .asked
-                    .get(&id)
-                    .is_some_and(|peers| peers.contains_key(&peer))
-            })
+    fn is_quiet(&self, peer: PeerId, now: Instant) -> bool {
+        self.quiet.get(&peer).is_some_and(|until| now < *until)
+    }
+
+    /// Prefer peers with fresh offers and remember when retries are due.
+    fn offers_unasked(&mut self, peer: PeerId, now: Instant) -> bool {
+        if self.offers_wait(peer, now) || self.is_quiet(peer, now) {
+            return false;
+        }
+        let mut until: Option<Instant> = None;
+        let mut all_waiting = true;
+        for id in self.offers.of(peer) {
+            let Some(asked) = self.asked.get(&id).and_then(|peers| peers.get(&peer)) else {
+                return true;
+            };
+            let due = *asked + ASK_AGAIN_AFTER;
+            all_waiting &= now < due;
+            until = Some(until.map_or(due, |until| until.min(due)));
+        }
+        if let Some(until) = until.filter(|_| all_waiting) {
+            self.quiet.insert(peer, until);
+        }
+        false
     }
 
     /// Plan requests for distinct items, preferring responsive peers with new offers.
     fn plan(
-        &self,
+        &mut self,
         peers: &[PeerId],
         turn: usize,
         wanted: &[Tsp2ItemId],
@@ -349,18 +368,21 @@ impl PrivateRelay {
             .chain(self.ahead.keys().copied())
             .chain(self.checking.keys().copied())
             .collect();
-        let mut order: Vec<PeerId> = (0..peers.len())
-            .map(|step| peers[(turn + step) % peers.len()])
-            .filter(|peer| !self.fetching.contains_key(peer))
-            .collect();
-        order.sort_by_cached_key(|peer| {
-            (
-                self.fruitless_fetches(*peer),
-                !self.offers_unasked(*peer, now),
-            )
-        });
+        self.quiet.retain(|_, until| now < *until);
+        let mut order: Vec<((u32, bool), PeerId)> = Vec::with_capacity(peers.len());
+        for step in 0..peers.len() {
+            let peer = peers[(turn + step) % peers.len()];
+            if !self.fetching.contains_key(&peer) {
+                let key = (
+                    self.fruitless_fetches(peer),
+                    !self.offers_unasked(peer, now),
+                );
+                order.push((key, peer));
+            }
+        }
+        order.sort_by_key(|(key, _)| *key);
         let mut plan = Vec::new();
-        for peer in order {
+        for (_, peer) in order {
             if plan.len() >= free {
                 break;
             }
@@ -391,7 +413,8 @@ impl PrivateRelay {
                     .and_then(|peers| peers.get(&peer))
                     .is_none_or(|asked| now.saturating_duration_since(*asked) >= ASK_AGAIN_AFTER)
         };
-        let offered = (!self.offers_wait(peer, now)).then(|| self.offers.of(peer));
+        let offered = (!self.offers_wait(peer, now) && !self.is_quiet(peer, now))
+            .then(|| self.offers.of(peer));
         let mut statement = false;
         wanted
             .iter()
@@ -439,6 +462,7 @@ pub(super) fn dispatch(
         Ok(PrivateRelayTurn::View(view)) => view,
         Ok(PrivateRelayTurn::Inactive) => {
             state.private_relay.offers.clear();
+            state.private_relay.quiet.clear();
             return;
         }
         // The engine, the pool or the store is busy; the next turn asks again.
@@ -455,6 +479,7 @@ pub(super) fn dispatch(
     let local = node.try_head().ok().map(|head| head.height());
     if local.is_some_and(|local| state.too_far_behind_for_transactions(node, local)) {
         state.private_relay.offers.clear();
+        state.private_relay.quiet.clear();
     }
     let check_started = Instant::now();
     // Only the reactor takes permits. Workers can release them concurrently,

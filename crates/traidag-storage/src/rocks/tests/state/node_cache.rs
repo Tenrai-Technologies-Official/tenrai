@@ -138,7 +138,12 @@ fn a_released_shallow_node_is_read_from_the_generations_until_it_ages_out() {
 #[test]
 fn many_nodes_go_in_a_few_at_a_time() {
     let cache = NodeCache::new(10_000, 1 << 20, 0);
-    cache.put_owned((0..3_000).map(|marker| (id(marker), vec![1_u8; 8])));
+    cache.put_owned((0..3_000).map(|marker| {
+        if marker == 2_000 {
+            assert!(cache.get(id(0)).is_some());
+        }
+        (id(marker), vec![1_u8; 8])
+    }));
     assert!((0..3_000).all(|marker| cache.get(id(marker)).is_some()));
 }
 
@@ -153,4 +158,41 @@ fn a_deleted_node_leaves_every_part_of_the_cache() {
     assert!(cache.get(id(1_000)).is_none());
     assert!(cache.get(id(1_001)).is_none());
     assert_eq!(cache.shallow_len(), 0);
+}
+
+/// IDs spread over every shard the way hashes do: the shard comes from the first two bytes.
+fn spread(index: u32) -> Hash384 {
+    let mut bytes = [0; 48];
+    bytes[..4].copy_from_slice(&index.to_le_bytes());
+    Hash384(bytes)
+}
+
+#[test]
+fn a_cache_split_into_shards_keeps_finds_and_forgets_every_node() {
+    let cache = NodeCache::new(1 << 22, 1 << 30, 0);
+    let nodes = (0..20_000_u32).map(|index| (spread(index), index.to_le_bytes().to_vec()));
+    cache.put_owned(nodes);
+    assert_eq!(cache.len(), 20_000);
+    assert!((0..20_000_u32).all(|index| {
+        cache.get(spread(index)).as_deref() == Some(&index.to_le_bytes().to_vec())
+    }));
+    let forgotten: Vec<_> = (0..1_000_u32).map(spread).collect();
+    cache.forget(&forgotten);
+    assert!(forgotten.iter().all(|id| cache.get(*id).is_none()));
+    assert_eq!(cache.len(), 19_000);
+}
+
+#[test]
+fn a_shallow_part_split_into_shards_holds_what_one_part_would() {
+    let cache = NodeCache::new(1 << 22, 1 << 30, 0).with_shallow_part(1 << 26, SHALLOW_NODE_DEPTH);
+    let nodes = (0..4_096_u32).map(|index| (spread(index), branch_at(3).as_ref().clone()));
+    cache.put_owned(nodes);
+    assert_eq!(cache.shallow_len(), 4_096);
+    let demoted: Vec<_> = (0..100_u32).map(spread).collect();
+    cache.demote(&demoted);
+    assert_eq!(cache.shallow_len(), 3_996);
+    assert!(
+        demoted.iter().all(|id| cache.get(*id).is_some()),
+        "demoted nodes stay in the generations"
+    );
 }

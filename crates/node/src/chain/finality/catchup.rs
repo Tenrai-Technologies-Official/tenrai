@@ -2,9 +2,10 @@ use super::super::{
     engine::{CutCandidateBuild, CutEngineError, PreparedProposalCandidate},
     work_pool::WorkPoolError,
 };
+use super::proposal_checks::CheckFailure;
 use super::{
-    FinalityActor, FinalityError, MAX_CERTIFIED_CATCHUP_CERTIFICATES, MAX_PREPARED_PROPOSALS,
-    MAX_STALE_PROPOSAL_CACHE,
+    FinalityActor, FinalityError, MAX_CERTIFIED_CATCHUP_CERTIFICATES, MAX_FAILED_CHECKS,
+    MAX_PREPARED_PROPOSALS, MAX_STALE_PROPOSAL_CACHE,
 };
 use crate::p2p::consensus::ConsensusMessage;
 use std::cmp::Ordering;
@@ -76,6 +77,9 @@ impl FinalityActor {
             let prepared = match built {
                 Some(build) => build.into_prepared(envelope.clone())?,
                 None => {
+                    if self.check_elsewhere(&envelope)? {
+                        return Ok(());
+                    }
                     ran = true;
                     match self.run_proposed_cut(&envelope)? {
                         Some(prepared) => prepared,
@@ -169,6 +173,163 @@ impl FinalityActor {
         if let Err(error) = noted {
             tracing::debug!(%error, "the wanted private items could not be noted");
         }
+    }
+
+    /// Hands the replay of a proposal to the proposal thread and defers the proposal until it
+    /// is done; true when it waits there. False only for an actor without proposal checks, as
+    /// tests drive one alone: the caller then replays the proposal itself. A proposal that finds
+    /// no thread or no room waits deferred until a check ends or a new thread takes the checks;
+    /// the service never replays it itself, so a replay that hangs cannot hold finality.
+    fn check_elsewhere(&mut self, envelope: &ProposalEnvelope) -> Result<bool, FinalityError> {
+        if self.proposal_checks.is_none() {
+            return Ok(false);
+        }
+        self.watch_proposal_checks();
+        let head = self.observed_head;
+        let key = (envelope.candidate().id(), head.cut_id());
+        if let Some(reason) = self.failed_checks.get(&key) {
+            return Err(FinalityError::ProposalReplayFailed(reason.clone()));
+        }
+        if !self.checking.contains(&key) {
+            let room = self
+                .proposal_checks
+                .as_mut()
+                .is_some_and(|checks| checks.has_room(head));
+            let submitted = room && {
+                let (at, asked) = (std::panic::Location::caller(), std::time::Instant::now());
+                let builder = {
+                    let engine = self
+                        .engine
+                        .read()
+                        .map_err(|_| FinalityError::LockPoisoned)?;
+                    let granted = std::time::Instant::now();
+                    let builder = engine.builder();
+                    drop(engine);
+                    super::super::engine::note_engine_lock(at, asked, granted);
+                    builder?
+                };
+                let check = super::proposal_checks::Check {
+                    builder,
+                    envelope: envelope.clone(),
+                    head,
+                };
+                self.proposal_checks
+                    .as_mut()
+                    .is_some_and(|checks| checks.submit(check))
+            };
+            if submitted {
+                self.checking.insert(key);
+            } else {
+                self.checks_waiting = true;
+            }
+        }
+        self.defer_message(ConsensusMessage::Proposal(Box::new(envelope.clone())))?;
+        Ok(true)
+    }
+
+    /// Gives up a proposal thread whose check hangs. The checks it held are asked for again on
+    /// the new thread, from the proposals still deferred. When a second thread hangs as well
+    /// while the first one still does, no thread is added and proposals wait: the watchdog, which
+    /// reads the threads on its own, stops the node for a restart once that lasts.
+    pub(super) fn watch_proposal_checks(&mut self) {
+        use super::proposal_checks::Watched;
+        let Some(checks) = self.proposal_checks.as_mut() else {
+            return;
+        };
+        match checks.watch() {
+            Watched::Fine | Watched::Stalled => {}
+            Watched::MovedToNewThread => {
+                self.checking.clear();
+                self.checks_waiting = false;
+                self.retry_deferred();
+            }
+        }
+    }
+
+    /// Takes the replay of a proposal from the proposal thread. Only a check this actor still
+    /// waits for, on the head it still has, counts: a late one changes nothing. A cut that ran
+    /// is kept as if the service had run it and the deferred proposal is admitted again, so the
+    /// round votes only after the full replay; one that failed is rejected as the service would
+    /// have rejected it, and not replayed again on this head.
+    pub(super) fn finish_proposal_check(
+        &mut self,
+        checked: super::proposal_checks::CheckedProposal,
+    ) -> Result<(), FinalityError> {
+        // A thread given up on may still end its check; only the current thread's results count.
+        if !self
+            .proposal_checks
+            .as_ref()
+            .is_some_and(|checks| checks.ran(checked.generation))
+        {
+            return Ok(());
+        }
+        // A check ended, so a proposal that found no room may find it now.
+        if std::mem::take(&mut self.checks_waiting) {
+            self.retry_deferred();
+        }
+        let key = checked.key();
+        if !self.checking.remove(&key) || self.head_changed(checked.head)? {
+            return Ok(());
+        }
+        let candidate_id = key.0;
+        match checked.result {
+            Ok(prepared) => {
+                if prepared.candidate().id() != candidate_id {
+                    return Err(FinalityError::MissingPreparedProposal);
+                }
+                // A certified cut is installed from its replay, so it takes the place of others.
+                if self.certified_catchup.contains_key(&candidate_id)
+                    && !self.prepared.contains_key(&candidate_id)
+                    && self.prepared.len() >= MAX_PREPARED_PROPOSALS
+                {
+                    self.prepared.clear();
+                    self.blocked_certificates.clear();
+                }
+                if self.prepared.contains_key(&candidate_id)
+                    || self.prepared.len() < MAX_PREPARED_PROPOSALS
+                {
+                    self.prepared.entry(candidate_id).or_insert(prepared);
+                }
+                self.retry_deferred();
+            }
+            // A newer head was asked for meanwhile; its own checks follow.
+            Err(CheckFailure::Skipped) => {}
+            // The proposal stays deferred until its work arrives, as in the service's replay.
+            Err(CheckFailure::Engine(CutEngineError::Pool(WorkPoolError::MissingArtifact))) => {}
+            Err(CheckFailure::Engine(CutEngineError::HeadMoved)) => self.rebase()?,
+            Err(CheckFailure::Engine(error)) => {
+                let error = FinalityError::from(error);
+                if error.missing_private_items().is_some() {
+                    self.want_private_items(&error);
+                    return Ok(());
+                }
+                if error.requires_finality_halt() {
+                    return Err(error);
+                }
+                self.reject_checked(key, &checked.envelope, error.to_string());
+            }
+            Err(CheckFailure::Panicked) => {
+                let reason = "the replay of the proposed cut panicked".to_owned();
+                self.reject_checked(key, &checked.envelope, reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the deferred proposal and remembers why, so a repeated delivery on this head is
+    /// rejected without another replay.
+    fn reject_checked(
+        &mut self,
+        key: (Hash384, Hash384),
+        envelope: &ProposalEnvelope,
+        reason: String,
+    ) {
+        if self.failed_checks.len() >= MAX_FAILED_CHECKS {
+            self.failed_checks.clear();
+        }
+        tracing::debug!(candidate = %key.0, %reason, "proposed cut rejected");
+        self.failed_checks.insert(key, reason);
+        self.forget_deferred(&ConsensusMessage::Proposal(Box::new(envelope.clone())));
     }
 
     /// Runs a proposed cut on a copy of the engine; `None` when it has to wait or the head moved.
@@ -379,6 +540,9 @@ impl FinalityActor {
             if let Some(held) = self.prepared.get_mut(&body.value_digest()) {
                 held.replace_envelope(envelope);
             }
+            return Ok(());
+        }
+        if self.check_elsewhere(&envelope)? {
             return Ok(());
         }
         let expected_head = self.observed_head;

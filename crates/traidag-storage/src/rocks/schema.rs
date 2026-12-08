@@ -242,10 +242,16 @@ pub(super) fn options(create: bool, path: &Path) -> Options {
     options.set_compression_type(DBCompressionType::Zstd);
     options.set_bottommost_compression_type(DBCompressionType::Zstd);
     options.set_level_compaction_dynamic_level_bytes(true);
-    // For measurements only: RocksDB then counts cache hits, reads, compactions and their times,
-    // at some cost per operation (`TraiDagStore::rocks_property("rocksdb.options-statistics")`).
-    if crate::measurement("TENRAI_ROCKS_STATISTICS").is_some() {
+    // For measurements only: RocksDB then counts cache hits, reads and bytes, read with
+    // `TraiDagStore::rocks_property("rocksdb.options-statistics")`. A measurement build keeps these
+    // tickers at a few atomic additions per operation; TENRAI_ROCKS_STATISTICS adds histograms and
+    // timers, at some cost per operation.
+    let all_statistics = crate::measurement("TENRAI_ROCKS_STATISTICS").is_some();
+    if cfg!(feature = "measurement") || all_statistics {
         options.enable_statistics();
+        if !all_statistics {
+            options.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
+        }
     }
     options
 }

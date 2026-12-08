@@ -325,15 +325,15 @@ fn a_peer_whose_last_fetch_brought_nothing_is_asked_after_the_others() {
     relay.offer(lying, vec![statement(1), statement(2)], now);
     relay.offer(honest, vec![statement(1)], now);
     let first_asked =
-        |relay: &PrivateRelay, turn| relay.plan(&[lying, honest], turn, &[], &held, now)[0].0;
-    assert_eq!(first_asked(&relay, 0), lying, "in turn");
-    assert_eq!(first_asked(&relay, 1), honest);
+        |relay: &mut PrivateRelay, turn| relay.plan(&[lying, honest], turn, &[], &held, now)[0].0;
+    assert_eq!(first_asked(&mut relay, 0), lying, "in turn");
+    assert_eq!(first_asked(&mut relay, 1), honest);
     relay.brought_nothing(lying, now, LONGEST_WAIT);
     for turn in 0..2 {
-        assert_eq!(first_asked(&relay, turn), honest);
+        assert_eq!(first_asked(&mut relay, turn), honest);
     }
     relay.settle(lying, false, &BTreeSet::new(), now);
-    assert_eq!(first_asked(&relay, 0), lying, "it sent something again");
+    assert_eq!(first_asked(&mut relay, 0), lying, "it sent something again");
 }
 
 #[test]
@@ -423,6 +423,54 @@ fn a_turn_over_a_full_table_costs_little() {
     let each = clock.elapsed() / turns;
     println!("{each:?} a turn over a full table");
     assert!(each < 2 * TURN_INTERVAL, "{each:?} a turn");
+}
+
+/// A peer whose offers were all asked for a moment ago is passed by, but only until the first of them
+/// may be asked for again, and no longer once it offers something new.
+#[test]
+fn a_peer_asked_for_everything_is_passed_by_only_while_nothing_is_due() {
+    let peer = PeerId::random();
+    let mut relay = PrivateRelay::default();
+    let held = BTreeSet::new();
+    let start = Instant::now();
+    relay.offer(peer, vec![registration(1), registration(2)], start);
+    relay
+        .asked
+        .entry(registration(1))
+        .or_default()
+        .insert(peer, start);
+    let later = start + ASK_AGAIN_AFTER / 2;
+    relay
+        .asked
+        .entry(registration(2))
+        .or_default()
+        .insert(peer, later);
+
+    assert!(relay.plan(&[peer], 0, &[], &held, later).is_empty());
+    assert!(relay.is_quiet(peer, later));
+    assert_eq!(
+        relay.plan(&[peer], 0, &[], &held, start + ASK_AGAIN_AFTER),
+        [(peer, vec![registration(1)])],
+        "the first offer asked for is due again"
+    );
+
+    relay
+        .asked
+        .entry(registration(1))
+        .or_default()
+        .insert(peer, later);
+    assert!(relay.plan(&[peer], 0, &[], &held, later).is_empty());
+    assert_eq!(
+        relay.plan(&[peer], 0, &[registration(9)], &held, later),
+        [(peer, vec![registration(9)])],
+        "what a cut waits for is asked for from a peer that is passed by"
+    );
+    relay.offer(peer, vec![registration(3)], later);
+    assert_eq!(
+        relay.plan(&[peer], 0, &[], &held, later),
+        [(peer, vec![registration(3)])],
+        "a new offer is asked for at once"
+    );
 }
 
 #[test]

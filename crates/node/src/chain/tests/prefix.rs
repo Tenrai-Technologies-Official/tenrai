@@ -1,6 +1,6 @@
 use super::{
-    NoCommittees, PREFIX_RUNS, PrefixCache, PrefixReader, PrefixSource, Slot, anchor_views,
-    historical_states, slot_for, workers_for,
+    LONGEST_SHARED_WAIT, NoCommittees, PREFIX_RUNS, PrefixCache, PrefixReader, PrefixSource,
+    SHORTEST_SHARED_WAIT, Slot, anchor_views, historical_states, slot_for, workers_for,
 };
 use crate::chain::bootstrap::ChainStore;
 use crate::chain::engine::tests::{
@@ -640,9 +640,99 @@ fn a_run_that_panics_lets_the_waiting_build_run_it() {
 }
 
 #[test]
+fn a_build_does_not_wait_out_a_run_or_a_load_that_hangs() {
+    let (path, _, node) = queued_payment("prefix-hung");
+    let head = node.chain().finalized_head().unwrap();
+    let cache = Arc::new(PrefixCache::default());
+    let hung = cache.clone();
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hanging = std::thread::spawn(move || {
+        hung.get_or_run(head, || {
+            entered.send(()).unwrap();
+            let _ = released.recv();
+            Err(CutEngineError::HeadMoved)
+        })
+        .is_err()
+    });
+    running
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the hanging run starts");
+    let run = node.prefix_run().unwrap();
+    let started = std::time::Instant::now();
+    let (prefix, source) = cache.get_or_run(head, || run.execute()).unwrap();
+    assert!(started.elapsed() >= LONGEST_SHARED_WAIT);
+    assert_eq!(source, PrefixSource::Ran, "the build ran the prefix itself");
+    assert_eq!(prefix.predecessor().head(), head);
+
+    let loading = cache.load_paths(head).expect("the first load of the paths");
+    let paths = cache.clone();
+    let started = std::time::Instant::now();
+    let skipped = std::thread::spawn(move || paths.load_paths(head).is_none())
+        .join()
+        .unwrap();
+    assert!(skipped, "a load that hangs counts as done");
+    assert!(started.elapsed() >= LONGEST_SHARED_WAIT);
+    drop(loading);
+    release.send(()).unwrap();
+    assert!(hanging.join().unwrap());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn the_wait_for_another_run_follows_how_long_recent_runs_took() {
+    let cache = PrefixCache::default();
+    assert_eq!(cache.shared_wait(), LONGEST_SHARED_WAIT, "no run ended yet");
+    cache.note_run(Duration::from_millis(20));
+    assert_eq!(cache.shared_wait(), SHORTEST_SHARED_WAIT);
+    cache.note_run(Duration::from_millis(700));
+    assert_eq!(cache.shared_wait(), Duration::from_millis(1_400));
+    cache.note_run(Duration::from_secs(60));
+    assert_eq!(cache.shared_wait(), LONGEST_SHARED_WAIT);
+    for _ in 0..16 {
+        cache.note_run(Duration::from_millis(100));
+    }
+    assert_eq!(
+        cache.shared_wait(),
+        SHORTEST_SHARED_WAIT,
+        "an old slow run ages out"
+    );
+}
+
+#[test]
 fn prefix_preparation_uses_one_worker_per_core_within_its_bounds() {
     assert_eq!(workers_for(1), 4);
     assert_eq!(workers_for(6), 6);
     assert_eq!(workers_for(8), 8);
     assert_eq!(workers_for(64), 16);
+}
+
+#[test]
+fn the_paths_of_one_head_load_once_and_a_cut_waits_for_the_load_underway() {
+    let (path, _, mut node) = queued_payment("prefix-paths-once");
+    let head = node.chain().finalized_head().unwrap();
+    let cache = Arc::new(PrefixCache::default());
+    let loading = cache.load_paths(head).expect("the first load takes them");
+    let waiting = std::thread::spawn({
+        let cache = cache.clone();
+        move || cache.load_paths(head).is_none()
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !waiting.is_finished(),
+        "a second load waits for the one underway"
+    );
+    drop(loading);
+    assert!(waiting.join().unwrap(), "and then loads nothing");
+    assert!(cache.load_paths(head).is_none(), "loaded paths load once");
+
+    node.advance().unwrap();
+    let next = node.chain().finalized_head().unwrap();
+    assert!(
+        cache.load_paths(next).is_some(),
+        "the next head's paths load anew"
+    );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
 }

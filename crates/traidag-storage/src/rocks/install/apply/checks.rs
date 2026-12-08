@@ -1,5 +1,6 @@
 use super::*;
-use crate::rocks::reads::LOOKUP_THREADS;
+use crate::rocks::reads::{LOOKUP_THREADS, Stored};
+use crate::rocks::state_release::StoredNodes;
 
 impl TraiDagStore {
     pub(super) fn assert_install_identity(
@@ -141,18 +142,22 @@ impl TraiDagStore {
         Ok(())
     }
 
+    /// Refuses a cut whose records would overwrite other immutable bytes. When the state nodes
+    /// were not checked ahead, says which of them the store already holds byte for byte.
     pub(super) fn assert_immutable_state_records(
         &self,
         prepared: &PreparedInstall<'_>,
         state_nodes_checked: bool,
-    ) -> Result<(), CertifiedCutInstallError> {
-        if !state_nodes_checked {
-            self.assert_state_records(
-                schema::CF_STATE_NODE,
-                prepared.state_nodes,
-                CertifiedCutInstallError::StateNodeConflict,
-            )?;
-        }
+    ) -> Result<Option<StoredNodes>, CertifiedCutInstallError> {
+        let stored = if state_nodes_checked {
+            None
+        } else {
+            #[cfg(feature = "measurement")]
+            crate::rocks::clash_probe::label(prepared.height(), "install");
+            Some(self.stored_state_nodes(prepared.state_nodes)?)
+        };
+        #[cfg(feature = "measurement")]
+        crate::rocks::clash_probe::label(prepared.height(), "install values");
         self.assert_state_records(
             schema::CF_STATE_VALUE,
             prepared.request.state_values(),
@@ -189,7 +194,27 @@ impl TraiDagStore {
         {
             return Err(CertifiedCutInstallError::EmissionStateConflict);
         }
-        Ok(())
+        Ok(stored)
+    }
+
+    /// Which state nodes the store holds byte for byte; a node stored with other bytes stops the
+    /// cut. The count of committed node deletions is taken before the first read.
+    pub(super) fn stored_state_nodes(
+        &self,
+        nodes: &[StateWrite],
+    ) -> Result<StoredNodes, CertifiedCutInstallError> {
+        let deletions = self.state_history.node_deletions();
+        let stored = self.state_records_stored(schema::CF_STATE_NODE, nodes, LOOKUP_THREADS)?;
+        if stored.contains(&Stored::Other) {
+            return Err(CertifiedCutInstallError::StateNodeConflict);
+        }
+        Ok(StoredNodes::new(
+            deletions,
+            stored
+                .iter()
+                .map(|stored| *stored == Stored::Same)
+                .collect(),
+        ))
     }
 
     pub(super) fn assert_availability_artifact_records(

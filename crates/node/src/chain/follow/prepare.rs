@@ -52,6 +52,10 @@ impl CutEngine {
         work_ids: CutWorkIds,
         steps: &mut StepClock,
     ) -> Result<PreparedCut, CutEngineError> {
+        let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+            tenrai_traidag::read_purpose::ReadPurpose::Install,
+        );
+        let _reading = self.chain().store().reading_for_a_cut();
         let candidate_id = incoming.candidate.id();
         let admitted = self.incoming_availability_work(
             candidate_id,

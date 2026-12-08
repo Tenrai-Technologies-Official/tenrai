@@ -15,12 +15,59 @@ pub(crate) const SHALLOW_NODE_DEPTH: u16 = 18;
 /// Nodes added per hold of the cache lock when a cut's nodes go in.
 const PUT_TURN: usize = 1024;
 
-/// Content-addressed cache with a shallow trie tier and two aging generations.
+/// Content-addressed cache with a shallow trie tier and two aging generations, split into shards
+/// by node ID so threads reading different nodes do not wait for one lock.
 pub(crate) struct NodeCache {
+    shards: Box<[Shard]>,
+    reads: NodeReads,
+    seen: Option<SeenNodes>,
+}
+
+/// One part of the cache, with its own lock, generations and share of the limits.
+struct Shard {
     generations: Mutex<Generations>,
     entry_limit: usize,
     byte_limit: usize,
-    reads: NodeReads,
+}
+
+/// Shards at most. Node IDs are hashes, so nodes spread evenly over them.
+const MAX_SHARDS: usize = 32;
+/// Fewest entries a shard holds before the cache splits further; small caches keep one shard.
+const SHARD_ENTRIES: usize = 1 << 16;
+
+/// Bits of a filter of every node the cache took in, so a measurement build tells whether the nodes
+/// read from the store had been cached before. 32 MiB; false positives stay near 2 % up to twenty
+/// million nodes.
+const SEEN_BITS: usize = 1 << 28;
+
+struct SeenNodes(Box<[AtomicU64]>);
+
+impl SeenNodes {
+    fn new() -> Self {
+        Self((0..SEEN_BITS / 64).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn bits(id: &Hash384) -> [usize; 2] {
+        let bytes = id.as_bytes();
+        let word = |at: usize| {
+            let mut slice = [0; 8];
+            slice.copy_from_slice(&bytes[at..at + 8]);
+            usize::try_from(u64::from_le_bytes(slice) % SEEN_BITS as u64).unwrap_or(0)
+        };
+        [word(0), word(8)]
+    }
+
+    fn mark(&self, id: &Hash384) {
+        for bit in Self::bits(id) {
+            self.0[bit / 64].fetch_or(1 << (bit % 64), Ordering::Relaxed);
+        }
+    }
+
+    fn holds(&self, id: &Hash384) -> bool {
+        Self::bits(id)
+            .iter()
+            .all(|bit| self.0[bit / 64].load(Ordering::Relaxed) & (1 << (bit % 64)) != 0)
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +121,15 @@ struct Generation {
 }
 
 impl Generation {
+    /// An empty generation with room for as many entries as `full` held, so filling it does
+    /// not grow and rehash its table again and again while the shard is locked.
+    fn sized_like(full: &Self) -> Self {
+        Self {
+            entries: HashMap::with_capacity(full.entries.len()),
+            bytes: 0,
+        }
+    }
+
     fn remove(&mut self, id: &Hash384, overhead: usize) -> Option<Arc<Vec<u8>>> {
         let bytes = self.entries.remove(id)?;
         self.bytes = self.bytes.saturating_sub(bytes.len() + overhead);
@@ -83,34 +139,104 @@ impl Generation {
 
 impl NodeCache {
     pub(crate) fn new(entry_limit: usize, byte_limit: usize, entry_overhead: usize) -> Self {
+        let count = (entry_limit / SHARD_ENTRIES).clamp(1, MAX_SHARDS);
+        let shards = (0..count)
+            .map(|_| Shard {
+                generations: Mutex::new(Generations::new(entry_overhead, 0)),
+                entry_limit: (entry_limit / count).div_ceil(2).max(1),
+                byte_limit: (byte_limit / count).div_ceil(2).max(1),
+            })
+            .collect();
         Self {
-            generations: Mutex::new(Generations::new(entry_overhead, 0)),
-            entry_limit: entry_limit.div_ceil(2).max(1),
-            byte_limit: byte_limit.div_ceil(2).max(1),
+            shards,
             reads: NodeReads::default(),
+            seen: (cfg!(feature = "measurement")
+                || crate::measurement("TENRAI_NODE_CACHE_SEEN").is_some())
+            .then(SeenNodes::new),
         }
+    }
+
+    /// Whether the cache took in this node before; `None` unless a measurement build tracks it.
+    pub(crate) fn seen_before(&self, id: Hash384) -> Option<bool> {
+        self.seen.as_ref().map(|seen| seen.holds(&id))
     }
 
     /// The same cache with a shallow part of `bytes`, entries counted with their overhead, for
     /// branches and extensions down to `depth`.
     pub(crate) fn with_shallow_part(self, bytes: usize, depth: u16) -> Self {
-        if let Ok(mut generations) = self.generations.lock() {
-            generations.shallow_limit = bytes;
-            generations.shallow_depth = depth;
+        let share = bytes / self.shards.len();
+        for shard in &self.shards {
+            if let Ok(mut generations) = shard.generations.lock() {
+                generations.shallow_limit = share;
+                generations.shallow_depth = depth;
+            }
         }
         self
     }
 
+    fn shard(&self, id: &Hash384) -> &Shard {
+        &self.shards[self.shard_index(id)]
+    }
+
+    fn shard_index(&self, id: &Hash384) -> usize {
+        let at = usize::from(u16::from_le_bytes([id.0[0], id.0[1]]));
+        at % self.shards.len()
+    }
+
+    /// Splits `items` by the shard of their node, keeping their order within a shard.
+    fn by_shard<T>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        id: impl Fn(&T) -> &Hash384,
+    ) -> Vec<Vec<T>> {
+        let mut split: Vec<Vec<T>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
+        for item in items {
+            split[self.shard_index(id(&item))].push(item);
+        }
+        split
+    }
+
     /// How deep the nodes the shallow part keeps are.
     pub(crate) fn shallow_depth(&self) -> u16 {
-        self.generations
+        self.shards[0]
+            .generations
             .lock()
             .map_or(SHALLOW_NODE_DEPTH, |generations| generations.shallow_depth)
     }
 
+    /// How many of `ids` the cache holds now, exactly, and how many it may have taken in at some
+    /// time: the seen set is a bit set with false positives, so that count is an upper bound,
+    /// and none when this build does not track it. Counts no read and moves no node.
+    #[cfg(feature = "measurement")]
+    pub(crate) fn held_and_seen(
+        &self,
+        ids: impl IntoIterator<Item = Hash384>,
+    ) -> (u64, Option<u64>) {
+        let (mut held, mut seen) = (0, 0);
+        for (shard, ids) in self.shards.iter().zip(self.by_shard(ids, |id| id)) {
+            if ids.is_empty() {
+                continue;
+            }
+            if let Ok(generations) = shard.generations.lock() {
+                held += ids.iter().filter(|id| generations.holds(id)).count() as u64;
+            }
+            if let Some(tracked) = &self.seen {
+                seen += ids.iter().filter(|id| tracked.holds(id)).count() as u64;
+            }
+        }
+        (held, self.seen.as_ref().map(|_| seen))
+    }
+
+    /// How many of `ids` the cache holds now, without counting a read or moving a node.
+    #[cfg(feature = "measurement")]
+    pub(crate) fn held_count(&self, ids: impl IntoIterator<Item = Hash384>) -> u64 {
+        self.held_and_seen(ids).0
+    }
+
     pub(crate) fn get(&self, id: Hash384) -> Option<Arc<Vec<u8>>> {
-        let found = self.lookup(id);
+        let found = self.shard(&id).lookup(id);
         let counter = if found.is_some() {
+            tenrai_traidag::read_purpose::note_cached();
             &self.reads.hits
         } else {
             &self.reads.misses
@@ -119,19 +245,16 @@ impl NodeCache {
         found
     }
 
-    fn lookup(&self, id: Hash384) -> Option<Arc<Vec<u8>>> {
-        let mut generations = self.generations.lock().ok()?;
-        if let Some(bytes) = generations.shallow.entries.get(&id) {
-            return Some(bytes.clone());
-        }
-        if let Some(bytes) = generations.current.entries.get(&id) {
-            return Some(bytes.clone());
-        }
-        let bytes = generations.take_previous(id)?;
-        let aged = generations.insert_general(id, bytes.clone(), self.entry_limit, self.byte_limit);
-        drop(generations);
-        drop(aged);
-        Some(bytes)
+    /// The node's bytes if the cache holds it, without counting a read or moving the node.
+    pub(crate) fn peek(&self, id: Hash384) -> Option<Arc<Vec<u8>>> {
+        let generations = self.shard(&id).generations.lock().ok()?;
+        [
+            &generations.shallow,
+            &generations.current,
+            &generations.previous,
+        ]
+        .into_iter()
+        .find_map(|generation| generation.entries.get(&id).cloned())
     }
 
     /// One read of a missed node from the store, and how long it took.
@@ -140,6 +263,7 @@ impl NodeCache {
     }
 
     pub(crate) fn note_store_reads(&self, count: u64, took: std::time::Duration) {
+        tenrai_traidag::read_purpose::note_stored(count, took);
         self.reads.stored.fetch_add(count, Ordering::Relaxed);
         self.reads.stored_nanos.fetch_add(
             u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
@@ -157,8 +281,12 @@ impl NodeCache {
     }
 
     pub(crate) fn put(&self, id: Hash384, bytes: Arc<Vec<u8>>) {
-        let aged = self.generations.lock().ok().and_then(|mut generations| {
-            generations.insert(id, bytes, self.entry_limit, self.byte_limit)
+        if let Some(seen) = &self.seen {
+            seen.mark(&id);
+        }
+        let shard = self.shard(&id);
+        let aged = shard.generations.lock().ok().and_then(|mut generations| {
+            generations.insert(id, bytes, shard.entry_limit, shard.byte_limit)
         });
         drop(aged);
     }
@@ -168,61 +296,88 @@ impl NodeCache {
         self.put_owned(nodes.into_iter().map(|(id, bytes)| (id, bytes.to_vec())));
     }
 
-    /// Insert in batches and free evicted generations outside the lock.
+    #[cfg(test)]
     pub(crate) fn put_owned(&self, nodes: impl IntoIterator<Item = (Hash384, Vec<u8>)>) {
-        let mut nodes = nodes
-            .into_iter()
-            .map(|(id, bytes)| (id, Arc::new(bytes)))
-            .peekable();
-        while nodes.peek().is_some() {
-            let turn = nodes.by_ref().take(PUT_TURN).collect::<Vec<_>>();
-            let mut aged = Vec::new();
-            if let Ok(mut generations) = self.generations.lock() {
-                for (id, bytes) in turn {
-                    aged.extend(generations.insert(id, bytes, self.entry_limit, self.byte_limit));
-                }
+        self.put_shared(nodes.into_iter().map(|(id, bytes)| (id, Arc::new(bytes))));
+    }
+
+    /// Bound pending updates per shard while sharing bytes with the address index.
+    pub(crate) fn put_shared(&self, nodes: impl IntoIterator<Item = (Hash384, Arc<Vec<u8>>)>) {
+        let mut batches: Vec<Vec<_>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
+        for (id, bytes) in nodes {
+            let index = self.shard_index(&id);
+            let batch = &mut batches[index];
+            batch.push((id, bytes));
+            if batch.len() == PUT_TURN {
+                self.put_batch(&self.shards[index], batch);
             }
-            drop(aged);
         }
+        for (shard, batch) in self.shards.iter().zip(&mut batches) {
+            if !batch.is_empty() {
+                self.put_batch(shard, batch);
+            }
+        }
+    }
+
+    fn put_batch(&self, shard: &Shard, batch: &mut Vec<(Hash384, Arc<Vec<u8>>)>) {
+        if let Some(seen) = &self.seen {
+            batch.iter().for_each(|(id, _)| seen.mark(id));
+        }
+        let mut aged = Vec::new();
+        let nodes = batch.drain(..);
+        if let Ok(mut generations) = shard.generations.lock() {
+            for (id, bytes) in nodes {
+                aged.extend(generations.insert(id, bytes, shard.entry_limit, shard.byte_limit));
+            }
+        }
+        drop(aged);
     }
 
     /// Move released nodes out of the shallow tier while historical reads can still use them.
     pub(crate) fn demote(&self, ids: &[Hash384]) {
-        for turn in ids.chunks(PUT_TURN) {
-            let mut aged = Vec::new();
-            if let Ok(mut generations) = self.generations.lock() {
-                let overhead = generations.entry_overhead;
-                for id in turn {
-                    if let Some(bytes) = generations.shallow.remove(id, overhead) {
-                        aged.extend(generations.insert_general(
-                            *id,
-                            bytes,
-                            self.entry_limit,
-                            self.byte_limit,
-                        ));
+        for (shard, ids) in self.shards.iter().zip(self.by_shard(ids, |id| id)) {
+            for turn in ids.chunks(PUT_TURN) {
+                let mut aged = Vec::new();
+                if let Ok(mut generations) = shard.generations.lock() {
+                    let overhead = generations.entry_overhead;
+                    for id in turn {
+                        if let Some(bytes) = generations.shallow.remove(id, overhead) {
+                            aged.extend(generations.insert_general(
+                                **id,
+                                bytes,
+                                shard.entry_limit,
+                                shard.byte_limit,
+                            ));
+                        }
                     }
                 }
+                drop(aged);
             }
-            drop(aged);
         }
     }
 
-    /// Evict deleted nodes from all tiers.
+    /// Evict deleted nodes from all tiers. Their bytes are freed after the shard's lock is
+    /// released, so no read of the shard waits for the allocator.
     pub(crate) fn forget(&self, ids: &[Hash384]) {
-        if let Ok(mut generations) = self.generations.lock() {
-            let overhead = generations.entry_overhead;
-            for id in ids {
-                generations.shallow.remove(id, overhead);
-                generations.current.remove(id, overhead);
-                generations.previous.remove(id, overhead);
+        for (shard, ids) in self.shards.iter().zip(self.by_shard(ids, |id| id)) {
+            let mut gone = Vec::with_capacity(ids.len());
+            if let Ok(mut generations) = shard.generations.lock() {
+                let overhead = generations.entry_overhead;
+                for id in ids {
+                    gone.extend(generations.shallow.remove(id, overhead));
+                    gone.extend(generations.current.remove(id, overhead));
+                    gone.extend(generations.previous.remove(id, overhead));
+                }
             }
+            drop(gone);
         }
     }
 
     /// Whether the shallow part holds the node, where only `forget` drops it.
     #[cfg(test)]
     pub(crate) fn holds_shallow(&self, id: Hash384) -> bool {
-        self.generations
+        self.shard(&id)
+            .generations
             .lock()
             .is_ok_and(|generations| generations.shallow.entries.contains_key(&id))
     }
@@ -230,82 +385,147 @@ impl NodeCache {
     /// Empties the cache and gives its shallow part another size and depth.
     #[cfg(test)]
     pub(crate) fn reshape_shallow_for_test(&self, bytes: usize, depth: u16) {
-        if let Ok(mut generations) = self.generations.lock() {
-            let overhead = generations.entry_overhead;
-            *generations = Generations::new(overhead, bytes);
-            generations.shallow_depth = depth;
+        let share = bytes / self.shards.len();
+        for shard in &self.shards {
+            if let Ok(mut generations) = shard.generations.lock() {
+                let overhead = generations.entry_overhead;
+                *generations = Generations::new(overhead, share);
+                generations.shallow_depth = depth;
+            }
         }
     }
 
     /// Only tests delete nodes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&self) {
-        if let Ok(mut generations) = self.generations.lock() {
-            let (overhead, limit, depth) = (
-                generations.entry_overhead,
-                generations.shallow_limit,
-                generations.shallow_depth,
-            );
-            *generations = Generations::new(overhead, limit);
-            generations.shallow_depth = depth;
+        for shard in &self.shards {
+            if let Ok(mut generations) = shard.generations.lock() {
+                let (overhead, limit, depth) = (
+                    generations.entry_overhead,
+                    generations.shallow_limit,
+                    generations.shallow_depth,
+                );
+                *generations = Generations::new(overhead, limit);
+                generations.shallow_depth = depth;
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.generations
-            .lock()
-            .map(|generations| {
-                generations.current.entries.len()
-                    + generations.previous.entries.len()
-                    + generations.shallow.entries.len()
+        self.shards
+            .iter()
+            .filter_map(|shard| {
+                shard.generations.lock().ok().map(|generations| {
+                    generations.current.entries.len()
+                        + generations.previous.entries.len()
+                        + generations.shallow.entries.len()
+                })
             })
-            .unwrap_or(0)
+            .sum()
     }
 
     #[cfg(test)]
     pub(crate) fn cached_bytes(&self) -> usize {
-        self.generations
-            .lock()
-            .map(|generations| generations.bytes())
-            .unwrap_or(0)
+        self.shards
+            .iter()
+            .filter_map(|shard| {
+                shard
+                    .generations
+                    .lock()
+                    .ok()
+                    .map(|generations| generations.bytes())
+            })
+            .sum()
     }
 
     pub(super) fn try_cached_bytes(&self) -> Option<usize> {
-        Some(self.generations.try_lock().ok()?.bytes())
+        self.shards
+            .iter()
+            .map(|shard| Some(shard.generations.try_lock().ok()?.bytes()))
+            .sum()
     }
 
-    /// The cache's fill, unless a reader holds it just now.
+    /// The cache's fill, unless a reader holds a shard just now.
     pub(super) fn try_state(&self) -> Option<DecodedStateCache> {
-        let generations = self.generations.try_lock().ok()?;
-        Some(DecodedStateCache {
-            shallow_entries: generations.shallow.entries.len(),
-            shallow_bytes: generations.shallow.bytes,
-            shallow_limit_bytes: generations.shallow_limit,
-            shallow_depth: generations.shallow_depth,
-            shallow_resets: generations.shallow_resets,
-            general_entries: generations.current.entries.len() + generations.previous.entries.len(),
-            general_bytes: generations.current.bytes + generations.previous.bytes,
-            general_limit_bytes: self.byte_limit.saturating_mul(2),
-        })
+        let mut state = DecodedStateCache::default();
+        for shard in &self.shards {
+            let generations = shard.generations.try_lock().ok()?;
+            state.shallow_entries += generations.shallow.entries.len();
+            state.shallow_bytes += generations.shallow.bytes;
+            state.shallow_limit_bytes += generations.shallow_limit;
+            state.shallow_depth = generations.shallow_depth;
+            state.shallow_resets += generations.shallow_resets;
+            state.general_entries +=
+                generations.current.entries.len() + generations.previous.entries.len();
+            state.general_bytes += generations.current.bytes + generations.previous.bytes;
+            state.general_limit_bytes += shard.byte_limit.saturating_mul(2);
+        }
+        Some(state)
     }
 
-    /// Bytes the shallow part holds and may hold.
-    pub(super) fn shallow_fill(&self) -> Option<(usize, usize)> {
-        let generations = self.generations.lock().ok()?;
-        Some((generations.shallow.bytes, generations.shallow_limit))
+    /// Whether every shard's shallow part has room, below `fill_percent` of its share, for the
+    /// nodes of `ids` that go to it at `cost` bytes each.
+    pub(crate) fn shallow_room_for<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a Hash384>,
+        cost: usize,
+        fill_percent: usize,
+    ) -> bool {
+        let added = self
+            .by_shard(ids, |id| id)
+            .into_iter()
+            .map(|ids| ids.len().saturating_mul(cost));
+        self.shards.iter().zip(added).all(|(shard, added)| {
+            shard.generations.lock().is_ok_and(|generations| {
+                generations.shallow.bytes.saturating_add(added)
+                    <= generations.shallow_limit / 100 * fill_percent
+            })
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn shallow_len(&self) -> usize {
-        self.generations
-            .lock()
-            .map(|generations| generations.shallow.entries.len())
-            .unwrap_or(0)
+        self.shards
+            .iter()
+            .filter_map(|shard| {
+                shard
+                    .generations
+                    .lock()
+                    .ok()
+                    .map(|generations| generations.shallow.entries.len())
+            })
+            .sum()
+    }
+}
+
+impl Shard {
+    fn lookup(&self, id: Hash384) -> Option<Arc<Vec<u8>>> {
+        let asked = std::time::Instant::now();
+        let mut generations = self.generations.lock().ok()?;
+        tenrai_traidag::read_purpose::note_cache_lock_wait(asked.elapsed());
+        if let Some(bytes) = generations.shallow.entries.get(&id) {
+            return Some(bytes.clone());
+        }
+        if let Some(bytes) = generations.current.entries.get(&id) {
+            return Some(bytes.clone());
+        }
+        let bytes = generations.take_previous(id)?;
+        let aged = generations.insert_general(id, bytes.clone(), self.entry_limit, self.byte_limit);
+        drop(generations);
+        drop(aged);
+        Some(bytes)
     }
 }
 
 impl Generations {
+    #[cfg(feature = "measurement")]
+    fn holds(&self, id: &Hash384) -> bool {
+        self.shallow.entries.contains_key(id)
+            || self.current.entries.contains_key(id)
+            || self.previous.entries.contains_key(id)
+    }
+
     fn bytes(&self) -> usize {
         self.current.bytes + self.previous.bytes + self.shallow.bytes
     }
@@ -341,7 +561,8 @@ impl Generations {
             return true;
         }
         if self.shallow.bytes + cost > self.shallow_limit {
-            *aged = Some(std::mem::take(&mut self.shallow));
+            let fresh = Generation::sized_like(&self.shallow);
+            *aged = Some(std::mem::replace(&mut self.shallow, fresh));
             self.shallow_resets += 1;
         }
         self.shallow.entries.insert(id, bytes.clone());
@@ -401,8 +622,11 @@ impl Generations {
         let needs_turnover = !self.current.entries.contains_key(&id)
             && (self.current.entries.len() >= entry_limit
                 || next_bytes.is_none_or(|used| used > byte_limit));
-        let aged = needs_turnover
-            .then(|| std::mem::replace(&mut self.previous, std::mem::take(&mut self.current)));
+        let aged = needs_turnover.then(|| {
+            let fresh = Generation::sized_like(&self.current);
+            let full = std::mem::replace(&mut self.current, fresh);
+            std::mem::replace(&mut self.previous, full)
+        });
 
         let existing_len = self
             .current

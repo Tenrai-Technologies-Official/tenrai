@@ -1,4 +1,5 @@
 use super::*;
+use crate::chain::step_costs::{Step, timed};
 
 pub(super) fn certify(
     store: &TraiDagStore,
@@ -82,6 +83,19 @@ pub(super) fn authorize_raw_work(
     header: &tenrai_traidag::WorkHeader,
     body: &tenrai_traidag::WorkBody,
 ) -> Result<(), RawWorkAuthorizationError> {
+    timed(Step::BlockCheck, || {
+        authorize_raw_work_counted(snapshot, header, body)
+    })
+}
+
+fn authorize_raw_work_counted(
+    snapshot: &RawWorkAuthorizationSnapshot,
+    header: &tenrai_traidag::WorkHeader,
+    body: &tenrai_traidag::WorkBody,
+) -> Result<(), RawWorkAuthorizationError> {
+    let _purpose = tenrai_traidag::read_purpose::enter_read_purpose(
+        tenrai_traidag::read_purpose::ReadPurpose::BlockCheck,
+    );
     let rules = snapshot.chain.rules();
     let view = snapshot.chain.store().finalized_work_state_at(
         snapshot.chain.genesis(),
@@ -129,16 +143,40 @@ pub(super) fn authorize_raw_work(
         snapshot.evidence_state,
         snapshot.evaluation_height,
     )?;
+    let mut checked = Vec::new();
     for transaction in body.transactions() {
-        if let Err(source) = authorization.validate_transaction_with_evidence(
-            transaction,
-            Some(EvidenceAdmission::VerifyWork(EvidenceVerificationContext {
-                rules,
-                genesis: snapshot.chain.genesis(),
-                evaluation_height: snapshot.evaluation_height,
-                resolver: &evidence_resolver,
-            })),
-        ) {
+        // The pool or an earlier block may have checked this payment under the same rules and
+        // anchor; the check reads nothing else, so its answer stands.
+        let payment = (transaction.body().transaction_type()
+            == tenrai_traidag::TransactionType::Payment)
+            .then(|| transaction.witness_id());
+        if let Some(witness_id) = payment
+            && snapshot.payments.passed(
+                witness_id,
+                authorization.payment_rules(),
+                authorization.payment_anchor(),
+            )
+        {
+            timed(Step::BlockPaymentRepeat, || ());
+            continue;
+        }
+        let validate = || {
+            authorization.validate_transaction_with_evidence(
+                transaction,
+                Some(EvidenceAdmission::VerifyWork(EvidenceVerificationContext {
+                    rules,
+                    genesis: snapshot.chain.genesis(),
+                    evaluation_height: snapshot.evaluation_height,
+                    resolver: &evidence_resolver,
+                })),
+            )
+        };
+        let validated = if payment.is_some() {
+            timed(Step::BlockPayment, validate)
+        } else {
+            validate()
+        };
+        if let Err(source) = validated {
             return Err(if authorization_needs_local_recovery(&source) {
                 RawWorkAuthorizationError::Unavailable {
                     block_id: header.block_id(),
@@ -152,7 +190,22 @@ pub(super) fn authorize_raw_work(
                 }
             });
         }
+        if let Some(witness_id) = payment {
+            snapshot.payments.note(
+                witness_id,
+                authorization.payment_rules(),
+                authorization.payment_anchor(),
+                None,
+            );
+        }
+        checked.push(transaction);
     }
+    // Transactions checked here first; their paths load before the cut runs them.
+    snapshot.warm_ahead.request(
+        &snapshot.chain,
+        snapshot.evidence_state.state(),
+        super::warm_paths::touched_by(checked),
+    );
     Ok(())
 }
 

@@ -69,11 +69,25 @@ impl AttachedFinalityService {
         self.prefixes = Some(PrefixWorker::start());
         let (installed, mut installs) = tokio::sync::mpsc::unbounded_channel();
         self.actor.attach_installer(installed);
+        let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        self.actor.attach_proposal_checks(checked);
+        // Watched from a thread of its own, so a hang here or in the checks still ends the process.
+        let heartbeat = std::sync::Arc::new(crate::chain::finality::watchdog::Heartbeat::default());
+        let _watchdog = self.actor.proposal_checks_health().map(|checks| {
+            let node = self.node.clone();
+            crate::chain::finality::watchdog::Watchdog::start(
+                checks,
+                std::sync::Arc::clone(&heartbeat),
+                move || node.is_stopping(),
+            )
+        });
         let abstained = self.node.abstentions_changed();
         let member_finalized = self.node.member_finalized();
 
         loop {
+            heartbeat.beat();
             if let Some(newer) = self.node.update_required() {
+                heartbeat.pause();
                 tracing::error!(
                     height = newer.height,
                     protocol_version = newer.protocol_version,
@@ -86,6 +100,7 @@ impl AttachedFinalityService {
                 storage_retry_at = Instant::now() + DISK_PRESSURE_RETRY_INTERVAL;
                 continue;
             }
+            self.actor.watch_proposal_checks();
             let started = Instant::now();
             self.run_prefix_ahead();
             self.run_install_precheck();
@@ -125,6 +140,13 @@ impl AttachedFinalityService {
                         .finish_install(done.ok_or(FinalityError::ServiceThread)?)?;
                     self.handle_progress(progress, since, &mut pacemaker)?;
                     note_slow_step("cut install done", started);
+                }
+                Some(checked) = checks.recv() => {
+                    let started = Instant::now();
+                    self.actor.finish_proposal_check(checked)?;
+                    self.report_equivocations();
+                    self.drive_if_storage_ready(&mut pacemaker, &mut storage_paused)?;
+                    note_slow_step("proposal checked", started);
                 }
                 () = abstained.notified() => {}
                 () = member_finalized.notified() => {

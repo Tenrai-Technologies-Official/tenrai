@@ -50,6 +50,17 @@ The API serves routes, examples and current limits at `/`. Set
 `"api_landing_page": false` or use `--no-api-landing-page` to disable the page
 and its assets.
 
+## Address index
+
+The node keeps an index of unspent outputs and history by address. Wallets,
+explorers and address notifications read it. It is on by default. Set
+`"address_index": false` or use `--no-address-index` to run without it, for
+example on a validator that serves no wallets. Then every address route and
+address subscription answers 503 with "the address index is turned off on this
+node". The node never answers from an index an earlier run left behind. When
+you turn the index on again, the node continues it from where it stopped, or
+builds it again at the head when the states it needs are gone.
+
 ## Public P2P settings
 
 ```json
@@ -174,13 +185,15 @@ to loopback or restrict access to the Prometheus host with a firewall. See
 the [node metrics](../../bins/tenraid/README.md#metrics) for the series and
 scrape behavior.
 
-On Linux with glibc, the node checks once a minute whether to call
-`malloc_trim`. It estimates resident free heap from anonymous RSS and
-allocator usage, capped by the free space glibc reports in its arenas.
-`heap_trim_above_mib` defaults to 1024 when missing or `null`. Set it to
-`0` to disable trimming or to at least 64 to set a custom threshold.
-`tenrai_node_heap_trims_total` and `tenrai_node_heap_trim_seconds_total`
-record trim activity and duration.
+On Linux with glibc, the node checks its anonymous RSS once a minute. When it
+has grown by more than `heap_trim_above_mib` since the last decision, or every
+30 minutes, the node reads the allocator accounting and calls `malloc_trim` if
+the resident free heap exceeds the threshold. Both calls lock every glibc arena
+while they walk the free memory, which can take seconds on a large heap, so
+they run only then. `heap_trim_above_mib` defaults to 1024 when missing or
+`null`. Set it to `0` to disable trimming or to at least 64 to set a custom
+threshold. `tenrai_node_heap_trims_total` and
+`tenrai_node_heap_trim_seconds_total` record trim activity and duration.
 
 At startup the node caps glibc arenas at twice the available CPU count,
 with a minimum of 8 and a maximum of 64.

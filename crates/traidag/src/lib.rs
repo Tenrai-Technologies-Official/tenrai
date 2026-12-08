@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod ordered_index;
 pub mod patricia;
 pub mod pos;
+pub mod read_purpose;
 pub mod settlement;
 pub mod snapshot;
 pub mod snapshot_anchor;

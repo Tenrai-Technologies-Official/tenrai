@@ -315,6 +315,17 @@ where
     V: NodeReader,
     P: NodeReader,
 {
+    /// The rules payments are checked under; with the anchor they make the whole context of a
+    /// payment check besides the transaction.
+    pub const fn payment_rules(&self) -> PaymentRules {
+        self.payment_rules
+    }
+
+    /// The anchor payments are checked against, naming the UTXO and key registry roots read.
+    pub const fn payment_anchor(&self) -> PaymentAnchor {
+        self.payment_anchor
+    }
+
     /// Checks one transaction without reserving inputs or changing state.
     pub fn validate_transaction(
         &self,

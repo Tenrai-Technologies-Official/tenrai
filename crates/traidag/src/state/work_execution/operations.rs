@@ -706,9 +706,11 @@ where
     let next = AtomicUsize::new(0);
     let first_failure = AtomicUsize::new(usize::MAX);
     let slots = (0..count).map(|_| Mutex::new(None)).collect::<Vec<_>>();
+    let purpose = crate::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let worker = || {
+                crate::read_purpose::set_thread_read_purpose(purpose);
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     // Indices are assigned in order, so earlier jobs are already in flight.

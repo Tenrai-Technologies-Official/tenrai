@@ -14,6 +14,7 @@ impl TraiDagStore {
         after: Option<LockEventCursor>,
         limit: usize,
     ) -> Result<(LockPage<LockEvent>, u64), LockIndexError> {
+        self.require_address_index()?;
         if limit == 0 || limit > MAX_LOCK_INDEX_PAGE {
             return Err(LockIndexError::PageLimit);
         }

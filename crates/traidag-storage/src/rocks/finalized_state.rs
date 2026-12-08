@@ -6,7 +6,7 @@ use super::{
     },
 };
 use crate::{RawCertifiedCutRecord, RawCertifiedCutRecordError};
-use std::sync::TryLockError;
+use std::sync::{Arc, TryLockError};
 use tenrai_primitives::{Hash384, params::consensus::MAX_TRANSACTION_VALIDITY_CUTS};
 use tenrai_traidag::{
     ActiveCommittee, AvailabilityQueue, AvailabilityQueueError, ConsensusProfile, CutCandidate,
@@ -14,11 +14,11 @@ use tenrai_traidag::{
     EmissionAccounting, EmissionAccountingRecord, EmissionAccountingRecordError, EmissionState,
     EmissionStateRecord, EmissionStateRecordError, EpochSnapshot, EpochSnapshotError, EpochState,
     EpochStateError, FinalizedAnchorDerivationError, FinalizedAnchorDescriptor, FinalizedHead,
-    GenesisDescriptor, ProposerPriorityError, ProposerPriorityState, QueueError, RegistrationQueue,
-    ResolvedFinalizedState, ResolvedFinalizedStateError, RuleSchedule, SettlementError,
-    SettlementLimits, SettlementState, SettlementStateRecord, SettlementStateRecordError,
-    StateCommitment, StateCommitmentError, derive_finalized_anchor, disabled_compute_root,
-    entering_daa,
+    GenesisDescriptor, ProposerPriorityError, ProposerPriorityState, QueueError, QueueLimits,
+    RegistrationQueue, ResolvedFinalizedState, ResolvedFinalizedStateError, RuleSchedule,
+    SettlementError, SettlementLimits, SettlementState, SettlementStateRecord,
+    SettlementStateRecordError, StateCommitment, StateCommitmentError, derive_finalized_anchor,
+    disabled_compute_root, entering_daa,
     ordered_index::{OrderedIndexError, OrderedIndexNodeReader},
     patricia::{MAX_VALUE_BYTES, MapError, NodeReader},
 };
@@ -62,6 +62,52 @@ pub struct FinalizedStateLocator {
 pub(crate) struct VerifiedFinalizedLineage {
     ancestor: ResolvedFinalizedState,
     descendant: ResolvedFinalizedState,
+}
+
+/// A registration queue decoded and checked against its root, with the stored bytes and the
+/// limits it was decoded under. The same bytes under the same root and limits decode to the same
+/// queue, so a reader that reads them again skips decoding and hashing; anything else is decoded
+/// and checked in full.
+#[derive(Debug)]
+pub(crate) struct CheckedQueue {
+    root: Hash384,
+    limits: QueueLimits,
+    bytes: Vec<u8>,
+    queue: RegistrationQueue,
+}
+
+impl TraiDagStore {
+    fn checked_queue(
+        &self,
+        root: Hash384,
+        limits: QueueLimits,
+        bytes: &[u8],
+    ) -> Option<RegistrationQueue> {
+        let checked = self.checked_queue.lock().ok()?.clone()?;
+        (checked.root == root && checked.limits == limits && checked.bytes == bytes)
+            .then(|| checked.queue.clone())
+    }
+
+    fn note_checked_queue(
+        &self,
+        root: Hash384,
+        limits: QueueLimits,
+        bytes: Vec<u8>,
+        queue: &RegistrationQueue,
+    ) {
+        let next = Arc::new(CheckedQueue {
+            root,
+            limits,
+            bytes,
+            queue: queue.clone(),
+        });
+        let previous = self
+            .checked_queue
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(next));
+        drop(previous);
+    }
 }
 
 /// A validated finalized state and its authenticated node reader.

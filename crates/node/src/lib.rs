@@ -46,8 +46,10 @@ pub use chain::retention_service::{
     spawn_retention_service_with_disk_pressure,
 };
 pub use chain::signer_handover::{finish_signing_handover, note_signing_handover};
+pub use chain::step_costs::{Step, StepCost, step_costs};
 pub use chain::tenq_dataset::{
-    TenQDatasetServiceError, TenQDatasetSettings, prepare_tenq_datasets, spawn_tenq_dataset_service,
+    TenQDatasetServiceError, TenQDatasetSettings, prepare_tenq_datasets, prepare_tenq_light_caches,
+    spawn_tenq_dataset_service,
 };
 pub use chain::validator_key::{
     ValidatorKeyError, load_heartbeat_fee_seed, load_validator_seat, load_validator_seed,

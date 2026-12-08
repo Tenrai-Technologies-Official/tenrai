@@ -80,10 +80,14 @@ where
     R: NodeReader + Sync,
 {
     let ahead = ReadAhead::new(config, root, reader, elsewhere);
+    let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         let stop_at_the_end = StopOnDrop(&ahead);
         for _ in 0..readers.max(1) {
-            scope.spawn(|| ahead.read_on());
+            scope.spawn(|| {
+                tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
+                ahead.read_on();
+            });
         }
         let result = walk(&ahead);
         drop(stop_at_the_end);

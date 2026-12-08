@@ -19,6 +19,9 @@ impl TriePreload {
         let thread = std::thread::Builder::new()
             .name("trie-preload".to_owned())
             .spawn(move || {
+                tenrai_traidag::read_purpose::set_thread_read_purpose(
+                    tenrai_traidag::read_purpose::ReadPurpose::Preload,
+                );
                 tenrai_platform::step_back_this_thread();
                 tenrai_platform::yield_disk_this_thread();
                 let started = Instant::now();

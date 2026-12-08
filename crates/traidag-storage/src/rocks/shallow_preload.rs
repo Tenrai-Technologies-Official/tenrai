@@ -9,8 +9,9 @@ use tenrai_traidag::patricia::{KEY_BYTES, NodeReader, PatriciaConfig, node_depth
 
 /// Nodes one read asks the store for at once.
 const BATCH: usize = 512;
-/// Readers at once, so a disk that serves several requests in parallel gets them.
-const READERS: usize = 8;
+/// Readers at once: enough for a disk that serves several requests in parallel, few enough
+/// that the reads of the node's own work keep a short queue while the preload runs.
+const READERS: usize = 4;
 /// Subtrees handed out to the readers, from this many on the way down.
 const SUBTREES: usize = 256;
 /// Leave space for state reads during preload to avoid evicting the shallow cache.
@@ -54,6 +55,9 @@ impl TraiDagStore {
             std::thread::scope(|scope| {
                 for _ in 0..READERS {
                     scope.spawn(|| {
+                        tenrai_traidag::read_purpose::set_thread_read_purpose(
+                            tenrai_traidag::read_purpose::ReadPurpose::Preload,
+                        );
                         // The node's own work goes first.
                         tenrai_platform::step_back_this_thread();
                         tenrai_platform::yield_disk_this_thread();
@@ -111,7 +115,11 @@ impl TraiDagStore {
     ) -> Option<Pending> {
         if stop.load(Ordering::Acquire)
             || self.walks_stopped()
-            || !self.shallow_room_for(batch.len())
+            || !self.nodes().shallow_room_for(
+                batch.iter().map(|(_, id)| id),
+                NODE_COST,
+                FILL_PERCENT,
+            )
         {
             return None;
         }
@@ -132,12 +140,6 @@ impl TraiDagStore {
             }
         }
         Some(below)
-    }
-
-    fn shallow_room_for(&self, nodes: usize) -> bool {
-        self.nodes().shallow_fill().is_some_and(|(held, limit)| {
-            held.saturating_add(nodes.saturating_mul(NODE_COST)) <= limit / 100 * FILL_PERCENT
-        })
     }
 }
 

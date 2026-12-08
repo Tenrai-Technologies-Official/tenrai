@@ -1,9 +1,26 @@
 use super::*;
 
-/// Keys past this many are looked up in parts on several threads: a cut at the output limit
-/// writes over a hundred thousand state nodes and releases as many, and one thread spends a
-/// second or more on their lookups.
-const KEYS_PER_LOOKUP_THREAD: usize = 8_192;
+/// Keys past this many are looked up in parts on several threads. A lookup of a stored node waits
+/// for the device, one read after another on its thread; a cut of a few thousand nodes on a slow
+/// disk spends seconds on one thread, and the parts let those reads overlap.
+const KEYS_PER_LOOKUP_THREAD: usize = 1_024;
+
+/// State nodes of a cut not written again because the store held them byte for byte.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::rocks) struct HeldNodes {
+    pub(in crate::rocks) nodes: usize,
+    pub(in crate::rocks) bytes: usize,
+}
+
+/// What a column holds under the key of a record about to be written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::rocks) enum Stored {
+    Absent,
+    /// The record's own bytes.
+    Same,
+    /// Other bytes, which an immutable record must never overwrite.
+    Other,
+}
 /// The threads one batch of lookups takes at most.
 pub(in crate::rocks) const LOOKUP_THREADS: usize = 8;
 
@@ -23,12 +40,16 @@ pub(in crate::rocks) fn looked_up_in_parts<T: Sync, A: Send>(
     }
     let size = items.len().div_ceil(parts);
     let look_up = &look_up;
+    let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         let workers = items
             .chunks(size)
             .map(|part| {
                 std::thread::Builder::new()
-                    .spawn_scoped(scope, move || look_up(part))
+                    .spawn_scoped(scope, move || {
+                        tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
+                        look_up(part)
+                    })
                     .map_err(|_| part)
             })
             .collect::<Vec<_>>();
@@ -58,9 +79,12 @@ pub(in crate::rocks) fn side_by_side<A, B: Send>(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     };
+    let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
-        let spawned =
-            std::thread::Builder::new().spawn_scoped(scope, || take().map(|second| second()));
+        let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
+            tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
+            take().map(|second| second())
+        });
         let first = first();
         let second = match spawned {
             Ok(handle) => handle
@@ -105,27 +129,92 @@ impl TraiDagStore {
         records: &[StateWrite],
         threads: usize,
     ) -> Result<bool, StoreError> {
-        let clashing =
-            looked_up_in_parts(records, threads, |part| self.records_clashing(column, part))?;
-        Ok(clashing.contains(&true))
+        Ok(self
+            .state_records_stored(column, records, threads)?
+            .contains(&Stored::Other))
     }
 
-    fn records_clashing(
+    /// What the column holds under each record's key, looked up in parts on up to `threads`
+    /// threads, in the order of the records.
+    pub(in crate::rocks) fn state_records_stored(
         &self,
         column: &'static str,
         records: &[StateWrite],
-    ) -> Result<Vec<bool>, StoreError> {
+        threads: usize,
+    ) -> Result<Vec<Stored>, StoreError> {
+        #[cfg(feature = "measurement")]
+        let (started, check) = (
+            std::time::Instant::now(),
+            std::sync::Mutex::new(self.clash_check_view(column, records)),
+        );
+        let stored = looked_up_in_parts(records, threads, |part| {
+            #[cfg(feature = "measurement")]
+            let probe = super::clash_probe::Probe::start();
+            let stored = self.records_stored(column, part)?;
+            #[cfg(feature = "measurement")]
+            {
+                // The part is counted before the shared tally is locked, so threads only
+                // wait for one another to append.
+                let found_cached = (column == schema::CF_STATE_NODE).then(|| {
+                    self.nodes().held_count(
+                        part.iter()
+                            .zip(&stored)
+                            .filter(|(_, stored)| **stored != Stored::Absent)
+                            .map(|(record, _)| record.key()),
+                    )
+                });
+                let measured = probe.finish(part.len(), &stored, found_cached);
+                check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .add(measured);
+            }
+            Ok(stored)
+        })?;
+        #[cfg(feature = "measurement")]
+        check
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .log(column, started.elapsed());
+        Ok(stored)
+    }
+
+    /// The node cache's view of the checked keys before the lookups: held now, counted exactly,
+    /// and a hint of how many it may have taken in once.
+    #[cfg(feature = "measurement")]
+    fn clash_check_view(
+        &self,
+        column: &'static str,
+        records: &[StateWrite],
+    ) -> super::clash_probe::Check {
+        if column != schema::CF_STATE_NODE {
+            return super::clash_probe::Check::default();
+        }
+        let (held, seen_hint) = self
+            .nodes()
+            .held_and_seen(records.iter().map(StateWrite::key));
+        super::clash_probe::Check::new(Some(held), seen_hint)
+    }
+
+    /// What the column holds under the key of each record.
+    fn records_stored(
+        &self,
+        column: &'static str,
+        records: &[StateWrite],
+    ) -> Result<Vec<Stored>, StoreError> {
         let keys = records
             .iter()
             .map(|record| record.key().0)
             .collect::<Vec<_>>();
         let key_refs = keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>();
-        let found = self.get_values(column, &key_refs)?;
+        let values = self.get_values(column, &key_refs)?;
         Ok(records
             .iter()
-            .zip(found)
-            .map(|(record, existing)| {
-                existing.is_some_and(|existing| existing.as_slice() != record.value())
+            .zip(values)
+            .map(|(record, existing)| match existing {
+                None => Stored::Absent,
+                Some(existing) if existing.as_slice() == record.value() => Stored::Same,
+                Some(_) => Stored::Other,
             })
             .collect())
     }
@@ -170,27 +259,39 @@ impl TraiDagStore {
         Ok(Some(frames))
     }
 
+    /// Stages the state nodes of a cut, except those `held` marks as stored byte for byte.
     pub(in crate::rocks) fn stage_state_nodes(
         &self,
         batch: &mut WriteBatch,
         records: &[StateWrite],
         frames: Option<&[Vec<u8>]>,
-    ) -> Result<(), StoreError> {
+        held: Option<&[bool]>,
+    ) -> Result<HeldNodes, StoreError> {
         let column = self.cf(schema::CF_STATE_NODE)?;
+        let held = held.filter(|held| held.len() == records.len());
+        let mut skipped = HeldNodes::default();
+        let mut stage = |index: usize, record: &StateWrite, bytes: &[u8]| {
+            if held.is_some_and(|held| held[index]) {
+                skipped.nodes += 1;
+                skipped.bytes += record.value().len();
+            } else {
+                batch.put_cf(&column, record.key().as_bytes(), bytes);
+            }
+        };
         match (frames, self.masked_values.is_some()) {
             (Some(frames), true) if frames.len() == records.len() => {
-                for (record, frame) in records.iter().zip(frames) {
-                    batch.put_cf(&column, record.key().as_bytes(), frame);
+                for (index, (record, frame)) in records.iter().zip(frames).enumerate() {
+                    stage(index, record, frame);
                 }
             }
             (None, false) => {
-                for record in records {
-                    batch.put_cf(&column, record.key().as_bytes(), record.value());
+                for (index, record) in records.iter().enumerate() {
+                    stage(index, record, record.value());
                 }
             }
             _ => return Err(StoreError::LocalMaskedValue),
         }
-        Ok(())
+        Ok(skipped)
     }
 
     fn frame_state_node(

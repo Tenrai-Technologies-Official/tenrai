@@ -1,16 +1,19 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
+/// Resident memory the kernel counts for the process; reading it walks no pages.
 #[derive(Default)]
 pub(crate) struct ProcessMemory {
     pub(crate) rss_bytes: Option<u64>,
     pub(crate) anonymous_rss_bytes: Option<u64>,
-    pub(crate) anonymous_huge_pages_bytes: Option<u64>,
-    pub(crate) glibc: Option<GlibcMemory>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GlibcMemory {
     pub(crate) arena_used_bytes: u64,
     pub(crate) mapped_bytes: u64,
@@ -19,18 +22,35 @@ pub(crate) struct GlibcMemory {
 }
 
 pub(crate) fn sample() -> ProcessMemory {
-    ProcessMemory {
-        glibc: sample_glibc(),
-        ..sample_resident_memory()
-    }
+    std::fs::read_to_string("/proc/self/status")
+        .map(|status| parse_status(&status))
+        .unwrap_or_default()
 }
 
-/// How often the kept heap is checked.
+/// Anonymous huge pages, from `smaps_rollup`. The kernel walks every mapping for it while holding
+/// the process's memory map lock, so this is for rare samples only.
+pub(crate) fn sample_huge_pages() -> Option<u64> {
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    kib_field(&rollup, "AnonHugePages:")
+}
+
+/// The allocator accounting of the last trim decision and when it was taken.
+pub(crate) fn last_heap() -> Option<(Instant, GlibcMemory)> {
+    *LAST_HEAP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How often the anonymous RSS is checked.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const TRIM_EVERY: Duration = Duration::from_secs(60);
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Even without growth, the kept heap is looked at this often: memory freed after a burst
+/// stays resident without making the RSS grow.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+const LOOK_AT_LEAST_EVERY: Duration = Duration::from_secs(30 * 60);
 
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+static LAST_HEAP: Mutex<Option<(Instant, GlibcMemory)>> = Mutex::new(None);
 
 /// Trims so far and the time they took.
 pub(crate) fn trims() -> (u64, Duration) {
@@ -45,6 +65,14 @@ fn needs_trim(kept_free_bytes: u64, above: u64) -> bool {
     kept_free_bytes > above
 }
 
+/// Whether to read glibc's accounting now. It locks every arena while it walks their free
+/// chunks, which takes seconds on a large, fragmented heap, so it waits for the RSS to grow by
+/// the threshold or for the periodic look.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn time_to_look(anonymous_rss: u64, baseline: u64, above: u64, since_look: Duration) -> bool {
+    anonymous_rss.saturating_sub(baseline) > above || since_look >= LOOK_AT_LEAST_EVERY
+}
+
 /// Freed heap that still holds resident pages. glibc keeps counting a trimmed chunk as free, so its
 /// own free count stays high after a trim and cannot tell whether trimming again would help.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -52,12 +80,16 @@ fn resident_free(anonymous_rss_bytes: u64, allocated_bytes: u64) -> u64 {
     anonymous_rss_bytes.saturating_sub(allocated_bytes)
 }
 
-/// `RssAnon` from /proc/self/status, which is cheap to read, unlike smaps_rollup.
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn parse_anonymous_rss(status: &str) -> Option<u64> {
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"))?;
+fn parse_status(status: &str) -> ProcessMemory {
+    ProcessMemory {
+        rss_bytes: kib_field(status, "VmRSS:"),
+        anonymous_rss_bytes: kib_field(status, "RssAnon:"),
+    }
+}
+
+/// A `kB` field of a /proc file in bytes.
+fn kib_field(text: &str, name: &str) -> Option<u64> {
+    let value = text.lines().find_map(|line| line.strip_prefix(name))?;
     value
         .trim()
         .strip_suffix("kB")?
@@ -67,12 +99,21 @@ fn parse_anonymous_rss(status: &str) -> Option<u64> {
         .checked_mul(1024)
 }
 
-/// Limit glibc arenas before starting worker threads.
+/// Limit glibc arenas before starting worker threads, and keep freed memory in them.
+///
+/// glibc otherwise hands memory back to the kernel on ordinary frees: every large block it
+/// maps alone and every shrinking arena top costs an munmap or madvise, and the TLB flush
+/// that follows interrupts every CPU the node runs on. On a virtual machine those flushes
+/// take milliseconds and often happen while a lock is held. Fixed thresholds keep blocks up
+/// to 32 MiB in the arenas and their tops resident; the heap trim returns memory when asked.
 pub(crate) fn bound_heap_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    glibc::set_arena_max(arena_max(
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
-    ));
+    {
+        glibc::set_arena_max(arena_max(
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        ));
+        glibc::keep_freed_memory();
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -80,7 +121,7 @@ fn arena_max(cores: usize) -> i32 {
     i32::try_from(cores.saturating_mul(2).clamp(8, 64)).unwrap_or(64)
 }
 
-/// Return unused heap pages once the estimated resident free heap reaches the threshold.
+/// Return unused heap pages once the estimated resident free heap passes the threshold.
 pub(crate) fn start_trimming(above: Option<u64>) {
     let Some(above) = above else {
         return;
@@ -92,22 +133,31 @@ pub(crate) fn start_trimming(above: Option<u64>) {
         let started = std::thread::Builder::new()
             .name("heap-trim".into())
             .spawn(move || {
-                let anonymous_rss = || {
-                    std::fs::read_to_string("/proc/self/status")
-                        .ok()
-                        .and_then(|status| parse_anonymous_rss(&status))
-                };
+                let anonymous_rss = || sample().anonymous_rss_bytes;
+                let mut baseline = None;
+                let mut looked = Instant::now();
                 loop {
-                    std::thread::sleep(TRIM_EVERY);
-                    let (Some(rss), Some(heap)) = (anonymous_rss(), sample_glibc()) else {
+                    std::thread::sleep(CHECK_EVERY);
+                    let Some(rss) = anonymous_rss() else {
                         return;
                     };
+                    let base = *baseline.get_or_insert(rss);
+                    if !time_to_look(rss, base, above, looked.elapsed()) {
+                        continue;
+                    }
+                    looked = Instant::now();
+                    let Some(heap) = glibc::sample() else {
+                        return;
+                    };
+                    *LAST_HEAP.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((looked, heap));
                     // Anonymous RSS also includes memory outside the allocator.
                     let kept = resident_free(rss, heap.allocated_bytes).min(heap.arena_free_bytes);
                     if !needs_trim(kept, above) {
+                        baseline = Some(rss);
                         continue;
                     }
-                    let began = std::time::Instant::now();
+                    let began = Instant::now();
                     if !glibc::trim() {
                         return;
                     }
@@ -117,10 +167,12 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                         u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
                         Ordering::Relaxed,
                     );
+                    let rss_after = anonymous_rss().unwrap_or(rss);
+                    baseline = Some(rss_after);
                     tracing::debug!(
                         kept,
                         rss_before = rss,
-                        rss_after = anonymous_rss().unwrap_or(0),
+                        rss_after,
                         millis = took.as_millis(),
                         "free heap given back to the system"
                     );
@@ -130,45 +182,6 @@ pub(crate) fn start_trimming(above: Option<u64>) {
             tracing::warn!(%error, "the heap is not trimmed");
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn sample_resident_memory() -> ProcessMemory {
-    std::fs::read_to_string("/proc/self/smaps_rollup")
-        .map(|text| parse_rollup(&text))
-        .unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sample_resident_memory() -> ProcessMemory {
-    ProcessMemory::default()
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn parse_rollup(text: &str) -> ProcessMemory {
-    let mut memory = ProcessMemory::default();
-    for (name, value) in text.lines().filter_map(|line| line.split_once(':')) {
-        let output = match name {
-            "Rss" => &mut memory.rss_bytes,
-            "Anonymous" => &mut memory.anonymous_rss_bytes,
-            "AnonHugePages" => &mut memory.anonymous_huge_pages_bytes,
-            _ => continue,
-        };
-        *output = value
-            .trim()
-            .strip_suffix("kB")
-            .and_then(|amount| amount.trim().parse::<u64>().ok())
-            .and_then(|kib| kib.checked_mul(1024));
-    }
-    memory
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-use glibc::sample as sample_glibc;
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn sample_glibc() -> Option<GlibcMemory> {
-    None
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -217,8 +230,16 @@ mod glibc {
 
     /// glibc's `M_ARENA_MAX`.
     const ARENA_MAX: i32 = -8;
+    /// glibc's `M_TRIM_THRESHOLD`.
+    const TRIM_THRESHOLD: i32 = -1;
+    /// glibc's `M_MMAP_THRESHOLD`.
+    const MMAP_THRESHOLD: i32 = -3;
+    /// Largest block an arena keeps; glibc's own ceiling for 64-bit systems.
+    const KEPT_BLOCK_BYTES: i32 = 32 * 1024 * 1024;
+    /// Free memory an arena top may hold before glibc trims it on its own.
+    const KEPT_TOP_BYTES: i32 = 1024 * 1024 * 1024;
 
-    pub(super) fn set_arena_max(arenas: i32) {
+    fn set_option(option: i32, value: i32) {
         // SAFETY: null is RTLD_DEFAULT and the name is NUL terminated.
         let symbol = unsafe { dlsym(ptr::null_mut(), c"mallopt".as_ptr()) };
         if symbol.is_null() {
@@ -227,7 +248,17 @@ mod glibc {
         // SAFETY: the resolved glibc function has the signature above.
         let set = unsafe { mem::transmute::<*mut c_void, SetOption>(symbol) };
         // SAFETY: an option of the allocator, set before the node starts its threads.
-        unsafe { set(ARENA_MAX, arenas) };
+        unsafe { set(option, value) };
+    }
+
+    pub(super) fn set_arena_max(arenas: i32) {
+        set_option(ARENA_MAX, arenas);
+    }
+
+    /// Fixed thresholds also end glibc's own raising of them after large frees.
+    pub(super) fn keep_freed_memory() {
+        set_option(MMAP_THRESHOLD, KEPT_BLOCK_BYTES);
+        set_option(TRIM_THRESHOLD, KEPT_TOP_BYTES);
     }
 
     fn resolve_malloc_trim() -> Option<TrimHeap> {

@@ -83,6 +83,8 @@ pub struct LockPage<T> {
 
 #[derive(Debug, Error)]
 pub enum LockIndexError {
+    #[error("the address index is turned off on this node")]
+    Disabled,
     #[error("the requested history range or its continuation is invalid")]
     InvalidRange,
     #[error("the address index has not reached the requested range")]
@@ -400,6 +402,7 @@ impl TraiDagStore {
         &self,
         lock: SpendLock,
     ) -> Result<(Option<LockIndexHead>, LockBalance), LockIndexError> {
+        self.require_address_index()?;
         let snapshot = self.db.snapshot();
         let meta = self.cf(schema::CF_INDEX_META)?;
         let head = snapshot
@@ -421,6 +424,7 @@ impl TraiDagStore {
         after: Option<OutPoint>,
         limit: usize,
     ) -> Result<LockPage<UtxoRecord>, LockIndexError> {
+        self.require_address_index()?;
         if limit == 0 || limit > MAX_LOCK_INDEX_PAGE {
             return Err(LockIndexError::PageLimit);
         }
@@ -456,6 +460,7 @@ impl TraiDagStore {
     /// Every output the cut at `height` created or spent, or `None` when the index does not
     /// hold that cut in full.
     pub fn lock_changes_at(&self, height: u64) -> Result<Option<Vec<LockEvent>>, LockIndexError> {
+        self.require_address_index()?;
         let snapshot = self.db.snapshot();
         let meta = self.cf(schema::CF_INDEX_META)?;
         let Some(head) = snapshot
@@ -499,6 +504,7 @@ impl TraiDagStore {
     /// The first cut the index holds in full; what an address did before it is gone from here or
     /// never came here. `None` until the index holds anything.
     pub fn lock_changes_from(&self) -> Result<Option<u64>, LockIndexError> {
+        self.require_address_index()?;
         self.db
             .get_cf(&self.cf(schema::CF_INDEX_META)?, CHANGES_FROM_KEY)?
             .map(|bytes| decode_height(&bytes))
@@ -512,6 +518,7 @@ impl TraiDagStore {
         before: Option<LockEventCursor>,
         limit: usize,
     ) -> Result<LockPage<LockEvent>, LockIndexError> {
+        self.require_address_index()?;
         if limit == 0 || limit > MAX_LOCK_INDEX_PAGE {
             return Err(LockIndexError::PageLimit);
         }

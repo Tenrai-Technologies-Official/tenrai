@@ -101,8 +101,18 @@ pub struct TraiDagStore {
     pub(super) package_anchors_read: Arc<AtomicU64>,
     /// Cut checks and installs that wait for or hold the install lock.
     pub(super) cuts_in_store: Arc<AtomicUsize>,
+    /// Work on a cut whose reads the node waits for, from running it ahead to its install.
+    pub(super) cut_reads: Arc<AtomicUsize>,
+    /// The turns long walks of a view take to read while a cut reads.
+    pub(super) walk_turns: Arc<super::cut_reads::WalkTurns>,
+    /// Whether the node keeps the address index; reads of it are refused while it does not.
+    pub(super) address_index: Arc<AtomicBool>,
+    /// The last installed cuts, held for the address index.
+    pub(super) index_hold: Arc<index_hold::IndexHold>,
     /// Set once the node stops, so a walk of a whole state ends instead of holding the stop up.
     pub(super) stopping: Arc<AtomicBool>,
+    /// The registration queue last decoded and checked, with the stored bytes it came from.
+    pub(super) checked_queue: Arc<Mutex<Option<Arc<finalized_state::CheckedQueue>>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) package_view_hook: Arc<Mutex<Option<PackageViewHook>>>,
 }
@@ -328,7 +338,12 @@ impl TraiDagStore {
             private_from: None,
             package_anchors_read: Arc::default(),
             cuts_in_store: Arc::default(),
+            cut_reads: Arc::default(),
+            walk_turns: Arc::default(),
+            address_index: Arc::new(AtomicBool::new(true)),
+            index_hold: Arc::default(),
             stopping: Arc::default(),
+            checked_queue: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             package_view_hook: Arc::default(),
         }

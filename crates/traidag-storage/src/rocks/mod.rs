@@ -59,6 +59,12 @@ pub use path_measurement::{
     MeasuredCut, MeasuredCutSteps, MeasuredExpiry, MeasuredStep, PathMeasurementError,
 };
 mod caches;
+mod cut_reads;
+pub use cut_reads::CutReading;
+mod index_hold;
+pub use index_hold::{CutSpenders, HeldStateNodes};
+#[cfg(feature = "measurement")]
+mod clash_probe;
 mod node_cache;
 pub use caches::{StoreCaches, StoreCachesError, configure_store_caches};
 mod shallow_preload;

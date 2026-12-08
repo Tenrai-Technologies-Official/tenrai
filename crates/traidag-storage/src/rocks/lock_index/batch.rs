@@ -10,6 +10,7 @@ impl TraiDagStore {
         &self,
         locks: &[SpendLock],
     ) -> Result<(Option<LockIndexHead>, Vec<LockBalance>), LockIndexError> {
+        self.require_address_index()?;
         check_batch(locks)?;
         self.lock_balances_at(&self.db.snapshot(), locks)
     }
@@ -20,6 +21,7 @@ impl TraiDagStore {
         locks: &[SpendLock],
         limit: usize,
     ) -> Result<(Option<LockIndexHead>, Vec<LockPage<UtxoRecord>>), LockIndexError> {
+        self.require_address_index()?;
         check_batch(locks)?;
         if limit == 0 || limit > MAX_LOCK_INDEX_PAGE {
             return Err(LockIndexError::PageLimit);

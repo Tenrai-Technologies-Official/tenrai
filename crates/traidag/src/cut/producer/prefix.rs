@@ -190,6 +190,8 @@ where
     let execution_set = ExecutionSet::from_entries(&prefix.entries)?;
     let work = input.work;
     let execution_epoch = profile.epoch_rules().epoch_at_finalized_height(height);
+    let preparing =
+        crate::read_purpose::enter_read_purpose(crate::read_purpose::ReadPurpose::PrefixPrepare);
     let execution = match work.evidence {
         Some(evidence) => PreparedTransparentExecution::prepare_with_evidence(
             rules,
@@ -217,6 +219,7 @@ where
             input.workers,
         )?,
     };
+    drop(preparing);
     clock.lap(|timings| &mut timings.prepare);
     if let Some(before_execute) = input.before_execute {
         before_execute();

@@ -92,6 +92,9 @@ pub struct PublicApi {
     pub browser_access: BrowserAccess,
     /// The overview page at `/` with the node's routes and limits.
     pub landing_page: bool,
+    /// The index of outputs and history by address. Without it every address route answers that
+    /// it is off, and no cut is held or read for it.
+    pub address_index: bool,
 }
 
 impl Default for PublicApi {
@@ -99,6 +102,7 @@ impl Default for PublicApi {
         Self {
             browser_access: BrowserAccess::default(),
             landing_page: true,
+            address_index: true,
         }
     }
 }
@@ -203,6 +207,11 @@ pub async fn serve_with_mining_control_limits_and_public_api(
                 .worker_threads(limits.worker_threads)
                 .max_blocking_threads(limits.blocking_threads)
                 .thread_name("tenrai-api")
+                .on_thread_start(|| {
+                    tenrai_traidag::read_purpose::set_thread_read_purpose(
+                        tenrai_traidag::read_purpose::ReadPurpose::Api,
+                    );
+                })
                 .enable_all()
                 .build()
                 .and_then(|runtime| {
@@ -211,7 +220,9 @@ pub async fn serve_with_mining_control_limits_and_public_api(
                         tokio::spawn(feed_task::run(node.clone(), Arc::clone(&feed)));
                         tokio::spawn(submissions::watch_mining_candidates(node.clone()));
                         let _nullifier_keys = private_nullifier_keys::Worker::start(node.clone());
-                        tokio::spawn(indexer::run(node, feed));
+                        if !feed.address_index_is_off() {
+                            tokio::spawn(indexer::run(node, feed));
+                        }
                         tokio::select! {
                             result = listener::serve(
                                 listener,
@@ -275,7 +286,9 @@ pub(crate) async fn serve_public_until(
         build_with_mining_control(node.clone(), signer, limits, PublicApi::default())?;
     tokio::spawn(feed_task::run(node.clone(), Arc::clone(&feed)));
     let _nullifier_keys = private_nullifier_keys::Worker::start(node.clone());
-    tokio::spawn(indexer::run(node, feed));
+    if !feed.address_index_is_off() {
+        tokio::spawn(indexer::run(node, feed));
+    }
     tokio::select! {
         result = listener::serve(
             listener,
@@ -305,6 +318,10 @@ fn build_with_mining_control(
 ) -> Result<(Router, Router, Arc<Feed>), std::io::Error> {
     let identity = NodeIdentityHex::from_bytes(*signer.identity()).to_string();
     let (state, signing, feed) = build_state(node, signer, limits)?;
+    state.chain.store().set_address_index(public.address_index);
+    if !public.address_index {
+        feed.turn_address_index_off();
+    }
     let landing = public.landing_page.then(|| {
         LandingPage::new(&landing::Facts {
             identity: &identity,

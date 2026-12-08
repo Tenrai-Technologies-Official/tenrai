@@ -4,7 +4,7 @@ use libp2p::{
     swarm::{
         ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
         THandlerOutEvent, ToSwarm,
-        behaviour::{ConnectionClosed, ConnectionEstablished},
+        behaviour::{ConnectionClosed, ConnectionEstablished, ListenFailure},
     },
 };
 use std::{
@@ -12,11 +12,12 @@ use std::{
     task::{Context, Poll},
 };
 
-/// AutoNAT whose dial-backs count once the handshake succeeded. The limit of one connection per
-/// peer refuses the dial-back right after it, which plain AutoNAT reads as unreachable.
+/// Tracks authenticated dial-backs and clears AutoNAT state for refused connections.
 pub(crate) struct Reachability {
     autonat: autonat::Behaviour,
     handshakes: HashMap<ConnectionId, (PeerId, ConnectedPoint)>,
+    inbound: HashMap<ConnectionId, (PeerId, ConnectedPoint)>,
+    established: HashMap<PeerId, usize>,
 }
 
 impl Reachability {
@@ -24,7 +25,13 @@ impl Reachability {
         Self {
             autonat,
             handshakes: HashMap::new(),
+            inbound: HashMap::new(),
+            established: HashMap::new(),
         }
+    }
+
+    fn established_with(&self, peer: &PeerId) -> usize {
+        self.established.get(peer).copied().unwrap_or(0)
     }
 
     pub(crate) fn add_server(&mut self, peer: PeerId, address: Option<Multiaddr>) {
@@ -35,21 +42,33 @@ impl Reachability {
         let Some((peer_id, endpoint)) = self.handshakes.remove(&connection_id) else {
             return;
         };
+        let others = self.established_with(&peer_id);
         self.autonat
             .on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
                 peer_id,
                 connection_id,
                 endpoint: &endpoint,
                 failed_addresses: &[],
-                other_established: 1,
+                other_established: others,
             }));
+        self.closed_unopened(peer_id, connection_id, &endpoint);
+    }
+
+    /// AutoNAT took the connection into its books, but it never opened.
+    fn closed_unopened(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        endpoint: &ConnectedPoint,
+    ) {
+        let remaining_established = self.established_with(&peer_id);
         self.autonat
             .on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
                 peer_id,
                 connection_id,
-                endpoint: &endpoint,
+                endpoint,
                 cause: None,
-                remaining_established: 1,
+                remaining_established,
             }));
     }
 }
@@ -75,12 +94,23 @@ impl NetworkBehaviour for Reachability {
         local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.autonat.handle_established_inbound_connection(
+        let handler = self.autonat.handle_established_inbound_connection(
             connection_id,
             peer,
             local_addr,
             remote_addr,
-        )
+        )?;
+        self.inbound.insert(
+            connection_id,
+            (
+                peer,
+                ConnectedPoint::Listener {
+                    local_addr: local_addr.clone(),
+                    send_back_addr: remote_addr.clone(),
+                },
+            ),
+        );
+        Ok(handler)
     }
 
     fn handle_pending_outbound_connection(
@@ -131,12 +161,30 @@ impl NetworkBehaviour for Reachability {
         match event {
             FromSwarm::ConnectionEstablished(established) => {
                 self.handshakes.remove(&established.connection_id);
+                self.inbound.remove(&established.connection_id);
+                self.established
+                    .insert(established.peer_id, established.other_established + 1);
+                self.autonat.on_swarm_event(event);
+            }
+            FromSwarm::ConnectionClosed(closed) => {
+                if closed.remaining_established == 0 {
+                    self.established.remove(&closed.peer_id);
+                } else {
+                    self.established
+                        .insert(closed.peer_id, closed.remaining_established);
+                }
                 self.autonat.on_swarm_event(event);
             }
             FromSwarm::DialFailure(failure)
                 if self.handshakes.contains_key(&failure.connection_id) =>
             {
                 self.reached(failure.connection_id);
+            }
+            FromSwarm::ListenFailure(ListenFailure { connection_id, .. }) => {
+                self.autonat.on_swarm_event(event);
+                if let Some((peer_id, endpoint)) = self.inbound.remove(&connection_id) {
+                    self.closed_unopened(peer_id, connection_id, &endpoint);
+                }
             }
             event => self.autonat.on_swarm_event(event),
         }

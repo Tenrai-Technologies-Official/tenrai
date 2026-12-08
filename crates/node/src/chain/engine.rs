@@ -223,6 +223,8 @@ struct RawWorkAuthorizationSnapshot {
     locator: FinalizedStateLocator,
     evidence_state: tenrai_traidag::ResolvedFinalizedState,
     evaluation_height: u64,
+    payments: super::payment_checks::PaymentChecks,
+    warm_ahead: warm_ahead::WarmRequests,
 }
 
 #[derive(Clone, Copy)]
@@ -356,6 +358,8 @@ pub struct PreparedCut {
     work_ids: Vec<Hash384>,
     transaction_ids: Vec<Hash384>,
     applied_inputs: BTreeSet<OutPoint>,
+    /// Who spent each input of an applied transaction, for the address index.
+    spenders: tenrai_traidag_storage::CutSpenders,
     availability_transactions: Vec<(Hash384, Vec<Hash384>)>,
     registered_transactions: Vec<(Hash384, Vec<Hash384>)>,
     execution_receipts: Vec<TransparentWorkReceipt>,
@@ -450,6 +454,50 @@ thread_local! {
     pub(crate) static PROPOSAL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Candidates whose replays tests hold, as if their reads hung, with how many tests hold each:
+/// tests that build the same candidate hold it at the same time.
+#[cfg(test)]
+static HELD_REPLAYS: std::sync::Mutex<std::collections::BTreeMap<Hash384, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(test)]
+static REPLAYS_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(test)]
+pub(crate) fn hold_replays_of(candidate: Hash384) {
+    *HELD_REPLAYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(candidate)
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn release_replays_of(candidate: Hash384) {
+    let mut held = HELD_REPLAYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(count) = held.get_mut(&candidate) {
+        *count -= 1;
+        if *count == 0 {
+            held.remove(&candidate);
+        }
+    }
+    drop(held);
+    REPLAYS_RELEASED.notify_all();
+}
+
+#[cfg(test)]
+fn wait_while_replays_held(candidate: Hash384) {
+    let mut held = HELD_REPLAYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while held.contains_key(&candidate) {
+        held = REPLAYS_RELEASED
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 #[path = "engine_development_handoff.rs"]
 mod development_handoff;
 #[path = "engine_snapshot_bridge.rs"]
@@ -461,6 +509,8 @@ pub(crate) mod availability_parts;
 pub(crate) mod prefix;
 #[path = "timed_reader.rs"]
 mod timed_reader;
+#[path = "warm_ahead.rs"]
+pub(super) mod warm_ahead;
 #[path = "warm_paths.rs"]
 pub(super) mod warm_paths;
 

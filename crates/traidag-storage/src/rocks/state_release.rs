@@ -10,6 +10,7 @@ use super::{
 };
 use rocksdb::{DB, Direction, IteratorMode, ReadOptions, ReadTier, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tenrai_primitives::Hash384;
 use tenrai_primitives::params::consensus::MAX_TRANSACTION_VALIDITY_CUTS;
@@ -116,6 +117,10 @@ pub(super) struct StateHistory {
     prechecked_ready: Condvar,
     /// The job that expires old releases between installs, if one runs.
     deferred: deferred::Deferred,
+    /// Committed batches that deleted state nodes, counted under the install lock right after
+    /// each commit. A check that found a node stored lets an install skip writing it again only
+    /// while this count stays as it was before the check read it.
+    node_deletions: AtomicU64,
 }
 
 struct PrecheckInput {
@@ -168,15 +173,52 @@ impl Drop for RunningPrecheck<'_> {
 pub(super) struct PrecheckedState {
     released: Option<Vec<Hash384>>,
     changes: Option<Vec<AnchorChange>>,
+    stored: Option<StoredNodes>,
 }
 
 impl PrecheckedState {
     pub(super) fn new(released: Option<Vec<Hash384>>, changes: Option<Vec<AnchorChange>>) -> Self {
-        Self { released, changes }
+        Self {
+            released,
+            changes,
+            stored: None,
+        }
+    }
+
+    /// What the check found stored under the keys of the new state nodes.
+    pub(super) fn with_stored(mut self, stored: StoredNodes) -> Self {
+        self.stored = Some(stored);
+        self
+    }
+
+    pub(super) fn take_stored(&mut self) -> Option<StoredNodes> {
+        self.stored.take()
     }
 
     pub(super) fn into_parts(self) -> (Option<Vec<Hash384>>, Option<Vec<AnchorChange>>) {
         (self.released, self.changes)
+    }
+}
+
+/// Which of a cut's new state nodes the store held byte for byte when a check read them, and
+/// how many node deletions had been committed when it began reading. The install still names
+/// every node for the release bookkeeping; only the physical write of a held node may go, and
+/// only while no deletion was committed since.
+#[derive(Clone, Debug)]
+pub(super) struct StoredNodes {
+    deletions: u64,
+    same: Arc<[bool]>,
+}
+
+impl StoredNodes {
+    pub(super) fn new(deletions: u64, same: Arc<[bool]>) -> Self {
+        Self { deletions, same }
+    }
+
+    /// Per node whether its write may be skipped, for `nodes` writes when `deletions` node
+    /// deletions are committed now; none when a deletion came in between or the writes differ.
+    pub(super) fn skippable(&self, deletions: u64, nodes: usize) -> Option<&[bool]> {
+        (self.deletions == deletions && self.same.len() == nodes).then_some(&self.same[..])
     }
 }
 
@@ -232,7 +274,19 @@ impl StateHistory {
             prechecked: Mutex::default(),
             prechecked_ready: Condvar::new(),
             deferred: deferred::Deferred::default(),
+            node_deletions: AtomicU64::new(0),
         }
+    }
+
+    /// Committed batches that deleted state nodes so far.
+    pub(super) fn node_deletions(&self) -> u64 {
+        self.node_deletions.load(Ordering::Acquire)
+    }
+
+    /// Counts a committed batch that deleted state nodes. Called under the install lock, after
+    /// the commit and before the lock is released.
+    pub(super) fn note_node_deletions(&self) {
+        self.node_deletions.fetch_add(1, Ordering::AcqRel);
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, HistoryBounds>, StateHistoryError> {
@@ -391,6 +445,11 @@ pub(crate) struct StateReleasePlan {
 }
 
 impl StateReleasePlan {
+    /// Whether this install deletes state nodes, as an expiry does.
+    pub(super) fn deletes_state_nodes(&self) -> bool {
+        !self.expired.is_empty()
+    }
+
     pub(super) fn deletes_nodes(&self) -> bool {
         !self.expired.is_empty() || !self.retired_values.is_empty() || !self.retired_rows.is_empty()
     }

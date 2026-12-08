@@ -10,6 +10,8 @@ use tokio::time::{MissedTickBehavior, interval};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const READERS_INTERVAL: Duration = Duration::from_secs(300);
+/// Huge pages come from a walk of every mapping under the process's memory map lock.
+const HUGE_PAGES_INTERVAL: Duration = Duration::from_secs(900);
 
 struct TableReaders {
     at: Instant,
@@ -20,6 +22,7 @@ pub(super) struct Sample {
     at: Instant,
     duration: Duration,
     process: ProcessMemory,
+    huge_pages: Option<(Instant, u64)>,
     storage: Option<StorageMemory>,
     readers: Option<Arc<TableReaders>>,
 }
@@ -29,23 +32,33 @@ pub(super) async fn collect(metrics: Weak<NodeMetrics>) {
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut readers: Option<Arc<TableReaders>> = None;
     let mut next_readers = None;
+    let mut huge_pages = None;
+    let mut next_huge_pages = None;
     loop {
         let tick = timer.tick().await;
         let Some(metrics) = metrics.upgrade() else {
             return;
         };
         let refresh_readers = next_readers.is_none_or(|next| tick >= next);
+        let refresh_huge_pages = next_huge_pages.is_none_or(|next| tick >= next);
         let chain = metrics.chain.clone();
-        let Ok((at, duration, process, storage)) = tokio::task::spawn_blocking(move || {
+        let Ok((at, duration, process, huge, storage)) = tokio::task::spawn_blocking(move || {
             let at = Instant::now();
             let process = process_memory::sample();
+            let huge = refresh_huge_pages
+                .then(process_memory::sample_huge_pages)
+                .flatten();
             let storage = chain.sample_memory(refresh_readers).ok();
-            (at, at.elapsed(), process, storage)
+            (at, at.elapsed(), process, huge, storage)
         })
         .await
         else {
             continue;
         };
+        if refresh_huge_pages {
+            next_huge_pages = Some(tick + HUGE_PAGES_INTERVAL);
+            huge_pages = huge.map(|bytes| (at, bytes));
+        }
         if refresh_readers && let Some(storage) = &storage {
             let columns: Vec<_> = storage
                 .columns
@@ -64,6 +77,7 @@ pub(super) async fn collect(metrics: Weak<NodeMetrics>) {
             at,
             duration,
             process,
+            huge_pages,
             storage,
             readers: readers.clone(),
         }));
@@ -119,18 +133,30 @@ impl Sample {
                 "Anonymous resident memory of the node process",
                 self.process.anonymous_rss_bytes,
             ),
-            (
-                "tenrai_node_process_anonymous_huge_pages_bytes",
-                "Resident anonymous transparent huge pages",
-                self.process.anonymous_huge_pages_bytes,
-            ),
         ] {
             if let Some(value) = value {
                 out.gauge(name, help, value);
             }
         }
-        if let Some(glibc) = &self.process.glibc {
+        if let Some((at, bytes)) = self.huge_pages {
             out.gauge(
+                "tenrai_node_process_anonymous_huge_pages_bytes",
+                "Resident anonymous transparent huge pages",
+                bytes,
+            )
+            .gauge(
+                "tenrai_node_process_huge_pages_sample_age_seconds",
+                "Seconds since the huge pages were sampled",
+                at.elapsed().as_secs_f64(),
+            );
+        }
+        if let Some((at, glibc)) = process_memory::last_heap() {
+            out.gauge(
+                "tenrai_node_glibc_sample_age_seconds",
+                "Seconds since the allocator accounting was read for a trim decision",
+                at.elapsed().as_secs_f64(),
+            )
+            .gauge(
                 "tenrai_node_glibc_allocated_bytes",
                 "Bytes glibc reports in use in arenas and direct mappings",
                 glibc.allocated_bytes,

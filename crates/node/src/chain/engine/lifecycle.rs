@@ -48,6 +48,8 @@ impl CutEngine {
             cut_pace: CutPace::default(),
             prefixes: Arc::default(),
             admission_contexts: super::super::transaction_admission::AdmissionContexts::default(),
+            payment_checks: super::super::payment_checks::PaymentChecks::default(),
+            warm_ahead: Arc::new(super::warm_ahead::WarmAhead::start()),
             stake_payout_cache: StakePayoutCache::default(),
             served,
             private: super::super::private_stage::PrivateStage::new(initial_head)?,

@@ -7,7 +7,8 @@ impl TraiDagStore {
         archive_checkpoint: Option<ArchiveVerificationCheckpoint>,
         release: &StateReleasePlan,
         frames: Option<&[Vec<u8>]>,
-    ) -> Result<WriteBatch, CertifiedCutInstallError> {
+        held: Option<&[bool]>,
+    ) -> Result<(WriteBatch, crate::rocks::reads::HeldNodes), CertifiedCutInstallError> {
         let cut_id = prepared.cut_id();
         let mut batch = WriteBatch::default();
         batch.put_cf(
@@ -169,7 +170,7 @@ impl TraiDagStore {
         );
         // Apply deletions first so new writes to the same keys survive.
         self.stage_state_release(&mut batch, release)?;
-        self.stage_state_nodes(&mut batch, prepared.state_nodes, frames)?;
+        let held = self.stage_state_nodes(&mut batch, prepared.state_nodes, frames, held)?;
         let height = prepared.height();
         for record in prepared.request.state_values() {
             self.put_value(
@@ -221,7 +222,7 @@ impl TraiDagStore {
             prepared.request.application(),
         )?;
         append_install_records(self, &mut batch, &prepared.finalized_transactions)?;
-        Ok(batch)
+        Ok((batch, held))
     }
 
     pub(super) fn persist_finality_conflict(

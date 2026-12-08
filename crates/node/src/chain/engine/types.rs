@@ -241,6 +241,10 @@ pub struct CutEngine {
     pub(super) cut_pace: CutPace,
     pub(super) prefixes: Arc<prefix::PrefixCache>,
     pub(super) admission_contexts: super::super::transaction_admission::AdmissionContexts,
+    /// Payments that passed their check, shared by the pool and block admission.
+    pub(super) payment_checks: super::super::payment_checks::PaymentChecks,
+    /// Loads the paths of waiting transactions before their cut prefix needs them.
+    pub(super) warm_ahead: Arc<super::warm_ahead::WarmAhead>,
     pub(in crate::chain) stake_payout_cache: StakePayoutCache,
     /// Index of pooled objects peers can read without the engine lock.
     pub(super) served: Arc<super::super::served::ServedIndex>,

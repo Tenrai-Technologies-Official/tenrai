@@ -226,7 +226,7 @@ pub(crate) fn mine_body(node: &mut CutEngine, registration_height: u64, body: Wo
 }
 
 /// Mines `body` and hands it to the engine the way a miner's block arrives.
-fn mine_live(node: &mut CutEngine, body: WorkBody) -> Hash384 {
+pub(crate) fn mine_live(node: &mut CutEngine, body: WorkBody) -> Hash384 {
     let anchor = node.work_anchor().expect("a cut must be installed first");
     let registration_height = anchor.finalized_height() + 1;
     let rules = node

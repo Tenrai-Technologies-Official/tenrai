@@ -43,6 +43,20 @@ impl TraiDagStore {
         self.db.property_value(name).ok().flatten()
     }
 
+    /// The RocksDB tickers, as `rocksdb.block.cache.data.miss COUNT : 12` in the statistics
+    /// dump; none unless a measurement build turned statistics on.
+    pub fn rocks_tickers(&self) -> Vec<(String, u64)> {
+        let Some(dump) = self.rocks_property("rocksdb.options-statistics") else {
+            return Vec::new();
+        };
+        dump.lines()
+            .filter_map(|line| {
+                let (name, count) = line.split_once(" COUNT : ")?;
+                Some((name.trim().to_owned(), count.trim().parse().ok()?))
+            })
+            .collect()
+    }
+
     /// A RocksDB property of one column family, such as `rocksdb.cfstats`.
     pub fn rocks_column_property(&self, column: &str, name: &str) -> Option<String> {
         let handle = self.db.cf_handle(column)?;
@@ -54,6 +68,7 @@ impl TraiDagStore {
     pub fn forget_state_node(&self, id: tenrai_primitives::Hash384) -> Result<(), StoreError> {
         self.db
             .delete_cf(&self.cf(schema::CF_STATE_NODE)?, id.as_bytes())?;
+        self.state_history.note_node_deletions();
         self.nodes().forget(&[id]);
         Ok(())
     }
@@ -68,6 +83,12 @@ impl TraiDagStore {
             .db
             .get_pinned_cf(&self.cf(schema::CF_STATE_NODE)?, id.as_bytes())?
             .is_some())
+    }
+
+    /// Empties the node cache, so the next reads go to the tables as after a restart.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_node_cache_for_measurement(&self) {
+        self.nodes().clear();
     }
 
     /// Whether the node cache holds the state node `id`.

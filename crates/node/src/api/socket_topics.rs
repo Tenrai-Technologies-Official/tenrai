@@ -69,6 +69,9 @@ impl Subscriptions {
                 }
             }
             SocketTopic::Addresses => {
+                if state.feed.address_index_is_off() {
+                    return failure_frame(Some(request.id), state.feed.address_index_missing());
+                }
                 if state.feed.address_index_height().is_none() {
                     return failure_frame(
                         Some(request.id),

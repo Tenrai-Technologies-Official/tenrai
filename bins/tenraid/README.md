@@ -147,14 +147,16 @@ and include pool sizes when the engine lock is available.
 | `tenrai_node_cut_step_seconds{step}` | histogram | `lock_wait`, `copy`, `build`, `certify`, `prepare`, `install` for the development validator, `replay` and `install` for a following node |
 | `tenrai_node_proposal_graces_total{end}` | counter | A validator's proposal waits that went on for their grace while the height's availability was certified (`given`), and those that still ended without the proposal (`in_vain`); a proposer's own build time is in `tenrai_node_cut_step_seconds` |
 
-With the metrics listener enabled, the node samples memory once a minute and
-estimates RocksDB table-reader memory every five minutes. Scrapes reuse the
-latest samples. The sample age and collection duration are exposed in seconds.
+With the metrics listener enabled, the node samples memory once a minute,
+huge pages every 15 minutes and RocksDB table-reader memory every five minutes.
+Scrapes reuse the latest samples. The sample age and collection duration are
+exposed in seconds.
 
 | Metric | Meaning |
 | --- | --- |
-| `tenrai_node_process_rss_bytes`, `tenrai_node_process_anonymous_rss_bytes`, `tenrai_node_process_anonymous_huge_pages_bytes` | Linux resident memory from `smaps_rollup` |
-| `tenrai_node_glibc_allocated_bytes`, `tenrai_node_glibc_arena_used_bytes`, `tenrai_node_glibc_mapped_bytes`, `tenrai_node_glibc_arena_free_bytes` | Allocator accounting from `mallinfo2` where available |
+| `tenrai_node_process_rss_bytes`, `tenrai_node_process_anonymous_rss_bytes` | Linux resident memory from `/proc/self/status` |
+| `tenrai_node_process_anonymous_huge_pages_bytes`, `tenrai_node_process_huge_pages_sample_age_seconds` | Resident transparent huge pages from `smaps_rollup`, which the kernel builds by walking every mapping |
+| `tenrai_node_glibc_allocated_bytes`, `tenrai_node_glibc_arena_used_bytes`, `tenrai_node_glibc_mapped_bytes`, `tenrai_node_glibc_arena_free_bytes`, `tenrai_node_glibc_sample_age_seconds` | Allocator accounting from `mallinfo2`, read only for a trim decision |
 | `tenrai_node_heap_trims_total`, `tenrai_node_heap_trim_seconds_total` | Heap trims (`heap_trim_above_mib`, 1024 by default) and the time they took |
 | `tenrai_node_rocksdb_memtable_bytes{column_family}`, `tenrai_node_rocksdb_table_reader_bytes{column_family}` | Memtables and estimated table-reader memory per column family |
 | `tenrai_node_rocksdb_block_cache_bytes`, `tenrai_node_decoded_state_cache_bytes` | Shared block-cache usage and the size charged to the decoded state cache |

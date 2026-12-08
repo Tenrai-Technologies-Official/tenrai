@@ -47,6 +47,8 @@ const MAX_FUTURE_VIEW_DELTA: u64 = 2;
 /// Fixed local work budget; a distant progress signal never runs an unbounded schedule loop.
 const MAX_VIEW_JOIN_STEPS_PER_TURN: u64 = 32;
 const MAX_PREPARED_PROPOSALS: usize = FINALITY_VIEW_RETENTION as usize + 2;
+/// Failed proposal replays remembered per head, so a repeated delivery is not replayed again.
+const MAX_FAILED_CHECKS: usize = 64;
 const MAX_PENDING_OUTBOUND: usize = 128;
 const MAX_DEFERRED_MESSAGES: usize = 64;
 const MAX_DEFERRED_BYTES: usize = 8 * 1024 * 1024;
@@ -60,8 +62,10 @@ mod availability;
 mod catchup;
 mod handoff;
 mod installer;
+mod proposal_checks;
 mod recovery;
 mod service;
+mod watchdog;
 pub(crate) use service::PrefixWorker;
 pub use service::{
     AttachedFinalityService, FinalityConfig, attach_finality_service, spawn_finality_service,
@@ -112,6 +116,8 @@ pub enum FinalityError {
     MissingPreparedProposal,
     #[error("the bounded proposal cache is full")]
     ProposalCacheFull,
+    #[error("the proposed cut failed its replay on this head: {0}")]
+    ProposalReplayFailed(String),
     #[error("the bounded local finality outbox is full")]
     OutboundQueueFull,
     #[error("durable current-height finality traffic exceeds the replay window")]
@@ -308,6 +314,15 @@ pub(crate) struct FinalityActor {
     /// Optional worker for certified cut installs.
     installer: Option<installer::CutInstaller>,
     installing: Option<votes::Installing>,
+    /// Replays proposals beside the service; an actor without them, as tests drive one alone,
+    /// replays them itself.
+    proposal_checks: Option<proposal_checks::ProposalChecks>,
+    /// Proposals replaying on that thread now, by candidate and the head of the replay.
+    checking: BTreeSet<(Hash384, Hash384)>,
+    /// Set while a proposal waits deferred because no thread took its check.
+    checks_waiting: bool,
+    /// Replays that failed on that thread, by candidate and head, with the reason.
+    failed_checks: BTreeMap<(Hash384, Hash384), String>,
 }
 
 impl FinalityActor {
@@ -385,6 +400,10 @@ impl FinalityActor {
             prechecked_availability: Arc::default(),
             installer: None,
             installing: None,
+            proposal_checks: None,
+            checking: BTreeSet::new(),
+            checks_waiting: false,
+            failed_checks: BTreeMap::new(),
         })
     }
 
@@ -395,6 +414,21 @@ impl FinalityActor {
     ) {
         self.installer =
             installer::CutInstaller::start(Arc::clone(&self.engine), self.chain.clone(), done);
+    }
+
+    /// What the watchdog reads of the proposal check threads.
+    fn proposal_checks_health(&self) -> Option<Arc<proposal_checks::ChecksHealth>> {
+        self.proposal_checks
+            .as_ref()
+            .map(proposal_checks::ProposalChecks::health)
+    }
+
+    /// Start the proposal checks and send their results to `done`.
+    fn attach_proposal_checks(
+        &mut self,
+        done: tokio::sync::mpsc::UnboundedSender<proposal_checks::CheckedProposal>,
+    ) {
+        self.proposal_checks = Some(proposal_checks::ProposalChecks::start(done));
     }
 
     /// Double signatures seen since the last call.

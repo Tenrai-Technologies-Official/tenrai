@@ -1,25 +1,28 @@
 use super::*;
 
 #[test]
-fn proc_rollup_reports_rss_anonymous_memory_and_huge_pages_in_bytes() {
-    let memory = parse_rollup(
-        "55aee0b78000-7ffd2058f000 ---p 00000000 00:00 0 [rollup]\n\
-         Rss:              8192 kB\n\
-         Pss_Anon:          128 kB\n\
-         Anonymous:        4096 kB\n\
-         AnonHugePages:       0 kB\n",
+fn status_reports_rss_and_anonymous_memory_in_bytes() {
+    let memory = parse_status(
+        "Name:\ttenraid\nVmRSS:\t 5713500 kB\nRssAnon:\t 5669080 kB\nRssFile:\t   44420 kB\n",
     );
-    assert_eq!(memory.rss_bytes, Some(8192 * 1024));
-    assert_eq!(memory.anonymous_rss_bytes, Some(4096 * 1024));
-    assert_eq!(memory.anonymous_huge_pages_bytes, Some(0));
+    assert_eq!(memory.rss_bytes, Some(5_713_500 * 1024));
+    assert_eq!(memory.anonymous_rss_bytes, Some(5_669_080 * 1024));
 }
 
 #[test]
 fn absent_or_invalid_proc_fields_are_omitted() {
-    let memory = parse_rollup("Rss: 18446744073709551615 kB\nAnonymous: 2048 MB\n");
+    let memory = parse_status("VmRSS: 18446744073709551615 kB\nRssAnon: 2048 MB\n");
     assert_eq!(memory.rss_bytes, None);
     assert_eq!(memory.anonymous_rss_bytes, None);
-    assert_eq!(memory.anonymous_huge_pages_bytes, None);
+    assert_eq!(kib_field("Rss: 8 kB\n", "AnonHugePages:"), None);
+}
+
+#[test]
+fn huge_pages_come_from_the_rollup_in_bytes() {
+    let rollup = "55aee0b78000-7ffd2058f000 ---p 00000000 00:00 0 [rollup]\n\
+                  Rss:              8192 kB\n\
+                  AnonHugePages:    2048 kB\n";
+    assert_eq!(kib_field(rollup, "AnonHugePages:"), Some(2048 * 1024));
 }
 
 #[test]
@@ -31,23 +34,23 @@ fn only_more_kept_free_heap_than_the_setting_is_trimmed() {
 }
 
 #[test]
+fn the_allocator_is_read_after_growth_or_after_a_long_while() {
+    let gib = 1 << 30;
+    let minute = Duration::from_secs(60);
+    assert!(!time_to_look(5 * gib, 5 * gib, gib, minute));
+    assert!(!time_to_look(6 * gib, 5 * gib, gib, minute));
+    assert!(time_to_look(6 * gib + 1, 5 * gib, gib, minute));
+    // A shrinking RSS never counts as growth.
+    assert!(!time_to_look(4 * gib, 5 * gib, gib, minute));
+    assert!(time_to_look(5 * gib, 5 * gib, gib, LOOK_AT_LEAST_EVERY));
+}
+
+#[test]
 fn kept_heap_is_what_stays_resident_beyond_the_allocations() {
     let gib = 1 << 30;
     assert_eq!(resident_free(5 * gib, 3 * gib), 2 * gib);
     // Right after a trim the resident size can fall below glibc's own count.
     assert_eq!(resident_free(3 * gib, 4 * gib), 0);
-}
-
-#[test]
-fn anonymous_rss_comes_from_the_status_file_in_bytes() {
-    let status =
-        "Name:\ttenraid\nVmRSS:\t 5713500 kB\nRssAnon:\t 5669080 kB\nRssFile:\t   44420 kB\n";
-    assert_eq!(parse_anonymous_rss(status), Some(5_669_080 * 1024));
-    assert_eq!(parse_anonymous_rss("VmRSS:\t 1 kB\n"), None);
-    assert_eq!(
-        parse_anonymous_rss("RssAnon:\t 18446744073709551615 kB\n"),
-        None
-    );
 }
 
 #[test]
