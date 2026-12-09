@@ -148,6 +148,26 @@ async fn authentic_foreign_scope_wrong_row_digest_count_and_partial_address_head
 }
 
 #[tokio::test]
+async fn a_retained_cache_keeps_a_large_page_cache_that_a_reopen_restores() {
+    let f = Fixture::new();
+    let mut account = f.fresh(0);
+    f.attach(&mut account).await;
+    f.seed(&mut account).await;
+    assert_eq!(
+        account.holdings.page_cache_kib().unwrap(),
+        inventory::checkpoint::RETAINED_PAGE_CACHE_KIB
+    );
+    drop(account);
+    let mut reopened = f.fresh(0);
+    assert!(f.attach(&mut reopened).await);
+    assert_eq!(
+        reopened.holdings.page_cache_kib().unwrap(),
+        inventory::checkpoint::RETAINED_PAGE_CACHE_KIB
+    );
+    assert_eq!(reopened.holdings.len().unwrap(), 2);
+}
+
+#[tokio::test]
 async fn separate_accounts_have_distinct_stable_namespaces_and_exclusive_lifetime_owners() {
     let f = Fixture::new();
     let mut first = f.fresh(0);

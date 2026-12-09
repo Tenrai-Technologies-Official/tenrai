@@ -3,6 +3,8 @@ use super::*;
 use tenrai_primitives::Hash384;
 
 pub(in crate::account) const MAX_SEALED: usize = 8 * 1024 * 1024;
+// Keep index pages for large inventories in memory. SQLite allocates the cache on demand.
+pub(in crate::account) const RETAINED_PAGE_CACHE_KIB: i64 = 256 * 1024;
 const APPLICATION_ID: i64 = 0x54524343;
 const SCHEMA:&str = "CREATE TABLE IF NOT EXISTS holdings(
  point BLOB PRIMARY KEY CHECK(length(point)=52),amount BLOB NOT NULL CHECK(length(amount)=16),
@@ -132,6 +134,9 @@ impl Inventory {
             }
             Err(error) => return Err(error),
         };
+        connection.execute_batch(&format!(
+            "PRAGMA main.cache_size=-{RETAINED_PAGE_CACHE_KIB}"
+        ))?;
         let maximum = match std::env::var("TENRAI_WALLET_MAX_CACHED_OUTPUTS") {
             Ok(text) => text
                 .parse::<u64>()
@@ -158,6 +163,14 @@ impl Inventory {
                 _backing: backing,
             }),
         })
+    }
+    #[cfg(test)]
+    pub(in crate::account) fn page_cache_kib(&self) -> Result<i64, AccountError> {
+        let size: i64 = self
+            .lock()?
+            .connection
+            .query_row("PRAGMA main.cache_size", [], |row| row.get(0))?;
+        Ok(-size)
     }
     #[cfg(test)]
     pub(in crate::account) fn checkpoint_bytes(&self) -> Result<Option<Vec<u8>>, AccountError> {
