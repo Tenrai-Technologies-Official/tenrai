@@ -75,6 +75,8 @@ impl Session {
             .record_public_conflict(conflict)?;
             self.poison_public();
         }
+        // The bridges this poll verified stay, also when it ran out of time before the head.
+        self.keep_public_finality(&key);
         Ok(result?)
     }
     pub(crate) async fn refund_presence(

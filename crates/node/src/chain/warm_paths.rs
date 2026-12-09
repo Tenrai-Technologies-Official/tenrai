@@ -8,13 +8,18 @@ use tenrai_traidag::{
 };
 use tenrai_traidag_storage::FinalizedStateView;
 
-/// Readers of one load a cut waits for. A disk gives no more reads per second past a short
-/// queue, only slower ones, and the cut's own reads stand in that queue too.
-const THREADS: usize = 8;
+/// Readers of one load a cut waits for. Each reader reads one node after another, so a load takes
+/// its reads times the disk's answer time divided by the readers. A disk that answers in about a
+/// millisecond answered 10 to 14 thousand reads a second just as fast when they came at once,
+/// while 8 readers kept its queue at 1 to 6.
+const THREADS: usize = 32;
 
 /// Readers of loads no cut is sure to need, the paths of waiting transactions, all together.
 /// The reads of the next cut come first.
-const SPECULATIVE_READERS: usize = 4;
+const SPECULATIVE_READERS: usize = 8;
+
+/// Paths one reader walks together, level by level; small groups give every reader a share.
+const GROUP: usize = 32;
 
 /// What a load is for: the next cut, or a later cut that may need it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,7 +225,7 @@ fn in_groups<T: Sync>(paths: &[T], workers: usize, load: Load, read: impl Fn(&[T
         Load::Awaited => workers.max(1),
         Load::Ahead => workers.clamp(1, SPECULATIVE_READERS),
     };
-    let group_size = paths.len().div_ceil(workers).clamp(1, 128);
+    let group_size = paths.len().div_ceil(workers).clamp(1, GROUP);
     let groups = paths.chunks(group_size);
     let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {

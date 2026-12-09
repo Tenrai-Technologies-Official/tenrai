@@ -5,20 +5,17 @@ impl PeerSession {
         self.applying_cut
     }
 
-    /// Rejects a body that is not tied to the active staged cut or to the prefetch after it.
+    /// Rejects a body that is not tied to the active staged cut or to a cut fetched ahead.
     pub(crate) fn accept_work_for(
         &mut self,
         ticket: WorkTicket,
         raw: RawWorkPayload,
     ) -> io::Result<WorkResponse> {
-        if self.prefetches(ticket) {
+        if let Some(index) = self.prefetch_of(ticket) {
             if raw.header.block_id() != ticket.expected_id {
                 return Err(invalid_data("work body does not match the requested block"));
             }
-            let prefetch = self
-                .prefetch
-                .as_mut()
-                .expect("the prefetch was checked above");
+            let prefetch = &mut self.prefetch[index];
             prefetch.in_flight.remove(&ticket.expected_id);
             prefetch.received.insert(ticket.expected_id, raw);
             return Ok(WorkResponse::Accepted);
@@ -239,7 +236,7 @@ impl PeerSession {
         if self.queued_requests.iter().any(&mut holds) {
             return true;
         }
-        self.prefetch.as_ref().is_some_and(|prefetch| {
+        self.prefetch.iter().any(|prefetch| {
             prefetch.queued.iter().any(|id| {
                 holds(&WorkTicket {
                     owner: 0,
@@ -253,20 +250,21 @@ impl PeerSession {
         })
     }
 
-    /// The bodies of the leading cut and of the one after it that wait to be requested.
+    /// The bodies of the leading cut and of the cuts fetched ahead that wait to be requested.
     pub(crate) fn queued_work(&self) -> usize {
         self.queued_requests.len()
             + self
                 .prefetch
-                .as_ref()
-                .map_or(0, |prefetch| prefetch.queued.len())
+                .iter()
+                .map(|prefetch| prefetch.queued.len())
+                .sum::<usize>()
     }
 
     /// The lowest and the highest cut with bodies waiting to be requested.
     pub(crate) fn queued_heights(&self) -> Option<(u64, u64)> {
         let prefetch = self
             .prefetch
-            .as_ref()
+            .iter()
             .filter(|prefetch| !prefetch.queued.is_empty())
             .map(|prefetch| prefetch.cut_height);
         let mut heights = self
@@ -289,11 +287,8 @@ impl PeerSession {
         if ticket.session_generation != self.generation || ticket.sync_epoch != self.sync_epoch {
             return false;
         }
-        if self.prefetches(ticket) {
-            let prefetch = self
-                .prefetch
-                .as_mut()
-                .expect("the prefetch was checked above");
+        if let Some(index) = self.prefetch_of(ticket) {
+            let prefetch = &mut self.prefetch[index];
             prefetch.in_flight.remove(&ticket.expected_id);
             prefetch.queued.push_front(ticket.expected_id);
             return true;

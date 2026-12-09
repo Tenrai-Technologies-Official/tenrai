@@ -50,7 +50,8 @@ const CUT_RANGE_HEADER_BYTES: usize = 1 + size_of::<u16>();
 // Sized by the largest registration cap, not the queue.
 pub(super) const MAX_CUT_REGISTRATIONS: usize = MAX_REGISTRATION_BLOCK_CAP as usize;
 const WORK_RESPONSE_HEADER_BYTES: usize = 1 + size_of::<u16>();
-const MAX_WORK_ITEM_BYTES: usize = WORK_HEADER_BYTES + size_of::<u32>() + MAX_WORK_BODY_BYTES;
+pub(super) const MAX_WORK_ITEM_BYTES: usize =
+    WORK_HEADER_BYTES + size_of::<u32>() + MAX_WORK_BODY_BYTES;
 // As many blocks as one frame holds at the largest body; today's 46 KiB blocks stay under 1.4 MiB.
 pub(super) const MAX_WORK_RESPONSE_ITEMS: usize =
     (MAX_FRAME_BYTES - WORK_RESPONSE_HEADER_BYTES) / MAX_WORK_ITEM_BYTES;

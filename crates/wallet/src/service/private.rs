@@ -96,7 +96,15 @@ impl Service {
 
     /// The bridge that continues from the epoch end `after`, which the caller verified.
     pub async fn finality_bridge(&self, after: &[u8]) -> Result<FinalityBridge, ServiceError> {
-        let query = [("after", hex::encode(after)), ("max_links", "1".to_owned())];
+        // As many epoch ends as the node puts in one answer, so a verifier that starts from Genesis
+        // crosses a long chain within the bridges of one poll.
+        let query = [
+            ("after", hex::encode(after)),
+            (
+                "max_links",
+                tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS.to_string(),
+            ),
+        ];
         self.get("/v1/finality/bridge", &query).await
     }
 

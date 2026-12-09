@@ -91,7 +91,7 @@ impl PrivateScan {
         let request = if context.needs_bridge()? {
             ProofRequest::Bridge {
                 after: hex::encode(context.finality.anchor().head().encode()),
-                max_links: 1,
+                max_links: tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
             }
         } else {
             ProofRequest::Ready

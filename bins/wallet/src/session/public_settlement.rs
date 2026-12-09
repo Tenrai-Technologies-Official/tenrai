@@ -5,6 +5,7 @@ use tenrai_wallet::{
     FinalityPollBudget, PRIVATE_REGISTRATION_KIND, PublicSendVerifier,
     RegistrationExecutionVerifier,
 };
+mod finality_store;
 mod refunds;
 mod selected_inputs;
 mod work_rewards;
@@ -25,6 +26,8 @@ pub(super) struct PublicState {
     key: Option<(Hash384, u32)>,
     after: Option<Hash384>,
     registration: Option<(Hash384, RegistrationExecutionVerifier)>,
+    /// The height of the anchor last kept beside the wallet file.
+    kept_anchor: u64,
 }
 impl PublicState {
     pub(super) fn verified_height(&self) -> Option<u64> {
@@ -63,9 +66,44 @@ impl Session {
             let Some(trust) = self.public_trust() else {
                 return Ok(false);
             };
-            self.public_state.verifier = Some(PublicSendVerifier::new(trust)?);
+            // Go on from the anchor an earlier session verified, when it is kept and opens.
+            let kept = self.operations_key().ok().and_then(|key| {
+                finality_store::load(
+                    &finality_store::path(&self.vault_file, self.chain_id()),
+                    &key,
+                    trust,
+                )
+            });
+            let verifier = match kept {
+                Some(finality) => PublicSendVerifier::from_finality(trust, finality)?,
+                None => PublicSendVerifier::new(trust)?,
+            };
+            self.public_state.kept_anchor = verifier.finality().anchor().head().height();
+            self.public_state.verifier = Some(verifier);
         }
         Ok(true)
+    }
+    /// Keeps the anchor the verifier reached beside the wallet file, so the next session goes on
+    /// from it; a verifier that met a conflict keeps nothing. A failed write only costs the next
+    /// session the bridges again.
+    fn keep_public_finality(&mut self, key: &tenrai_auth::WalletOperationsKey) {
+        let Some(verifier) = self
+            .public_state
+            .verifier
+            .as_ref()
+            .filter(|verifier| verifier.conflict().is_none())
+        else {
+            return;
+        };
+        let finality = verifier.finality();
+        let height = finality.anchor().head().height();
+        if height <= self.public_state.kept_anchor {
+            return;
+        }
+        let path = finality_store::path(&self.vault_file, self.chain_id());
+        if finality_store::save(&path, key, &finality).is_ok() {
+            self.public_state.kept_anchor = height;
+        }
     }
     pub(super) fn poison_public(&self) {
         self.private_journal_poison

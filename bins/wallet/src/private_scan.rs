@@ -110,7 +110,7 @@ fn mark_path(wallet_file: &Path, state_file: &Path) -> PathBuf {
 }
 
 /// Replaces `path` whole: a crash leaves the old file or the new one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

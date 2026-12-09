@@ -27,7 +27,7 @@ fn the_next_cut_fetched_ahead_is_staged_without_asking_again() {
     test.node.submit_cut(test.cuts[0].clone()).unwrap();
     session.cut_applied(&test.node).unwrap();
 
-    assert!(session.prefetch.is_none());
+    assert!(session.prefetch.is_empty());
     assert!(
         session.queued_requests.is_empty(),
         "the plan found the body it needs"
@@ -49,7 +49,7 @@ fn a_body_still_on_its_way_when_its_cut_is_planned_is_not_asked_for_again() {
     test.node.submit_cut(test.cuts[0].clone()).unwrap();
     session.cut_applied(&test.node).unwrap();
 
-    assert!(session.prefetch.is_none());
+    assert!(session.prefetch.is_empty());
     assert!(
         session.queued_requests.is_empty(),
         "the plan waits for the answer already on its way"
@@ -101,9 +101,10 @@ fn a_busy_answer_queues_fetched_ahead_work_again_and_a_reset_drops_it() {
     let (cut_id, cut_height, ids) = session.prefetch_candidate().unwrap();
     session.start_prefetch(cut_id, cut_height, ids);
     let request = session.take_work_requests(3).pop().unwrap();
-    assert!(
-        session.prefetch_candidate().is_none(),
-        "one cut ahead at most"
+    assert_eq!(
+        session.prefetch_candidate().map(|(cut_id, _, _)| cut_id),
+        Some(test.cuts[2].candidate.id()),
+        "the cut after it is fetched ahead next"
     );
 
     assert_eq!(session.requeue_work_requests(&request.tickets), 1);
@@ -114,9 +115,81 @@ fn a_busy_answer_queues_fetched_ahead_work_again_and_a_reset_drops_it() {
     );
 
     session.reset_sync().unwrap();
-    assert!(session.prefetch.is_none());
+    assert!(session.prefetch.is_empty());
     assert!(session.take_work_requests(3).is_empty());
     test.close();
+}
+
+#[test]
+fn the_cuts_after_the_leading_one_are_fetched_ahead_in_order() {
+    let test = fixture("session-prefetch-several", 4, true);
+    let mut session = test.awaiting(9);
+    session.accept_cuts(&test.node, test.cuts.clone()).unwrap();
+    let (cut_id, cut_height, ids) = session.prefetch_candidate().unwrap();
+    assert_eq!(cut_id, test.cuts[1].candidate.id());
+    session.start_prefetch(cut_id, cut_height, ids);
+    assert!(
+        session.prefetch_candidate().is_none(),
+        "the next cut waits until the one before asked for all of its bodies"
+    );
+    let request = session.take_work_requests(3).pop().unwrap();
+    assert_eq!(request.tickets[0].cut_height, cut_height);
+    for next in &test.cuts[2..] {
+        let (cut_id, cut_height, ids) = session
+            .prefetch_candidate()
+            .expect("the cut after is fetched ahead");
+        assert_eq!(
+            (cut_id, cut_height),
+            (next.candidate.id(), next.candidate.commitment().height())
+        );
+        session.start_prefetch(cut_id, cut_height, ids);
+    }
+    assert!(
+        session.prefetch_candidate().is_none(),
+        "no pending cut is left"
+    );
+    assert_eq!(session.prefetch.len(), test.cuts.len() - 1);
+
+    test.node.submit_cut(test.cuts[0].clone()).unwrap();
+    session.cut_applied(&test.node).unwrap();
+    assert_eq!(
+        session.prefetch.len(),
+        test.cuts.len() - 2,
+        "the plan of the next cut takes only its own bodies fetched ahead"
+    );
+    test.close();
+}
+
+#[test]
+fn cuts_fetched_ahead_after_the_first_stay_within_their_byte_bound() {
+    fn owed_ahead(bodies: u16) -> bool {
+        let test = fixture(&format!("session-prefetch-bound-{bodies}"), 3, true);
+        let mut session = test.awaiting(9);
+        session.accept_cuts(&test.node, test.cuts.clone()).unwrap();
+        let next = &test.cuts[1];
+        let ids = (0..bodies)
+            .map(|marker| {
+                let mut id = [0; 48];
+                id[..2].copy_from_slice(&marker.to_be_bytes());
+                Hash384(id)
+            })
+            .collect();
+        session.queue_prefetch(
+            next.candidate.id(),
+            next.candidate.commitment().height(),
+            ids,
+        );
+        while !session.take_work_requests(3).is_empty() {}
+        let offered = session.prefetch_candidate().is_some();
+        test.close();
+        offered
+    }
+    // 32 MiB hold about 509 bodies of the largest size.
+    assert!(owed_ahead(400), "a cut within the bound is fetched ahead");
+    assert!(
+        !owed_ahead(600),
+        "one past the bound waits until earlier bodies are used"
+    );
 }
 
 #[test]

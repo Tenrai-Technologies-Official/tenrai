@@ -323,7 +323,7 @@ impl PrivateScan {
                 Some(Tsp2ScanRequest::Bridge { after }) => {
                     break RequestJson::Bridge {
                         after: hex::encode(after.encode()),
-                        max_links: 1,
+                        max_links: tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
                     };
                 }
                 Some(Tsp2ScanRequest::CutProof { height }) => {

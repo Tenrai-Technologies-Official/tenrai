@@ -48,7 +48,7 @@ fn historical_statement_contexts_restart_at_genesis_and_require_each_genuine_epo
     assert_eq!(main_anchor.head().height(), third_end);
     let request: Value =
         serde_json::from_str(&scan.statement_proof_request(receipt_height).unwrap()).unwrap();
-    assert_eq!(request["max_links"], 1);
+    assert_eq!(request["max_links"], 64);
     assert_eq!(
         request["after"],
         hex::encode(f.bundle.descriptor().finalized_head().encode())
@@ -83,12 +83,21 @@ fn historical_statement_contexts_restart_at_genesis_and_require_each_genuine_epo
         vec![parsed1.links()[0].clone(), parsed2.links()[0].clone()],
         CertifiedSnapshotBridgeLimits::standard(),
     )
+    .unwrap()
+    .encode(f.rules, CertifiedSnapshotBridgeLimits::standard())
     .unwrap();
-    let multi = json!({"api_version":1,"source_height":0,"target_height":second_end,
-        "bytes":hex::encode(multi.encode(f.rules, CertifiedSnapshotBridgeLimits::standard()).unwrap())}).to_string();
-    // The endpoint must project a multi-link segment to the requested single link.
-    // Reject a response that exceeds that bound before allocating the segment.
-    assert!(scan.take_statement_bridge(&multi).is_err());
+    let answer = |bytes: &[u8]| {
+        json!({"api_version":1,"source_height":0,"target_height":second_end,
+            "bytes":hex::encode(bytes)})
+        .to_string()
+    };
+    // An answer may chain genuine epoch bridges, but never more links than were asked for:
+    // the declared count is refused before any link is read.
+    let mut too_many = multi.clone();
+    too_many[2 + tenrai_traidag::STATE_COMMITMENT_BYTES..][..4]
+        .copy_from_slice(&(tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS + 1).to_be_bytes());
+    assert!(scan.take_statement_bridge(&answer(&too_many)).is_err());
+    let multi = answer(&multi);
     let bad_range = mutate(&bridge1, |v| {
         let mut bytes = bridge_bytes(&bridge1);
         let signature = 2
@@ -169,6 +178,26 @@ fn historical_statement_contexts_restart_at_genesis_and_require_each_genuine_epo
             &f.items(1, &[("exit", early_digest)])
         )
         .is_ok()
+    );
+    // Both epochs in one answer bring a fresh context to the receipt's anchor at once.
+    let mut chained = f.scan();
+    f.finish_scan(
+        &mut chained,
+        current,
+        f.witness(epoch3_root, &snapshot3),
+        &[bridge1, bridge2, bridge3],
+    );
+    chained.statement_proof_request(receipt_height).unwrap();
+    chained.take_statement_bridge(&multi).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&chained.statement_proof_request(receipt_height).unwrap())
+            .unwrap()["kind"],
+        "ready"
+    );
+    assert!(
+        chained
+            .verify_statement_execution(&frame, &digest.to_hex(), "exit", &proof, &view, &items)
+            .is_ok()
     );
 }
 

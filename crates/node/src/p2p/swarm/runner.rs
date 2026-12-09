@@ -47,7 +47,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tenrai_primitives::Hash384;
+use tenrai_primitives::{Hash384, params::node::LIVE_WORK_CATCH_UP_CUTS};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
@@ -300,8 +300,13 @@ impl RunnerState {
         node.verified_sync_height()
             .is_some_and(|height| height > local_height)
     }
+    /// A node that follows the network through its sync trails it by the cuts still on their way,
+    /// so it keeps fetching live blocks while at most `LIVE_WORK_CATCH_UP_CUTS` verified cuts
+    /// behind: they wait parked for the cut they build on and are checked on its state, and the
+    /// sync finds them in the pool. Further behind, the cuts it syncs bring them.
     pub(super) fn too_far_behind_for_live_work(&self, node: &NodeHost, local_height: u64) -> bool {
-        self.advertises_catching_up_at(node, local_height)
+        node.verified_sync_height()
+            .is_some_and(|height| height > local_height.saturating_add(LIVE_WORK_CATCH_UP_CUTS))
     }
     pub(super) fn too_far_behind_for_transactions(
         &self,

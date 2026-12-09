@@ -3,6 +3,7 @@ use crate::StoreIdentity;
 use crate::rocks::schema;
 use crate::rocks::test_support::{remove_test_directory, test_directory};
 use rocksdb::WriteBatch;
+use std::collections::HashMap;
 use tenrai_primitives::sha384_domain_hash;
 use tenrai_traidag::patricia::maps::{BLOCK_STATUS_MAP, UTXO_MAP};
 use tenrai_traidag::patricia::{Key, MapValue, MemoryNodeStore, StateMap};
@@ -60,6 +61,91 @@ fn store_with_maps(label: &str, utxos: u64, statuses: u64) -> Maps {
     }
 }
 
+/// The newest state of walks during which nothing changes: the roots they start from.
+fn unchanged(roots: &[(PatriciaConfig, Hash384)]) -> impl Fn() -> Option<Vec<Hash384>> + Sync + '_ {
+    move || Some(roots.iter().map(|(_, root)| *root).collect())
+}
+
+/// Every node under `root` with the depth of its place, from `nodes`.
+fn places(
+    config: PatriciaConfig,
+    root: Hash384,
+    nodes: &HashMap<Hash384, Vec<u8>>,
+) -> HashMap<Hash384, u16> {
+    let mut found = HashMap::new();
+    let mut stack = vec![(([0; KEY_BYTES], 0), root)];
+    while let Some((place, id)) = stack.pop() {
+        if found.insert(id, place.1).is_none()
+            && let Some(bytes) = nodes.get(&id)
+        {
+            stack.extend(nodes_below(config, id, bytes, place));
+        }
+    }
+    found
+}
+
+/// A newer state of the UTXO map in `maps`, with 600 more entries, written to the store, and
+/// the nodes of the older one it replaced, with the depths of their places.
+fn newer_state(maps: &Maps) -> (Hash384, HashMap<Hash384, u16>, HashMap<Hash384, Vec<u8>>) {
+    let (config, old_root) = maps.roots[0];
+    let reader = maps.store.state_nodes();
+    let old = StateMap::from_root(config, old_root);
+    let mut overlay = old.overlay(&reader);
+    for index in 10_000..10_600 {
+        overlay
+            .put(key(index), MapValue::new(vec![9; 32], u128::from(index)))
+            .unwrap();
+    }
+    let update = overlay.finish().unwrap();
+    let new_root = old.apply(&update).unwrap().root();
+    let mut batch = WriteBatch::default();
+    let mut nodes: HashMap<Hash384, Vec<u8>> = maps.nodes.iter().cloned().collect();
+    for (id, bytes) in update.nodes() {
+        maps.store
+            .put_value(&mut batch, schema::CF_STATE_NODE, id.as_bytes(), bytes)
+            .unwrap();
+        nodes.insert(id, bytes.to_vec());
+    }
+    maps.store.db.write(batch).unwrap();
+    let kept = places(config, new_root, &nodes);
+    let released = places(config, old_root, &nodes)
+        .into_iter()
+        .filter(|(id, _)| !kept.contains_key(id))
+        .collect();
+    let new_nodes = kept
+        .keys()
+        .filter_map(|id| Some((*id, nodes.get(id)?.clone())))
+        .collect();
+    (new_root, released, new_nodes)
+}
+
+/// Deletes the released nodes whose places lie at `from` or deeper, as the store lets them go.
+fn let_go(maps: &Maps, released: &HashMap<Hash384, u16>, from: u16) {
+    let column = maps.store.cf(schema::CF_STATE_NODE).unwrap();
+    let mut batch = WriteBatch::default();
+    for (id, depth) in released {
+        if *depth >= from {
+            batch.delete_cf(&column, id.as_bytes());
+        }
+    }
+    maps.store.db.write(batch).unwrap();
+}
+
+/// Asserts the shallow part holds every node of `nodes` down to `depth`.
+fn holds_upper_nodes(store: &TraiDagStore, nodes: &HashMap<Hash384, Vec<u8>>, depth: u16) {
+    let upper = nodes
+        .iter()
+        .filter(|(_, bytes)| node_depth(bytes).is_some_and(|at| at <= depth))
+        .collect::<Vec<_>>();
+    assert!(upper.len() > 64, "the map reaches below depth {depth}");
+    for (id, _) in upper {
+        assert!(
+            store.nodes().holds_shallow(*id),
+            "an upper node of the newest state was left out"
+        );
+    }
+}
+
 #[test]
 fn every_map_is_read_down_to_the_shallow_depth_and_no_deeper() {
     let Maps {
@@ -73,7 +159,7 @@ fn every_map_is_read_down_to_the_shallow_depth_and_no_deeper() {
         .nodes()
         .reshape_shallow_for_test(64 * 1024 * 1024, depth);
 
-    let read = store.preload_shallow_trie(&roots, &AtomicBool::new(false));
+    let read = store.preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(false));
     assert!(read.complete);
     let upper = nodes
         .iter()
@@ -98,7 +184,7 @@ fn every_map_is_read_down_to_the_shallow_depth_and_no_deeper() {
     let before = store.nodes().reads();
     assert!(
         store
-            .preload_shallow_trie(&roots, &AtomicBool::new(false))
+            .preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(false))
             .complete
     );
     assert_eq!(store.nodes().reads().store_reads, before.store_reads);
@@ -111,12 +197,12 @@ fn a_preload_ends_when_asked_and_before_the_shallow_part_would_start_over() {
     let Maps {
         path, store, roots, ..
     } = store_with_maps("shallow-preload-ends", 3_000, 0);
-    let read = store.preload_shallow_trie(&roots, &AtomicBool::new(true));
+    let read = store.preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(true));
     assert_eq!((read.nodes, read.complete), (0, false));
 
     // Room for about forty nodes: the preload stops short of it, so nothing it read is dropped.
     store.nodes().reshape_shallow_for_test(40 * 300, 18);
-    let read = store.preload_shallow_trie(&roots, &AtomicBool::new(false));
+    let read = store.preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(false));
     assert!(!read.complete);
     let cache = store.nodes().try_state().unwrap();
     assert_eq!(cache.shallow_resets, 0);
@@ -124,12 +210,63 @@ fn a_preload_ends_when_asked_and_before_the_shallow_part_would_start_over() {
 
     store.stop_whole_state_walks();
     store.nodes().reshape_shallow_for_test(64 * 1024 * 1024, 18);
-    let read = store.preload_shallow_trie(&roots, &AtomicBool::new(false));
+    let read = store.preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(false));
     assert_eq!(
         (read.nodes, read.complete),
         (0, false),
         "a stopping node reads nothing"
     );
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_walk_that_outlasts_its_start_state_reads_the_newest_one() {
+    let maps = store_with_maps("shallow-preload-newest", 3_000, 0);
+    let (new_root, released, new_nodes) = newer_state(&maps);
+    // The walk meets the start state's upper levels, then nodes the store let go.
+    let_go(&maps, &released, 3);
+    // Few enough places that one level after another reaches the depth; nothing the newer state
+    // read stays in memory.
+    let depth = 6;
+    maps.store
+        .nodes()
+        .reshape_shallow_for_test(64 * 1024 * 1024, depth);
+
+    let start = [maps.roots[0]];
+    let read =
+        maps.store
+            .preload_shallow_trie(&start, &|| Some(vec![new_root]), &AtomicBool::new(false));
+    assert!(read.complete, "{read:?}");
+    assert!(read.replaced > 0, "{read:?}");
+    holds_upper_nodes(&maps.store, &new_nodes, depth);
+    let Maps { path, store, .. } = maps;
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn each_subtree_starts_from_the_newest_state() {
+    let maps = store_with_maps("shallow-preload-subtrees", 3_000, 0);
+    let (new_root, released, new_nodes) = newer_state(&maps);
+    // The old state's upper levels are still there, its subtrees below them are gone.
+    let_go(&maps, &released, 9);
+    let depth = 10;
+    maps.store
+        .nodes()
+        .reshape_shallow_for_test(64 * 1024 * 1024, depth);
+
+    let start = [maps.roots[0]];
+    let read =
+        maps.store
+            .preload_shallow_trie(&start, &|| Some(vec![new_root]), &AtomicBool::new(false));
+    assert!(read.complete, "{read:?}");
+    assert_eq!(
+        read.replaced, 0,
+        "no subtree reaches a node the store let go"
+    );
+    holds_upper_nodes(&maps.store, &new_nodes, depth);
+    let Maps { path, store, .. } = maps;
     drop(store);
     remove_test_directory(path);
 }

@@ -55,8 +55,9 @@ fn self_authenticated_height_claims_never_pause_live_work_or_transactions() {
     fixture.close();
 }
 #[test]
-fn only_a_verified_successor_qc_defers_live_work_until_that_cut_is_installed() {
+fn a_verified_backlog_past_the_live_window_defers_live_work_until_the_node_is_back_within_it() {
     use crate::p2p::swarm::inventory::InventoryId;
+    use tenrai_primitives::params::node::LIVE_WORK_CATCH_UP_CUTS;
     let _guard = ENGINE_FIXTURE_LOCK.lock().unwrap();
     let fixture = Fixture::new("runner-certified-live-gate");
     let mut swarm = swarm(&fixture.node);
@@ -70,6 +71,17 @@ fn only_a_verified_successor_qc_defers_live_work_until_that_cut_is_installed() {
         .node
         .plan_sync_cut(&fixture.cuts[0], &[], 41)
         .unwrap();
+    assert!(
+        !runner.too_far_behind_for_live_work(&fixture.node, local),
+        "a node one verified cut behind still fetches live blocks"
+    );
+    assert!(
+        runner.too_far_behind_for_transactions(&fixture.node, local),
+        "but no transactions, which it could only check on an old state"
+    );
+    fixture
+        .node
+        .note_verified_sync_height(local + 1 + LIVE_WORK_CATCH_UP_CUTS);
     assert!(runner.too_far_behind_for_live_work(&fixture.node, local));
     let block = Hash384([9; 48]);
     runner

@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use std::time::Duration;
 mod batch;
 mod bridges;
 mod fixture;
@@ -295,33 +296,85 @@ fn pure_closed_input_classifier_refuses_duplicates_reordering_foreign_and_future
     assert_eq!(closed_inputs(&wire, boundary.head, &[]).unwrap(), None);
 }
 #[tokio::test]
-async fn an_ordinary_poll_retains_only_bounded_authenticated_bridge_progress() {
-    let (source, answers) = bridges::chain(BRIDGES_PER_POLL + 1);
+async fn a_long_history_broken_off_midway_goes_on_from_the_stored_anchor_after_a_restart() {
+    const EPOCHS: usize = 40;
+    const FIRST: usize = 25;
+    let (source, mut answers) = bridges::chain(EPOCHS);
+    let rest = answers.split_off(FIRST);
+    // The first service answers 25 bridges, then one that names another source.
+    answers.push(Reply::Bridge(json!({
+        "api_version": 1, "source_height": 0, "target_height": 1, "bytes": "00"
+    })));
     let server = Server::start(source.sent.chain_id, answers).await;
     let mut verifier = PublicSendVerifier::new(source.trust).unwrap();
     assert!(
         verifier
             .closure(&server.service, &source.sent, source.head.height())
             .await
+            .is_err()
+    );
+    let reached = verifier.finality().anchor().head().height();
+    assert!(reached > 0, "the verified bridges before the break stay");
+    server.finish().await;
+
+    // The anchor reached goes through its stored record, as across a wallet restart.
+    let record = verifier.finality().anchor_record();
+    let tracker = FinalityTracker::from_authenticated_record(source.trust, &record).unwrap();
+    assert_eq!(tracker, verifier.finality());
+    assert!(FinalityTracker::from_authenticated_record(source.trust, &record[1..]).is_err());
+    let mut other = record.clone();
+    other[0] ^= 1;
+    assert!(
+        FinalityTracker::from_authenticated_record(source.trust, &other).is_err(),
+        "an anchor of another Genesis is refused"
+    );
+    let mut restarted = PublicSendVerifier::from_finality(source.trust, tracker).unwrap();
+    let server = Server::start(source.sent.chain_id, rest).await;
+    let result = restarted
+        .closure(&server.service, &source.sent, source.head.height())
+        .await
+        .unwrap()
+        .expect("the rest of the long history settles in one poll");
+    assert_eq!(result.outcome(), PublicClosureOutcome::ExpiredUnused);
+    assert_eq!(result.head(), source.head);
+    server.finish().await;
+}
+#[tokio::test]
+async fn a_poll_whose_time_is_up_takes_no_bridge_and_keeps_its_anchor() {
+    let (source, answers) = bridges::chain(2);
+    let server = Server::start(source.sent.chain_id, answers).await;
+    let mut verifier = PublicSendVerifier::new(source.trust).unwrap();
+    let before = verifier.finality();
+    let mut spent = FinalityPollBudget::lasting(Duration::ZERO);
+    assert!(
+        verifier
+            .head_with_budget(&server.service, source.head.height(), &mut spent)
+            .await
             .unwrap()
             .is_none()
     );
-    let reached = verifier.tracker.anchor().head().height();
-    assert!(reached > 0);
+    assert_eq!(verifier.finality(), before);
     let result = verifier
         .closure(&server.service, &source.sent, source.head.height())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(result.head(), source.head);
+    server.finish().await;
+}
+#[tokio::test]
+async fn one_answer_that_crosses_more_epoch_ends_than_a_poll_settles_at_once() {
+    let (source, answers) = bridges::chain_in_one_answer(9);
+    let server = Server::start(source.sent.chain_id, answers).await;
+    let mut verifier = PublicSendVerifier::new(source.trust).unwrap();
+    let result = verifier
+        .closure(&server.service, &source.sent, source.head.height())
+        .await
+        .unwrap()
+        .expect("one bridge answer reaches the head's epoch");
     assert_eq!(result.outcome(), PublicClosureOutcome::ExpiredUnused);
     assert_eq!(result.head(), source.head);
-    assert!(
-        verifier
-            .closure(&server.service, &source.sent, reached - 1)
-            .await
-            .is_err()
-    );
-    assert_eq!(server.finish().await, BRIDGES_PER_POLL + 4);
+    assert_eq!(server.finish().await, 4);
 }
 #[tokio::test]
 async fn bridge_metadata_or_bytes_cannot_move_the_verified_frontier() {

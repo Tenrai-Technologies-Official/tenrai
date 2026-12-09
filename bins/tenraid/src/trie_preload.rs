@@ -30,6 +30,7 @@ impl TriePreload {
                         nodes = read.nodes,
                         mib = read.bytes / (1024 * 1024),
                         seconds = started.elapsed().as_secs(),
+                        replaced = read.replaced,
                         complete = read.complete,
                         "upper trie levels read into memory"
                     ),

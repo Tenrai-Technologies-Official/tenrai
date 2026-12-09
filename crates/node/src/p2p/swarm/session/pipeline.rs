@@ -8,7 +8,7 @@ use crate::chain::follow::{CutAnnouncement, RawWorkPayload};
 use crate::p2p::host::SyncWorkTimes;
 #[cfg(test)]
 use crate::p2p::host::{NodeHost, is_peer_misconduct};
-use crate::p2p::wire::{MAX_CUTS, MAX_WORK_IDS, PeerMessage};
+use crate::p2p::wire::{MAX_CUTS, MAX_WORK_IDS, MAX_WORK_ITEM_BYTES, PeerMessage};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -62,7 +62,14 @@ impl PlannedCut {
     }
 }
 
-/// Bodies of the pending cut after the leading one, fetched while the leading cut is checked
+/// Cuts after the leading one whose bodies are fetched ahead at once, in order, so the downloads
+/// of the next cuts run while the leading one is checked and applied.
+const PREFETCHED_CUTS: usize = 4;
+/// What the cuts fetched ahead after the first one may hold and still owe, at the largest size a
+/// body may have on the wire.
+const PREFETCH_BYTES: usize = 32 << 20;
+
+/// Bodies of a pending cut after the leading one, fetched while the leading cut is checked
 /// and applied, so its plan finds them instead of asking again. They are matched by block ID
 /// only and checked like every other body once that cut's certificate verified. Its tickets
 /// carry owner 0, which no sync worker gets.
@@ -72,6 +79,17 @@ pub(crate) struct Prefetch {
     queued: VecDeque<Hash384>,
     in_flight: BTreeSet<Hash384>,
     received: BTreeMap<Hash384, RawWorkPayload>,
+}
+
+impl Prefetch {
+    /// The bodies it holds or still expects.
+    fn bodies(&self) -> usize {
+        self.queued.len() + self.in_flight.len() + self.received.len()
+    }
+
+    fn is_for(&self, cut_id: Hash384, cut_height: u64) -> bool {
+        self.cut_id == cut_id && self.cut_height == cut_height
+    }
 }
 
 /// Where one certified sync cut spent its time, logged once it is applied.
@@ -342,17 +360,36 @@ impl PeerSession {
         Ok(true)
     }
 
-    /// The next cut's work while the leading cut asks for nothing more, one cut ahead at most.
+    /// The work of the next cut to fetch ahead: the cuts after the leading one in their order,
+    /// each once the leading cut and the cuts before it asked for all of their bodies, at most
+    /// `PREFETCHED_CUTS` of them, and past the first only within `PREFETCH_BYTES`.
     pub(crate) fn prefetch_candidate(&self) -> Option<(Hash384, u64, Vec<Hash384>)> {
-        if self.prefetch.is_some() || self.planned_cut.is_none() || !self.queued_requests.is_empty()
+        if self.planned_cut.is_none()
+            || !self.queued_requests.is_empty()
+            || self.prefetch.len() >= PREFETCHED_CUTS
+            || self
+                .prefetch
+                .iter()
+                .any(|prefetch| !prefetch.queued.is_empty())
         {
             return None;
         }
-        let next = self.pending.get(1)?;
+        let next = self.pending.get(1 + self.prefetch.len())?;
         let ids = announced_work_ids(next)
             .into_iter()
             .take(self.max_certified_work)
-            .collect();
+            .collect::<Vec<_>>();
+        if !self.prefetch.is_empty() {
+            let bodies = self
+                .prefetch
+                .iter()
+                .map(Prefetch::bodies)
+                .sum::<usize>()
+                .saturating_add(ids.len());
+            if bodies.saturating_mul(MAX_WORK_ITEM_BYTES) > PREFETCH_BYTES {
+                return None;
+            }
+        }
         Some((
             next.candidate.id(),
             next.candidate.commitment().height(),
@@ -360,20 +397,24 @@ impl PeerSession {
         ))
     }
 
-    /// Starts fetching the bodies of the next cut this node does not hold yet.
+    /// Starts fetching the bodies this node does not hold yet of the cut `prefetch_candidate`
+    /// named, unless the pending cuts moved on meanwhile.
     pub(crate) fn start_prefetch(
         &mut self,
         cut_id: Hash384,
         cut_height: u64,
         missing: Vec<Hash384>,
     ) {
-        let next = self.pending.get(1).is_some_and(|next| {
-            next.candidate.id() == cut_id && next.candidate.commitment().height() == cut_height
-        });
-        if self.prefetch.is_some() || !next {
+        let next = self
+            .pending
+            .get(1 + self.prefetch.len())
+            .is_some_and(|next| {
+                next.candidate.id() == cut_id && next.candidate.commitment().height() == cut_height
+            });
+        if self.prefetch.len() >= PREFETCHED_CUTS || !next {
             return;
         }
-        self.prefetch = Some(Prefetch {
+        self.prefetch.push_back(Prefetch {
             cut_id,
             cut_height,
             queued: missing.into_iter().take(self.max_certified_work).collect(),
@@ -391,7 +432,7 @@ impl PeerSession {
         cut_height: u64,
         missing: Vec<Hash384>,
     ) {
-        self.prefetch = Some(Prefetch {
+        self.prefetch.push_back(Prefetch {
             cut_id,
             cut_height,
             queued: missing.into(),
@@ -400,19 +441,37 @@ impl PeerSession {
         });
     }
 
-    /// The bodies fetched ahead for the cut `ticket` plans and those still on their way.
+    /// The bodies fetched ahead for the cut `ticket` plans and those still on their way. The cut
+    /// planned next is the first one fetched ahead; any other order means the pending cuts
+    /// changed, and what was fetched for them goes.
     fn take_prefetch_for(
         &mut self,
         ticket: CutPlanTicket,
     ) -> (BTreeMap<Hash384, RawWorkPayload>, BTreeSet<Hash384>) {
-        match self.prefetch.take() {
-            Some(prefetch)
-                if prefetch.cut_id == ticket.cut_id && prefetch.cut_height == ticket.cut_height =>
-            {
-                (prefetch.received, prefetch.in_flight)
-            }
-            _ => Default::default(),
+        if self
+            .prefetch
+            .front()
+            .is_some_and(|prefetch| prefetch.is_for(ticket.cut_id, ticket.cut_height))
+        {
+            let prefetch = self
+                .prefetch
+                .pop_front()
+                .expect("the first prefetch was checked above");
+            return (prefetch.received, prefetch.in_flight);
         }
+        self.prefetch.clear();
+        Default::default()
+    }
+
+    /// The prefetch a ticket of owner 0 asks for, if it is still on its way.
+    fn prefetch_of(&self, ticket: WorkTicket) -> Option<usize> {
+        if ticket.session_generation != self.generation || ticket.sync_epoch != self.sync_epoch {
+            return None;
+        }
+        self.prefetch.iter().position(|prefetch| {
+            prefetch.is_for(ticket.cut_id, ticket.cut_height)
+                && prefetch.in_flight.contains(&ticket.expected_id)
+        })
     }
 
     /// A body asked for ahead carries owner 0; once its cut is planned, it is that plan's body.
@@ -431,46 +490,41 @@ impl PeerSession {
         }
     }
 
-    fn prefetches(&self, ticket: WorkTicket) -> bool {
-        ticket.session_generation == self.generation
-            && ticket.sync_epoch == self.sync_epoch
-            && self.prefetch.as_ref().is_some_and(|prefetch| {
-                prefetch.cut_id == ticket.cut_id
-                    && prefetch.cut_height == ticket.cut_height
-                    && prefetch.in_flight.contains(&ticket.expected_id)
-            })
-    }
-
+    /// Bodies of the cuts fetched ahead, the earliest cut first; one request asks for one cut.
     fn take_prefetch_request(
         &mut self,
         bodies: usize,
         holds: &mut impl FnMut(&WorkTicket) -> bool,
     ) -> Option<WorkSyncRequest> {
         let (session_generation, sync_epoch) = (self.generation, self.sync_epoch);
-        let prefetch = self.prefetch.as_mut()?;
-        let mut tickets = Vec::new();
-        let mut index = 0;
-        while tickets.len() < bodies && index < prefetch.queued.len() {
-            let ticket = WorkTicket {
-                owner: 0,
-                session_generation,
-                sync_epoch,
-                cut_id: prefetch.cut_id,
-                cut_height: prefetch.cut_height,
-                expected_id: prefetch.queued[index],
-            };
-            if !holds(&ticket) {
-                index += 1;
-                continue;
+        for prefetch in &mut self.prefetch {
+            let mut tickets = Vec::new();
+            let mut index = 0;
+            while tickets.len() < bodies && index < prefetch.queued.len() {
+                let ticket = WorkTicket {
+                    owner: 0,
+                    session_generation,
+                    sync_epoch,
+                    cut_id: prefetch.cut_id,
+                    cut_height: prefetch.cut_height,
+                    expected_id: prefetch.queued[index],
+                };
+                if !holds(&ticket) {
+                    index += 1;
+                    continue;
+                }
+                let expected_id = prefetch
+                    .queued
+                    .remove(index)
+                    .expect("the index is in the queue");
+                prefetch.in_flight.insert(expected_id);
+                tickets.push(ticket);
             }
-            let expected_id = prefetch
-                .queued
-                .remove(index)
-                .expect("the index is in the queue");
-            prefetch.in_flight.insert(expected_id);
-            tickets.push(ticket);
+            if !tickets.is_empty() {
+                return Some(WorkSyncRequest { tickets });
+            }
         }
-        (!tickets.is_empty()).then_some(WorkSyncRequest { tickets })
+        None
     }
 
     /// Notes how long the worker took to plan the leading cut.

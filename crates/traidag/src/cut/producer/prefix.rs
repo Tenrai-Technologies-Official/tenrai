@@ -131,12 +131,7 @@ impl ExecutedPrefix {
     where
         R: NodeReader + OrderedIndexNodeReader,
     {
-        let staged: std::collections::BTreeMap<Hash384, Vec<u8>> = self
-            .prepared
-            .state_nodes()
-            .map(|(id, bytes)| (id, bytes.to_vec()))
-            .collect();
-        let reader = crate::state::StagedNodeReader::new(base, &staged);
+        let reader = self.prepared.staged_reader(base);
         let mut unspent = std::collections::BTreeSet::new();
         for outpoint in outpoints {
             if self.prepared.utxos().get(&reader, outpoint)?.is_some() {

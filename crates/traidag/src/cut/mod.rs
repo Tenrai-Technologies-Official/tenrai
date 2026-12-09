@@ -128,7 +128,8 @@ pub use finality_history::{
     MAX_FINALITY_HISTORY_PEAKS, MAX_FINALITY_HISTORY_PROOF_BYTES, MAX_FINALITY_HISTORY_PROOF_DEPTH,
 };
 pub use finalized_cut_proof::{
-    FinalityTracker, FinalityTrackerError, FinalizedCutProof, finality_source_height,
+    FINALITY_ANCHOR_RECORD_BYTES, FinalityTracker, FinalityTrackerError, FinalizedCutProof,
+    finality_source_height,
 };
 pub use parent_precommit_receipt::{
     PARENT_PRECOMMIT_RECEIPT_DOMAIN, PARENT_PRECOMMIT_RECEIPT_MIN_BYTES,

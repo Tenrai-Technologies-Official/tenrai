@@ -20,6 +20,9 @@ use crate::{
 use thiserror::Error;
 
 const FINALIZED_CUT_PROOF_VERSION: u16 = 1;
+/// Genesis ID, head record and state commitment of a stored finality anchor.
+pub const FINALITY_ANCHOR_RECORD_BYTES: usize =
+    48 + super::FINALIZED_HEAD_RECORD_BYTES + super::STATE_COMMITMENT_BYTES;
 
 /// The bridge anchor whose state records the committee of `height`: the last cut of the epoch
 /// before it, or genesis in the first epoch.
@@ -158,6 +161,8 @@ pub enum FinalityTrackerError {
     Behind,
     #[error("the cut needs a later anchor; take the bridges up to height {0} first")]
     NeedsBridge(u64),
+    #[error("the stored finality anchor is malformed or belongs to another Genesis")]
+    AnchorRecord,
 }
 
 /// Tracks verified finality from the client's trust anchor.
@@ -197,6 +202,43 @@ impl FinalityTracker {
                 state,
             )?,
         })
+    }
+
+    /// The anchor this client verified, to keep under its own authenticated encryption: the
+    /// trusted Genesis, the head and the state that head commits.
+    pub fn anchor_record(&self) -> Vec<u8> {
+        let mut record = Vec::with_capacity(FINALITY_ANCHOR_RECORD_BYTES);
+        record.extend_from_slice(self.anchor.genesis_id().as_bytes());
+        record.extend_from_slice(&self.anchor.head().encode());
+        record.extend_from_slice(&self.anchor.state().encode());
+        record
+    }
+
+    /// Takes back an anchor that `anchor_record` wrote and the caller opened from its own
+    /// authenticated encryption, so its authentication shows this client verified it. It must name
+    /// `bundle`'s Genesis and its head must commit its state; bytes a peer sends must never reach
+    /// this.
+    pub fn from_authenticated_record(
+        bundle: TrustedGenesisFinalityBundle,
+        record: &[u8],
+    ) -> Result<Self, FinalityTrackerError> {
+        if record.len() != FINALITY_ANCHOR_RECORD_BYTES {
+            return Err(FinalityTrackerError::AnchorRecord);
+        }
+        let (genesis, rest) = record.split_at(48);
+        let (head, state) = rest.split_at(super::FINALIZED_HEAD_RECORD_BYTES);
+        if genesis != bundle.descriptor().genesis_id().as_bytes() {
+            return Err(FinalityTrackerError::AnchorRecord);
+        }
+        let head = FinalizedHead::decode_record(head)
+            .map_err(|_| FinalityTrackerError::AnchorRecord)?
+            .into_head();
+        let state =
+            StateCommitment::from_bytes(state).map_err(|_| FinalityTrackerError::AnchorRecord)?;
+        if head.chain_id() != bundle.rules().chain_id() {
+            return Err(FinalityTrackerError::AnchorRecord);
+        }
+        Self::restored(bundle, head, state)
     }
 
     pub const fn rules(&self) -> RuleSchedule {

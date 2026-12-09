@@ -7,8 +7,8 @@ use tenrai_traidag::{OutPoint, StateCommitment};
 /// Outputs waiting at most; the cut prefix loads what does not fit.
 const QUEUED: usize = 1 << 16;
 
-/// Threads one load reads on, so the reads of the cut itself keep most of the disk.
-const READERS: usize = 4;
+/// Threads one load reads on, all of the speculative readers; the cut's own reads have more.
+const READERS: usize = 8;
 
 /// Outputs loaded between two looks at whether the engine stopped.
 const CHUNK: usize = 1_024;

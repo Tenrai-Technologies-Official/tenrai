@@ -71,8 +71,11 @@ impl PrivateItemExecutionVerifier {
             self.pending = Some((expected, height));
         }
         let finality = &mut self.finality;
-        let bridge_limits =
-            CertifiedSnapshotBridgeLimits::new(1, MAX_FINALITY_BYTES).map_err(refused)?;
+        let bridge_limits = CertifiedSnapshotBridgeLimits::new(
+            tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
+            MAX_FINALITY_BYTES,
+        )
+        .map_err(refused)?;
         while finality.needs_bridge_for(height).map_err(refused)? {
             if !budget.take_bridge() {
                 return Ok(None);

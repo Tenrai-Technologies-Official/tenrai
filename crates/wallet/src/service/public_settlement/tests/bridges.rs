@@ -8,6 +8,15 @@ use tenrai_traidag::{
     UtxoMemoryNodeStore, next_snapshot_bridge_anchor_height,
 };
 pub(super) fn chain(count: usize) -> (Proofs, Vec<Reply>) {
+    chain_answered(count, false)
+}
+
+/// As `chain`, with every link in one answer, as a node serves a long chain at once.
+pub(super) fn chain_in_one_answer(count: usize) -> (Proofs, Vec<Reply>) {
+    chain_answered(count, true)
+}
+
+fn chain_answered(count: usize, one_answer: bool) -> (Proofs, Vec<Reply>) {
     let mut basis = Basis::new();
     let sent = basis.sent();
     let (mut map, mut nodes) = (UtxoMap::empty(), UtxoMemoryNodeStore::default());
@@ -20,6 +29,13 @@ pub(super) fn chain(count: usize) -> (Proofs, Vec<Reply>) {
     let mut replies = Vec::new();
     let mut tracker = FinalityTracker::from_trust_root(basis.trust).unwrap();
     let limits = CertifiedSnapshotBridgeLimits::new(1, MAX_PROOF_BYTES).unwrap();
+    let all = CertifiedSnapshotBridgeLimits::new(
+        tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
+        MAX_PROOF_BYTES,
+    )
+    .unwrap();
+    let (first, first_head) = (source, source_head);
+    let mut links = Vec::new();
     for index in 0..count {
         let height = next_snapshot_bridge_anchor_height(basis.rules, source_head.height()).unwrap();
         let epoch = basis
@@ -75,17 +91,27 @@ pub(super) fn chain(count: usize) -> (Proofs, Vec<Reply>) {
             range,
             basis.witness(source, &snapshot),
         );
-        let bridge = CertifiedSnapshotBridge::new(source, vec![link], limits).unwrap();
-        let bytes = bridge.encode(basis.rules, limits).unwrap();
-        assert_eq!(
-            tracker.advance(&bytes).unwrap(),
-            height,
-            "fixture bridge must authenticate before testing metadata poisoning"
-        );
-        replies.push(Reply::Bridge(json!({"api_version":1,"source_height":source_head.height(),"target_height":height,"bytes":hex::encode(bytes)})));
+        if one_answer {
+            links.push(link);
+        } else {
+            let bridge = CertifiedSnapshotBridge::new(source, vec![link], limits).unwrap();
+            let bytes = bridge.encode(basis.rules, limits).unwrap();
+            assert_eq!(
+                tracker.advance(&bytes).unwrap(),
+                height,
+                "fixture bridge must authenticate before testing metadata poisoning"
+            );
+            replies.push(Reply::Bridge(json!({"api_version":1,"source_height":source_head.height(),"target_height":height,"bytes":hex::encode(bytes)})));
+        }
         source = state;
         source_head = head;
         snapshot = next;
+    }
+    if one_answer {
+        let bridge = CertifiedSnapshotBridge::new(first, links, all).unwrap();
+        let bytes = bridge.encode(basis.rules, all).unwrap();
+        assert_eq!(tracker.advance(&bytes).unwrap(), source_head.height());
+        replies.push(Reply::Bridge(json!({"api_version":1,"source_height":first_head.height(),"target_height":source_head.height(),"bytes":hex::encode(bytes)})));
     }
     let height = source_head.height() + 1;
     let state = basis.state(height, &map, &nodes, source.epoch_state_root());

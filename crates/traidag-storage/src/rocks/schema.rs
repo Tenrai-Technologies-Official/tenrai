@@ -213,6 +213,14 @@ pub(super) fn open_files() -> i32 {
     file_budget::for_limit(tenrai_platform::open_file_limit())
 }
 
+/// What the file limit leaves a checkpoint opened beside the store, after the store's own tables.
+pub(super) fn checkpoint_open_files() -> i32 {
+    let own = u64::try_from(open_files()).unwrap_or(0);
+    file_budget::for_limit(
+        tenrai_platform::open_file_limit().map(|limit| limit.saturating_sub(own)),
+    )
+}
+
 pub(super) fn options(create: bool, path: &Path) -> Options {
     let mut options = Options::default();
     options.create_if_missing(create);

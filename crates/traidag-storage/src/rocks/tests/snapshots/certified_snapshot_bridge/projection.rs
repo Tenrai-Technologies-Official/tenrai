@@ -119,6 +119,70 @@ fn an_imported_multilink_bridge_continues_from_each_exact_interior_head_without_
 }
 
 #[test]
+fn a_projection_continues_through_the_stored_segments_that_follow_it() {
+    let (profile, genesis, checkpoint, first, second) = sequential_bridge_fixture();
+    let path = test_directory("bridge-prefix-chained");
+    let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
+    let limits = CertifiedSnapshotBridgeLimits::standard();
+    store
+        .store_certified_snapshot_bridge_from_checkpoint(
+            genesis,
+            profile.into(),
+            checkpoint,
+            &first,
+            limits,
+        )
+        .unwrap();
+    let anchor = first
+        .verify_from_checkpoint(profile.into(), genesis, checkpoint, limits)
+        .unwrap();
+    store
+        .store_certified_snapshot_bridge_from_anchor(
+            genesis,
+            profile.into(),
+            anchor,
+            &second,
+            limits,
+        )
+        .unwrap();
+
+    let (source, target, bytes) = store
+        .certified_snapshot_bridge_prefix_after(profile.into(), checkpoint.head(), 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, checkpoint.head());
+    let chained = CertifiedSnapshotBridge::decode(profile.into(), &bytes, limits).unwrap();
+    assert_eq!(
+        chained.links().len(),
+        first.links().len() + second.links().len(),
+        "one answer carries both stored segments"
+    );
+    let last = FinalizedHead::from_candidate(second.links().last().unwrap().target());
+    assert_eq!(target, last);
+    let reached = chained
+        .verify_from_checkpoint(profile.into(), genesis, checkpoint, limits)
+        .unwrap();
+    assert_eq!(
+        reached.head(),
+        last,
+        "the joined answer verifies as one bridge"
+    );
+
+    let (_, one_target, one) = store
+        .certified_snapshot_bridge_prefix_after(profile.into(), checkpoint.head(), 1)
+        .unwrap()
+        .unwrap();
+    let one = CertifiedSnapshotBridge::decode(profile.into(), &one, limits).unwrap();
+    assert_eq!(one.links().len(), 1, "a one-link request gets one link");
+    assert_eq!(
+        one_target,
+        FinalizedHead::from_candidate(first.links()[0].target())
+    );
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn projection_refuses_invalid_limits_foreign_context_forged_heads_and_height_overflow() {
     let (profile, genesis, checkpoint, bridge) = joined_fixture();
     let path = test_directory("bridge-prefix-refusals");

@@ -224,7 +224,19 @@ impl ChainStore {
             (BLOCK_STATUS_MAP, state.block_status_root()),
             (KEY_REGISTRY_MAP, state.key_registry_root()),
         ];
-        Ok(self.store.preload_shallow_trie(&roots, stop))
+        let newest = || {
+            let state = self
+                .store
+                .finalized_state(self.genesis, self.rules)
+                .ok()?
+                .state();
+            Some(vec![
+                state.utxo().root(),
+                state.block_status_root(),
+                state.key_registry_root(),
+            ])
+        };
+        Ok(self.store.preload_shallow_trie(&roots, &newest, stop))
     }
 
     /// The RocksDB tickers, where a measurement build keeps statistics.

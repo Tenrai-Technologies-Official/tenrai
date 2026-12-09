@@ -128,7 +128,7 @@ impl Server {
                     Reply::Bridge(value) => {
                         assert_eq!(request.method, "GET");
                         assert!(request.target.starts_with("/v1/finality/bridge?after="));
-                        assert!(request.target.ends_with("&max_links=1"));
+                        assert!(request.target.ends_with("&max_links=64"));
                         (value, 0)
                     }
                 };

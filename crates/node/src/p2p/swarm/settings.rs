@@ -224,6 +224,12 @@ fn configured_bootstrap_responder(
         .require_retention_provider()
         .map_err(io_other)?;
     let Some(package_dir) = &config.snapshot_package_dir else {
+        // A node that writes no packages keeps no checkpoint for one.
+        node.chain_store()
+            .map_err(host_error)?
+            .store()
+            .remove_export_checkpoints_except(None)
+            .map_err(io_other)?;
         return Ok(None);
     };
     std::fs::create_dir_all(package_dir)?;

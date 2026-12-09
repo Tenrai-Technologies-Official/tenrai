@@ -8,10 +8,10 @@ use super::snapshot_limits::{
 use crate::StorageMode;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tenrai_traidag::FinalizedHead;
+use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
 use tenrai_traidag_storage::{
     BootstrapBundlePackage, FinalizedStateLocator, SnapshotPackageJob, SnapshotPackageWriteError,
-    StateHistoryError,
+    StateHistoryError, StateHistoryPin, TraiDagStore,
 };
 use thiserror::Error;
 
@@ -75,34 +75,25 @@ pub(crate) fn export_snapshot_package(
         height: head.height(),
         source,
     };
-    // Skip the package if the epoch-end state has already been released.
-    // This can happen after prolonged catch-up or a slow export.
-    if let Err(error) = store.finalized_state_at(genesis, rules, locator) {
-        tracing::warn!(
-            height = head.height(),
-            %error,
-            "snapshot package skipped: the state of this epoch end is gone here"
-        );
-        fs::remove_dir_all(&staging_root)?;
-        return Ok(None);
-    }
-    // An epoch-end state can outlast the older cuts needed for its package.
-    // A rebuild cannot recover those cuts after release.
-    let kept = match store
-        .snapshot_state_floor(genesis, rules, locator)
-        .and_then(|floor| store.pin_state_history(floor))
-    {
-        Ok(kept) => kept,
-        Err(error @ StateHistoryError::Released { .. }) => {
-            tracing::warn!(
-                height = head.height(),
-                %error,
-                "snapshot package skipped: the cuts below this epoch end are gone here"
-            );
+    if !store.has_export_checkpoint(head.height()) {
+        store.remove_export_checkpoints_except(None)?;
+        let Some(kept) = pin_epoch_end(chain, head, locator)? else {
             fs::remove_dir_all(&staging_root)?;
             return Ok(None);
+        };
+        // From here on the checkpoint holds the epoch end and the cuts below it, also across a
+        // restart, so the store lets go of them at its own pace.
+        store.write_export_checkpoint(head.height())?;
+        drop(kept);
+        store.note_package_anchors_read(head.height());
+    }
+    // A checkpoint that cannot be read goes, so the next attempt starts from the store again.
+    let exported = match store.open_export_checkpoint(head.height()) {
+        Ok(exported) => exported,
+        Err(error) => {
+            store.remove_export_checkpoints_except(None)?;
+            return Err(error.into());
         }
-        Err(source) => return Err(history(source)),
     };
     let earlier = newest_earlier_package(root, head.height(), chain);
     let job = SnapshotPackageJob {
@@ -112,21 +103,19 @@ pub(crate) fn export_snapshot_package(
         scratch: &scratch,
         root: &staging,
     };
-    // Keep epoch-end package export off the cut-installation thread.
-    let written = std::thread::scope(|scope| {
-        let writing = std::thread::Builder::new()
-            .name("snapshot package".to_owned())
-            .spawn_scoped(scope, || {
-                tenrai_platform::step_back_this_thread();
-                store.write_snapshot_package(genesis, rules, locator, job, kept)
-            })?;
-        let written = writing
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        Ok::<_, std::io::Error>(written)
-    })?;
+    let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job);
+    drop(exported);
+    let written = match outcome? {
+        FromCheckpoint::Written(written) => written,
+        FromCheckpoint::Unusable(source) => {
+            store.remove_export_checkpoints_except(None)?;
+            fs::remove_dir_all(&staging_root)?;
+            return Err(history(source));
+        }
+    };
     if let Err(error) = written {
-        // Discard the unpublished export if it misses the retention window.
+        // The checkpoint stays for the next attempt, after a restart too; the next epoch end
+        // replaces it.
         if let Err(cleanup) = fs::remove_dir_all(&staging_root) {
             tracing::warn!(error = %cleanup, "a failed snapshot package could not be removed");
         }
@@ -139,8 +128,83 @@ pub(crate) fn export_snapshot_package(
             .map_err(SnapshotPackageWriteError::from)?;
     store.record_retention_package_install(head.height(), package.manifest_commitment())?;
     fs::remove_dir_all(&staging_root)?;
+    store.remove_export_checkpoints_except(None)?;
     prune_installed_packages(chain, root)?;
     Ok(Some(target))
+}
+
+/// What writing a package from a checkpoint came to: the package or the writer's error, or a
+/// checkpoint that does not hold the epoch end, which then goes.
+enum FromCheckpoint {
+    Written(Result<BootstrapBundlePackage, SnapshotPackageWriteError>),
+    Unusable(StateHistoryError),
+}
+
+fn write_from_checkpoint(
+    exported: &TraiDagStore,
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    locator: FinalizedStateLocator,
+    job: SnapshotPackageJob<'_>,
+) -> std::io::Result<FromCheckpoint> {
+    let kept = match exported
+        .snapshot_state_floor(genesis, rules, locator)
+        .and_then(|floor| exported.pin_state_history(floor))
+    {
+        Ok(kept) => kept,
+        Err(error) => return Ok(FromCheckpoint::Unusable(error)),
+    };
+    // Keep epoch-end package export off the cut-installation thread.
+    std::thread::scope(|scope| {
+        let writing = std::thread::Builder::new()
+            .name("snapshot package".to_owned())
+            .spawn_scoped(scope, || {
+                tenrai_platform::step_back_this_thread();
+                exported.write_snapshot_package(genesis, rules, locator, job, kept)
+            })?;
+        let written = writing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Ok(FromCheckpoint::Written(written))
+    })
+}
+
+/// Holds the state of the epoch end `head` and the cuts below it that its package reads, or
+/// `None` when this store let go of them already, as after a long catch-up.
+fn pin_epoch_end<'store>(
+    chain: &'store ChainStore,
+    head: FinalizedHead,
+    locator: FinalizedStateLocator,
+) -> Result<Option<StateHistoryPin<'store>>, SnapshotPackageExportError> {
+    let (genesis, rules, store) = (chain.genesis(), chain.rules(), chain.store());
+    if let Err(error) = store.finalized_state_at(genesis, rules, locator) {
+        tracing::warn!(
+            height = head.height(),
+            %error,
+            "snapshot package skipped: the state of this epoch end is gone here"
+        );
+        return Ok(None);
+    }
+    // An epoch-end state can outlast the older cuts needed for its package.
+    // A rebuild cannot recover those cuts after release.
+    match store
+        .snapshot_state_floor(genesis, rules, locator)
+        .and_then(|floor| store.pin_state_history(floor))
+    {
+        Ok(kept) => Ok(Some(kept)),
+        Err(error @ StateHistoryError::Released { .. }) => {
+            tracing::warn!(
+                height = head.height(),
+                %error,
+                "snapshot package skipped: the cuts below this epoch end are gone here"
+            );
+            Ok(None)
+        }
+        Err(source) => Err(SnapshotPackageExportError::History {
+            height: head.height(),
+            source,
+        }),
+    }
 }
 
 /// Called under the package lifecycle lock after a durably installed export.

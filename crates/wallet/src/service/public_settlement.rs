@@ -11,7 +11,6 @@ use tenrai_traidag::{
 };
 
 const MAX_PROOF_BYTES: usize = 1 << 20;
-const BRIDGES_PER_POLL: usize = 8;
 const PRESENCE_PAGE: usize = tenrai_client_api::MAX_UTXO_MEMBERSHIP_PROOFS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -265,6 +264,12 @@ impl PublicSendVerifier {
     pub fn conflict(&self) -> Option<&VerifiedPublicConflict> {
         self.conflict.as_ref()
     }
+    /// The anchor this verifier reached, to keep under the wallet's own authenticated encryption
+    /// and to start the next session from.
+    pub fn finality(&self) -> FinalityTracker {
+        self.tracker
+    }
+
     pub(crate) fn tracker_and_trust(&self) -> (FinalityTracker, TrustedGenesisFinalityBundle) {
         (self.tracker, self.trust)
     }
@@ -394,8 +399,14 @@ impl PublicSendVerifier {
                 "the public settlement locator regresses behind certified progress",
             ));
         }
-        let limits = CertifiedSnapshotBridgeLimits::new(1, MAX_PROOF_BYTES).map_err(refused)?;
-        for _ in 0..BRIDGES_PER_POLL {
+        let limits = CertifiedSnapshotBridgeLimits::new(
+            tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
+            MAX_PROOF_BYTES,
+        )
+        .map_err(refused)?;
+        // As many bridges as the poll's time allows: each one moves the anchor on, and the
+        // anchor is kept, so the next poll goes on from it.
+        loop {
             if !self.tracker.needs_bridge_for(height).map_err(refused)? {
                 break;
             }

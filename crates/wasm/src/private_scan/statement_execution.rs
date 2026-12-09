@@ -283,8 +283,11 @@ pub(super) fn bounded_bridge(
         ));
     }
     let bytes = bounded_hex(&served.bytes)?;
-    let limits = CertifiedSnapshotBridgeLimits::new(1, MAX_FINALITY_BYTES)
-        .map_err(|_| ApiError::Response)?;
+    let limits = CertifiedSnapshotBridgeLimits::new(
+        tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
+        MAX_FINALITY_BYTES,
+    )
+    .map_err(|_| ApiError::Response)?;
     let bridge = CertifiedSnapshotBridge::decode(finality.rules(), &bytes, limits)
         .map_err(|error| refused(&error.to_string()))?;
     let target = bridge
@@ -592,7 +595,7 @@ impl PrivateScan {
         let request = if context.needs_bridge()? {
             ProofRequest::Bridge {
                 after: hex::encode(context.finality.anchor().head().encode()),
-                max_links: 1,
+                max_links: tenrai_traidag::MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
             }
         } else {
             ProofRequest::Ready

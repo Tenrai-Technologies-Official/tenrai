@@ -1,7 +1,9 @@
-//! Read-only bounded projection of a stored verified bridge. No index or record is rewritten.
+//! Read-only bounded projection of stored verified bridges, one after another. No index or
+//! record is rewritten.
 use super::*;
 use tenrai_traidag::{
-    MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS, ResolvedFinalizedState, next_snapshot_bridge_anchor_height,
+    CertifiedSnapshotBridgeLink, MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS, ResolvedFinalizedState,
+    next_snapshot_bridge_anchor_height,
 };
 
 const MAX_PROJECTION_KEYS: usize = 64;
@@ -34,9 +36,10 @@ impl TraiDagStore {
     /// Binary response ceiling; hexadecimal plus DTO metadata fits a 2 MiB client response cap.
     pub const MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES: usize = 768 * 1024;
 
-    /// Return a bounded bridge prefix from an exact source or signed interior head.
-    /// Check at most 64 target keys and decode at most one stored segment. The reply
-    /// is capped at 768 KiB. Report inconsistent history or exhausted lookup budget as errors.
+    /// Return a bounded bridge prefix from an exact source or signed interior head, continued
+    /// through the stored segments that follow it. Check at most 64 target keys for the first
+    /// segment and follow the others by their exact successor index. The reply is capped at
+    /// 768 KiB. Report inconsistent history or exhausted lookup budget as errors.
     pub fn certified_snapshot_bridge_prefix_after(
         &self,
         rules: RuleSchedule,
@@ -61,7 +64,9 @@ impl TraiDagStore {
                 .db
                 .get_cf(&column, key.encode())?
                 .ok_or(CertifiedSnapshotBridgeStoreError::MissingSuccessorRecord)?;
-            return project(rules, after, key, &encoded, maximum_links).map(Some);
+            return self
+                .chained_projection(rules, after, key, &encoded, maximum_links)
+                .map(Some);
         }
         let mut target = after.height();
         let mut examined = 0;
@@ -96,7 +101,10 @@ impl TraiDagStore {
                         .value()
                         .ok_or(CertifiedSnapshotBridgeStoreError::MissingSuccessorRecord)?;
                     // Exactly one decode: a mismatch refuses this inconsistent local history.
-                    return project(rules, after, key, encoded, maximum_links).map(Some);
+                    let encoded = encoded.to_vec();
+                    return self
+                        .chained_projection(rules, after, key, &encoded, maximum_links)
+                        .map(Some);
                 }
                 iterator.next();
             }
@@ -106,13 +114,73 @@ impl TraiDagStore {
     }
 }
 
-fn project(
+impl TraiDagStore {
+    /// The links from `after` in the stored record `key`, followed by those of the records that
+    /// continue from its target, each checked as the first one is, until `maximum_links` or the
+    /// response ceiling is reached.
+    fn chained_projection(
+        &self,
+        rules: RuleSchedule,
+        after: FinalizedHead,
+        key: CertifiedSnapshotBridgeKey,
+        encoded: &[u8],
+        maximum_links: u32,
+    ) -> Result<(FinalizedHead, FinalizedHead, Vec<u8>), CertifiedSnapshotBridgeStoreError> {
+        let maximum = usize::try_from(maximum_links).map_err(|_| {
+            CertifiedSnapshotBridgeStoreError::ProjectionLimit {
+                maximum: MAX_CERTIFIED_SNAPSHOT_BRIDGE_LINKS,
+            }
+        })?;
+        let (source_state, mut links, mut reached) = record_links(rules, after, key, encoded)?;
+        let mut stored_bytes = encoded.len();
+        let column = self.cf(schema::CF_SNAPSHOT_BRIDGE)?;
+        while links.len() < maximum && stored_bytes < Self::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES {
+            let Some(next) = self.certified_snapshot_bridge_successor(reached)? else {
+                break;
+            };
+            if !key_context(rules, next) {
+                return Err(CertifiedSnapshotBridgeStoreError::KeyMismatch);
+            }
+            let encoded = self
+                .db
+                .get_cf(&column, next.encode())?
+                .ok_or(CertifiedSnapshotBridgeStoreError::MissingSuccessorRecord)?;
+            let (_, more, target) = record_links(rules, reached, next, &encoded)?;
+            stored_bytes = stored_bytes.saturating_add(encoded.len());
+            links.extend(more);
+            reached = target;
+        }
+        let response_limits = CertifiedSnapshotBridgeLimits::new(
+            maximum_links,
+            Self::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES,
+        )
+        .map_err(CertifiedSnapshotBridgeError::from)?;
+        let prefix =
+            CertifiedSnapshotBridge::bounded_prefix(rules, source_state, &links, response_limits)?;
+        let target = prefix
+            .links()
+            .last()
+            .map(|link| FinalizedHead::from_candidate(link.target()))
+            .ok_or(CertifiedSnapshotBridgeStoreError::ProjectionSourceMismatch)?;
+        Ok((after, target, prefix.encode(rules, response_limits)?))
+    }
+}
+
+/// The links from `after` on in the stored record `key`, the state they start from and the head
+/// the record ends at, once the record matches its key and its links follow one another.
+fn record_links(
     rules: RuleSchedule,
     after: FinalizedHead,
     key: CertifiedSnapshotBridgeKey,
     encoded: &[u8],
-    maximum_links: u32,
-) -> Result<(FinalizedHead, FinalizedHead, Vec<u8>), CertifiedSnapshotBridgeStoreError> {
+) -> Result<
+    (
+        StateCommitment,
+        Vec<CertifiedSnapshotBridgeLink>,
+        FinalizedHead,
+    ),
+    CertifiedSnapshotBridgeStoreError,
+> {
     let limits = CertifiedSnapshotBridgeLimits::standard();
     if encoded.len() > limits.maximum_encoded_bytes() {
         return Err(CertifiedSnapshotBridgeStoreError::EncodedBytesLimit);
@@ -148,18 +216,10 @@ fn project(
     let links = stored
         .links()
         .get(start..)
-        .ok_or(CertifiedSnapshotBridgeStoreError::ProjectionSourceMismatch)?;
-    let response_limits = CertifiedSnapshotBridgeLimits::new(
-        maximum_links,
-        TraiDagStore::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES,
-    )
-    .map_err(CertifiedSnapshotBridgeError::from)?;
-    let prefix =
-        CertifiedSnapshotBridge::bounded_prefix(rules, source_state, links, response_limits)?;
-    let target = prefix
-        .links()
-        .last()
-        .map(|link| FinalizedHead::from_candidate(link.target()))
-        .ok_or(CertifiedSnapshotBridgeStoreError::ProjectionSourceMismatch)?;
-    Ok((after, target, prefix.encode(rules, response_limits)?))
+        .ok_or(CertifiedSnapshotBridgeStoreError::ProjectionSourceMismatch)?
+        .to_vec();
+    if links.is_empty() {
+        return Err(CertifiedSnapshotBridgeStoreError::ProjectionSourceMismatch);
+    }
+    Ok((source_state, links, prior))
 }

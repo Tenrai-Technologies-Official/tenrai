@@ -1,8 +1,9 @@
 //! Warm the upper trie levels in the decoded state cache.
 
 use super::TraiDagStore;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::patricia::walk::{WalkPlace, nodes_below};
 use tenrai_traidag::patricia::{KEY_BYTES, NodeReader, PatriciaConfig, node_depth};
@@ -18,36 +19,81 @@ const SUBTREES: usize = 256;
 const FILL_PERCENT: usize = 90;
 /// What a branch or an extension costs the shallow part at most, with the cache's own overhead.
 const NODE_COST: usize = 320;
+/// How long the newest roots stay in use: asking for them takes the lock cut installs take.
+const NEWEST_FOR: Duration = Duration::from_secs(1);
 
 /// What one preload read.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShallowPreload {
     pub nodes: u64,
     pub bytes: u64,
+    /// Nodes the store let go while the walk ran, looked up again in the newest state.
+    pub replaced: u64,
     /// Every map was read down to the shallow depth.
     pub complete: bool,
 }
 
+/// The roots of the walked maps, in the order the walk got them, as the newest state has them.
+pub type NewestRoots<'a> = dyn Fn() -> Option<Vec<Hash384>> + Sync + 'a;
+
 type Pending = Vec<(WalkPlace, Hash384)>;
 
+/// The newest roots, asked for at most once in `NEWEST_FOR`.
+struct Newest<'a> {
+    ask: &'a NewestRoots<'a>,
+    known: Mutex<Option<(Instant, Vec<Hash384>)>>,
+}
+
+/// One map's walk.
+struct Walk<'a> {
+    config: PatriciaConfig,
+    /// The map's place among the roots.
+    map: usize,
+    newest: &'a Newest<'a>,
+    depth: u16,
+    stop: &'a AtomicBool,
+    counts: &'a Counts,
+}
+
+#[derive(Default)]
+struct Counts {
+    nodes: AtomicU64,
+    bytes: AtomicU64,
+    replaced: AtomicU64,
+}
+
 impl TraiDagStore {
-    /// Warm the given roots until shutdown or until the cache is nearly full.
+    /// Warm the given roots until shutdown or until the cache is nearly full. A walk on a slow
+    /// disk can outlast the old states the store keeps: each subtree starts from the newest
+    /// state, and a node the store let go meanwhile is looked up there again.
     pub fn preload_shallow_trie(
         &self,
         roots: &[(PatriciaConfig, Hash384)],
+        newest: &NewestRoots<'_>,
         stop: &AtomicBool,
     ) -> ShallowPreload {
         let depth = self.nodes().shallow_depth();
-        let nodes = AtomicU64::new(0);
-        let bytes = AtomicU64::new(0);
+        let counts = Counts::default();
+        let newest = Newest {
+            ask: newest,
+            known: Mutex::new(None),
+        };
         let mut complete = true;
-        for (config, root) in roots {
+        for (map, (config, root)) in roots.iter().enumerate() {
+            let walk = Walk {
+                config: *config,
+                map,
+                newest: &newest,
+                depth,
+                stop,
+                counts: &counts,
+            };
             let mut level: Pending = vec![(([0; KEY_BYTES], 0), *root)];
             // Down to enough subtrees for the readers, one level at a time.
             while !level.is_empty() && level.len() < SUBTREES {
-                match self.preload_batch(*config, &level, depth, stop, (&nodes, &bytes)) {
+                match self.preload_batch(&walk, &level) {
                     Some(below) => level = below,
-                    None => return ShallowPreload::ended(&nodes, &bytes, false),
+                    None => return counts.ended(false),
                 }
             }
             let queue = Mutex::new(level);
@@ -61,14 +107,19 @@ impl TraiDagStore {
                         // The node's own work goes first.
                         tenrai_platform::step_back_this_thread();
                         tenrai_platform::yield_disk_this_thread();
-                        while let Some(subtree) = next_subtree(&queue) {
-                            if !self.preload_subtree(
-                                *config,
-                                subtree,
-                                depth,
-                                stop,
-                                (&nodes, &bytes),
-                            ) {
+                        while let Some((place, _)) = next_subtree(&queue) {
+                            let subtree = match walk
+                                .newest_root()
+                                .and_then(|root| self.newest_place(&walk, root, place))
+                            {
+                                Some(Some(subtree)) if subtree.0.1 <= depth => subtree,
+                                Some(_) => continue,
+                                None => {
+                                    ended.store(true, Ordering::Release);
+                                    return;
+                                }
+                            };
+                            if !self.preload_subtree(&walk, subtree) {
                                 ended.store(true, Ordering::Release);
                                 return;
                             }
@@ -81,21 +132,14 @@ impl TraiDagStore {
                 break;
             }
         }
-        ShallowPreload::ended(&nodes, &bytes, complete)
+        counts.ended(complete)
     }
 
     /// Depth first through one subtree, a batch of a level at a time; `false` once it has to end.
-    fn preload_subtree(
-        &self,
-        config: PatriciaConfig,
-        subtree: (WalkPlace, Hash384),
-        depth: u16,
-        stop: &AtomicBool,
-        counts: (&AtomicU64, &AtomicU64),
-    ) -> bool {
+    fn preload_subtree(&self, walk: &Walk<'_>, subtree: (WalkPlace, Hash384)) -> bool {
         let mut stack = vec![vec![subtree]];
         while let Some(batch) = stack.pop() {
-            let Some(below) = self.preload_batch(config, &batch, depth, stop, counts) else {
+            let Some(below) = self.preload_batch(walk, &batch) else {
                 return false;
             };
             stack.extend(below.chunks(BATCH).map(<[_]>::to_vec));
@@ -103,17 +147,11 @@ impl TraiDagStore {
         true
     }
 
-    /// Reads the nodes of `batch` and returns those below them still within `depth`; `None` when the
-    /// preload has to end: stopped, or the shallow part nearly full.
-    fn preload_batch(
-        &self,
-        config: PatriciaConfig,
-        batch: &[(WalkPlace, Hash384)],
-        depth: u16,
-        stop: &AtomicBool,
-        (nodes, bytes): (&AtomicU64, &AtomicU64),
-    ) -> Option<Pending> {
-        if stop.load(Ordering::Acquire)
+    /// Reads the nodes of `batch` and returns those below them still within the depth; `None`
+    /// when the preload has to end: stopped, the shallow part nearly full, or a node of the
+    /// newest state missing.
+    fn preload_batch(&self, walk: &Walk<'_>, batch: &[(WalkPlace, Hash384)]) -> Option<Pending> {
+        if walk.stop.load(Ordering::Acquire)
             || self.walks_stopped()
             || !self.nodes().shallow_room_for(
                 batch.iter().map(|(_, id)| id),
@@ -127,37 +165,107 @@ impl TraiDagStore {
         let ids = batch.iter().map(|(_, id)| *id).collect::<Vec<_>>();
         let read = self.state_nodes().read_nodes(&ids).ok()?;
         let mut below = Vec::new();
+        let mut newest = None;
         for ((place, id), node) in batch.iter().zip(read) {
-            let Some(node) = node else { continue };
-            nodes.fetch_add(1, Ordering::Relaxed);
-            bytes.fetch_add(node.len() as u64, Ordering::Relaxed);
-            if node_depth(&node).is_some_and(|split| split < depth) {
+            let Some(node) = node else {
+                // Let go since the walk began: the newest state holds the place, or no key
+                // runs through it any more.
+                let root = match newest {
+                    Some(root) => root,
+                    None => *newest.insert(walk.newest_root()?),
+                };
+                if let Some(found) = self.newest_place(walk, root, *place)? {
+                    if found.1 == *id {
+                        return None;
+                    }
+                    walk.counts.replaced.fetch_add(1, Ordering::Relaxed);
+                    if found.0.1 <= walk.depth {
+                        below.push(found);
+                    }
+                }
+                continue;
+            };
+            walk.counts.nodes.fetch_add(1, Ordering::Relaxed);
+            walk.counts
+                .bytes
+                .fetch_add(node.len() as u64, Ordering::Relaxed);
+            if node_depth(&node).is_some_and(|split| split < walk.depth) {
                 below.extend(
-                    nodes_below(config, *id, &node, *place)
+                    nodes_below(walk.config, *id, &node, *place)
                         .into_iter()
-                        .filter(|((_, at), _)| *at <= depth),
+                        .filter(|((_, at), _)| *at <= walk.depth),
                 );
             }
         }
         Some(below)
     }
+
+    /// The node the newest state, under `root`, has at `place` or, past an extension, the first
+    /// one below it; `Some(None)` when no key runs through the place, `None` when a node on the
+    /// way cannot be read.
+    fn newest_place(
+        &self,
+        walk: &Walk<'_>,
+        root: Hash384,
+        (path, depth): WalkPlace,
+    ) -> Option<Option<(WalkPlace, Hash384)>> {
+        let mut at: (WalkPlace, Hash384) = (([0; KEY_BYTES], 0), root);
+        while at.0.1 < depth {
+            let node = self
+                .state_nodes()
+                .read_nodes(&[at.1])
+                .ok()?
+                .pop()
+                .flatten()?;
+            match nodes_below(walk.config, at.1, &node, at.0)
+                .into_iter()
+                .find(|((below, below_depth), _)| same_bits(below, &path, depth.min(*below_depth)))
+            {
+                Some(next) => at = next,
+                None => return Some(None),
+            }
+        }
+        Some(Some(at))
+    }
 }
 
-impl ShallowPreload {
-    fn ended(nodes: &AtomicU64, bytes: &AtomicU64, complete: bool) -> Self {
-        Self {
-            nodes: nodes.load(Ordering::Relaxed),
-            bytes: bytes.load(Ordering::Relaxed),
+impl Walk<'_> {
+    fn newest_root(&self) -> Option<Hash384> {
+        let mut known = self
+            .newest
+            .known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if known
+            .as_ref()
+            .is_none_or(|(asked, _)| asked.elapsed() >= NEWEST_FOR)
+        {
+            *known = Some((Instant::now(), (self.newest.ask)()?));
+        }
+        known.as_ref()?.1.get(self.map).copied()
+    }
+}
+
+impl Counts {
+    fn ended(&self, complete: bool) -> ShallowPreload {
+        ShallowPreload {
+            nodes: self.nodes.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            replaced: self.replaced.load(Ordering::Relaxed),
             complete,
         }
     }
 }
 
+/// Whether two key paths agree on their first `bits` bits.
+fn same_bits(a: &[u8; KEY_BYTES], b: &[u8; KEY_BYTES], bits: u16) -> bool {
+    let bits = usize::from(bits).min(KEY_BYTES * 8);
+    let (whole, rest) = (bits / 8, bits % 8);
+    a[..whole] == b[..whole] && (rest == 0 || (a[whole] ^ b[whole]) >> (8 - rest) == 0)
+}
+
 fn next_subtree(queue: &Mutex<Pending>) -> Option<(WalkPlace, Hash384)> {
-    queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .pop()
+    queue.lock().unwrap_or_else(PoisonError::into_inner).pop()
 }
 
 #[cfg(test)]

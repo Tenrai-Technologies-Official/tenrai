@@ -561,7 +561,7 @@ impl PeerSession {
         self.validating_work.clear();
         self.planning_cut = None;
         self.planned_cut = None;
-        self.prefetch = None;
+        self.prefetch.clear();
         self.applying_cut = None;
         self.range_retry_until = None;
         Ok(())

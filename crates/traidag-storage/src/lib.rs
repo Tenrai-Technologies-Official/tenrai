@@ -126,7 +126,7 @@ pub use rocks::{
     MAX_GENESIS_STATE_NODE_BYTES, MAX_GENESIS_STATE_NODES, MAX_LOCK_INDEX_PAGE, MAX_TSP2_ROWS_PAGE,
     MAX_VALIDATOR_OUTBOUND_PAYLOAD_BYTES, MAX_VALIDATOR_OUTBOX_BYTES,
     MAX_VALIDATOR_OUTBOX_MESSAGES, MAX_VALIDATOR_OUTBOX_PAGE, MAX_VALIDATOR_PREPARED_PROPOSALS,
-    MeasuredCut, MeasuredCutSteps, MeasuredExpiry, MeasuredStep, PathMeasurementError,
+    MeasuredCut, MeasuredCutSteps, MeasuredExpiry, MeasuredStep, NewestRoots, PathMeasurementError,
     PrecheckedAvailability, PreparedProposalSlot, ProposalIntentSlot, ProtectedRoundValueProof,
     ProtectedRoundValueStoreError, RETAINED_WORK_CONTINUATION_VERSION, RecoveredSnapshotMarker,
     RetentionLimits, RetentionMaintenanceError, RetentionMaintenanceOutcome, RetentionMetadata,

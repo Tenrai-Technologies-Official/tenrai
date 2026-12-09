@@ -281,7 +281,7 @@ impl Fixture {
         for bridge in bridges {
             let request: Value = serde_json::from_str(&scan.next().unwrap()).unwrap();
             assert_eq!(request["kind"], "bridge");
-            assert_eq!(request["max_links"], 1);
+            assert_eq!(request["max_links"], 64);
             scan.take_bridge(bridge).unwrap();
         }
         scan.take_cut_proof(&self.proof(target, witness)).unwrap();

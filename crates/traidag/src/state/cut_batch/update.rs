@@ -253,12 +253,17 @@ impl PreparedCutStateBatch {
         &self.stakes
     }
 
+    /// Reads `base` with the nodes this batch wrote in front of it, without copying them.
+    pub(crate) const fn staged_reader<'a, R>(&'a self, base: &'a R) -> StagedNodeReader<'a, R> {
+        StagedNodeReader::new(base, &self.state_nodes)
+    }
+
     #[cfg(test)]
     pub(crate) fn commitment<R: UtxoNodeReader>(
         &self,
         base: &R,
     ) -> Result<ValueRoot, CutStateError> {
-        let reader = StagedNodeReader::new(base, &self.state_nodes);
+        let reader = self.staged_reader(base);
         Ok(self.utxos.commitment(&reader).map_err(PaymentError::from)?)
     }
 

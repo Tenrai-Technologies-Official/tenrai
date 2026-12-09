@@ -33,6 +33,7 @@ mod cut_summary;
 #[path = "retention/cut_summary.rs"]
 mod cut_summary_retention;
 mod earlier_nodes;
+mod export_checkpoint;
 #[path = "snapshots/epoch.rs"]
 mod epoch_snapshot;
 #[path = "snapshots/epoch_resolver.rs"]
@@ -68,7 +69,7 @@ mod clash_probe;
 mod node_cache;
 pub use caches::{StoreCaches, StoreCachesError, configure_store_caches};
 mod shallow_preload;
-pub use shallow_preload::ShallowPreload;
+pub use shallow_preload::{NewestRoots, ShallowPreload};
 mod package_map_walk;
 #[path = "retention/pending_releases.rs"]
 mod pending_releases;

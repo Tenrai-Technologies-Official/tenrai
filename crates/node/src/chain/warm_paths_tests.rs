@@ -53,6 +53,28 @@ fn a_load_a_cut_waits_for_reads_while_loads_ahead_hold_every_reader() {
 }
 
 #[test]
+fn a_large_cut_load_reads_on_every_reader_at_once() {
+    let running = std::sync::Mutex::new(0_usize);
+    let changed = std::sync::Condvar::new();
+    let most = AtomicUsize::new(0);
+    in_groups(&[1_u8; 1_024], THREADS, Load::Awaited, |_| {
+        let mut now = running.lock().unwrap();
+        *now += 1;
+        most.fetch_max(*now, Ordering::Relaxed);
+        changed.notify_all();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while most.load(Ordering::Relaxed) < THREADS && std::time::Instant::now() < until {
+            now = changed
+                .wait_timeout(now, std::time::Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+        *now -= 1;
+    });
+    assert_eq!(most.load(Ordering::Relaxed), THREADS);
+}
+
+#[test]
 fn a_load_ahead_waits_for_a_free_speculative_reader() {
     let held = all_speculative_places();
     let read = AtomicUsize::new(0);

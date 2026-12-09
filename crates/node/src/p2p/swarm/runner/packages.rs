@@ -75,6 +75,10 @@ pub(in crate::p2p::swarm) fn cut_installed(
             if crate::chain::snapshot_packages::package_written(&root, end) {
                 chain.store().note_package_anchors_read(end);
             } else {
+                // A checkpoint taken before the restart holds what the package reads.
+                if chain.store().has_export_checkpoint(end) {
+                    chain.store().note_package_anchors_read(end);
+                }
                 lane.passed =
                     crate::chain::snapshot_packages::missed_package_end(&chain, &root, end);
             }
@@ -94,6 +98,21 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     let (Some(root), Some(end)) = (lane.root.clone(), lane.passed) else {
         return;
     };
+    // A checkpoint keeps the files the store replaced since it was taken; with the disk short
+    // of room they go first.
+    if !lane.exporting
+        && node.pauses_optional_background_work()
+        && let Ok(chain) = node.chain_store()
+        && chain.store().has_export_checkpoint(end.height())
+    {
+        match chain.store().remove_export_checkpoints_except(None) {
+            Ok(()) => warn!(
+                height = end.height(),
+                "snapshot package checkpoint removed: the disk is short of room"
+            ),
+            Err(error) => warn!(%error, "snapshot package checkpoint could not be removed"),
+        }
+    }
     if lane.exporting
         || lane
             .export_retry_after

@@ -653,7 +653,7 @@ async fn a_native_finality_scan_requests_one_bridge_link_and_the_exact_head() {
         parsed.query_pairs().into_owned().collect::<Vec<_>>(),
         vec![
             ("after".to_owned(), hex::encode(after)),
-            ("max_links".to_owned(), "1".to_owned())
+            ("max_links".to_owned(), "64".to_owned())
         ]
     );
 }
