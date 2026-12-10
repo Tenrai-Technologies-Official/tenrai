@@ -17,6 +17,9 @@ use std::{
 };
 use tenrai_mining::{POW_PREIMAGE_BYTES, TenQContext};
 
+mod finite;
+use finite::FiniteTuner;
+
 const TARGET_BATCH_TIME: Duration = Duration::from_millis(200);
 const SHARE_BATCH_TIME: Duration = Duration::from_millis(32);
 const AUTO_MIN_BATCH: u32 = 64;
@@ -272,6 +275,7 @@ fn mine(
         Tuning::Standard => Tuner::timed(initial, limits),
         Tuning::Auto => Tuner::auto(initial, limits),
     };
+    let mut finite = matches!(tuning, Tuning::Auto).then(|| FiniteTuner::new(initial));
     let mut cursor = Cursor::default();
     let mut loaded_epoch = None;
     let mut wrong = 0;
@@ -312,14 +316,24 @@ fn mine(
             tracing::debug!("GPU{} passed the self-test", gpu.index);
             loaded_epoch = Some(identity);
             tuner.restart();
+            if let Some(finite) = &mut finite {
+                *finite = FiniteTuner::new(initial);
+            }
         }
         let max = if fixed {
             memory_max
         } else {
             target_batch_max(&job.block_target, memory_max, job.single_block)
         };
-        tuner.set_limits(max, batch_time(&job.target, max));
-        let batch = tuner.batch();
+        let budget = batch_time(&job.target, max);
+        let quota = finite.as_ref().and_then(|_| job.block_search_quota());
+        let batch = if let (Some(finite), Some(quota)) = (&mut finite, quota) {
+            let block_chance = target_prefix(&job.block_target) as f64 / (1_u128 << 64) as f64;
+            finite.batch(max, budget, block_chance, quota)
+        } else {
+            tuner.set_limits(max, budget);
+            tuner.batch()
+        };
         let started = Instant::now();
         let start = cursor.take(u64::from(batch));
         let preimage = job.preimage_for(nonce_unit, 0);
@@ -379,16 +393,25 @@ fn mine(
                 }
             }
         }
-        if tuner.record(active.unwrap_or_else(|| started.elapsed())) {
-            tracing::info!(
-                "GPU{} tuned to {} hashes per launch",
-                gpu.index,
-                tuner.batch()
-            );
+        let period = active.map(|active| batch_period(active, duty_cycle));
+        let elapsed = started.elapsed();
+        if quota.is_some() {
+            device.set_intensity(batch);
+        } else {
+            if tuner.record(active.unwrap_or(elapsed)) {
+                tracing::info!(
+                    "GPU{} tuned to {} hashes per launch",
+                    gpu.index,
+                    tuner.batch()
+                );
+            }
+            device.set_intensity(tuner.batch());
         }
-        device.set_intensity(tuner.batch());
-        if let Some(active) = active {
-            wait_for_next_batch(work, started, batch_period(active, duty_cycle));
+        if let Some(period) = period {
+            wait_for_next_batch(work, started, period);
+        }
+        if let (Some(finite), Some(_)) = (&mut finite, quota) {
+            finite.record(batch, budget, elapsed, started.elapsed());
         }
     }
     Ok(())

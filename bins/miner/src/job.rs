@@ -24,6 +24,7 @@ pub(crate) struct Job {
     pub prefix: Vec<u8>,
     pub tenq: TenQContext,
     consumed: AtomicBool,
+    second_block_slot: AtomicBool,
 }
 
 pub(crate) struct Solution {
@@ -135,6 +136,7 @@ impl Job {
             prefix,
             tenq,
             consumed: AtomicBool::new(false),
+            second_block_slot: AtomicBool::new(false),
         }
     }
 
@@ -192,6 +194,15 @@ impl Job {
                 "Block candidate found"
             );
         }
+    }
+
+    pub(crate) fn set_empty_burst(&mut self, enabled: bool) {
+        *self.second_block_slot.get_mut() = enabled;
+    }
+
+    pub(crate) fn block_search_quota(&self) -> Option<u8> {
+        self.single_block
+            .then(|| 1 + u8::from(self.second_block_slot.load(Ordering::Relaxed)))
     }
 
     pub(crate) fn consumed(&self) -> bool {
@@ -253,6 +264,12 @@ impl Work {
 
     pub(crate) fn is_current_serial(&self, serial: u64) -> bool {
         self.serial.load(Ordering::Acquire) == serial
+    }
+
+    pub(crate) fn note_first_burst_submission(&self, serial: u64) {
+        if let Some(job) = self.current().filter(|job| job.serial == serial) {
+            job.second_block_slot.store(false, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn consume_current(&self, serial: u64) {

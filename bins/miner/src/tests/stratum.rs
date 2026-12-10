@@ -1613,6 +1613,7 @@ async fn empty_burst_is_only_mined_on_an_empty_payload_commitment() {
     let mut mixed = single_notice();
     assert!(session.handle_notice(mixed.clone(), true).await.is_ok());
     assert_eq!(session.recent.back().unwrap().burst_remaining, None);
+    assert_eq!(work.current().unwrap().block_search_quota(), Some(1));
     let mixed_header = WorkHeader::from_bytes(&hex::decode(mixed.header).unwrap()).unwrap();
 
     let empty_header = WorkHeader::new(
@@ -1632,7 +1633,9 @@ async fn empty_burst_is_only_mined_on_an_empty_payload_commitment() {
     session.handle_notice(mixed, true).await.unwrap();
     let job = work.current().unwrap();
     assert_eq!(session.recent.back().unwrap().burst_remaining, Some(1));
+    assert_eq!(job.block_search_quota(), Some(2));
     assert!(session.submit(job.solution(0, 0, 1, [0; 32])).is_some());
+    assert_eq!(job.block_search_quota(), Some(1));
     assert!(!job.consumed());
     assert!(session.submit(job.solution(0, 0, 2, [0; 32])).is_some());
     assert!(job.consumed());

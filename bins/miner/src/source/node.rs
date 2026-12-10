@@ -93,7 +93,7 @@ pub(crate) async fn run(
                     retire_epoch(work).await;
                 }
                 tenq = prepare(tenq, template.registration_height()).await?;
-                let job = Job::new(
+                let mut job = Job::new(
                     template.job_id().to_hex(),
                     template.header().pow_preimage(),
                     None,
@@ -101,6 +101,7 @@ pub(crate) async fn run(
                     Vec::new(),
                     tenq.clone(),
                 );
+                job.single_block = !template.body().transactions().is_empty();
                 stats.link(|link| {
                     if !link.connected {
                         link.connect(node.url().as_str());

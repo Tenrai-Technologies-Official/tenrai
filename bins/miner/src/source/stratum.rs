@@ -845,6 +845,7 @@ impl Session<'_> {
         let share_difficulty = difficulty_of(&job.target).as_f64();
         let network_difficulty = difficulty_of(&job.block_target).as_f64();
         job.single_block = notice.single_block;
+        job.set_empty_burst(burst);
         let serial = self.shared.work.publish(Some(job));
         self.job_at = Some(received);
         if let Some(since) = self.idle_since.take() {
@@ -1202,7 +1203,10 @@ impl Session<'_> {
         self.next_id += 1;
         if solution.block && single_block {
             match &mut job.burst_remaining {
-                Some(remaining) if *remaining > 0 => *remaining -= 1,
+                Some(remaining) if *remaining > 0 => {
+                    *remaining -= 1;
+                    self.shared.work.note_first_burst_submission(serial);
+                }
                 _ => {
                     job.status = JobStatus::Submitted(id);
                     self.shared.work.consume_current(serial);
