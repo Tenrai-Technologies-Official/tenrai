@@ -23,7 +23,7 @@ tenrai-metrics = { path = "../../crates/metrics" }
 tenrai-mining = { path = "../../crates/mining" }
 tenrai-auth = { path = "../../crates/auth" }
 tenrai-primitives = { path = "../../crates/primitives" }
-tenrai-platform.workspace = true
+tenrai-platform = { workspace = true, features = ["signals"] }
 tenrai-transport = { path = "../../crates/transport" }
 tenrai-node = { path = "../../crates/node" }
 tenrai-traidag = { path = "../../crates/traidag" }

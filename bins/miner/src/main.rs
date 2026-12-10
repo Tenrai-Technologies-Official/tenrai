@@ -163,18 +163,7 @@ fn log_settings(settings: &Settings) {
     }
 }
 
-/// Ctrl+C, or SIGTERM from a service manager such as HiveOS.
+/// Ctrl+C, SIGTERM from a service manager such as HiveOS, or Ctrl+Break on Windows.
 async fn shutdown() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
+    let _ = tenrai_platform::stop_requested().await;
 }

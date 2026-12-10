@@ -28,6 +28,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tenrai-metrics = { path = "../../crates/metrics" }
 tenrai-mining = { path = "../../crates/mining" }
+tenrai-platform = { workspace = true, features = ["signals"] }
 tenrai-primitives = { path = "../../crates/primitives" }
 tenrai-transport = { path = "../../crates/transport" }
 tenrai-traidag = { path = "../../crates/traidag" }

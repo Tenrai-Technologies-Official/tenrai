@@ -7,6 +7,8 @@ use std::{
 };
 
 mod atomic_replace;
+#[cfg(not(target_arch = "wasm32"))]
+mod crash_log;
 mod durable_directory;
 mod echo;
 mod exclusive_file_lock;
@@ -24,6 +26,8 @@ mod private_directory;
 mod single_link;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod sqlite_sector;
+#[cfg(all(feature = "signals", not(target_arch = "wasm32")))]
+mod stop_signal;
 mod thread_priority;
 mod thread_time;
 mod unbuffered_io;
@@ -37,6 +41,8 @@ mod windows_memory;
 #[cfg(windows)]
 mod windows_private_file;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use crash_log::record_crashes;
 pub use durable_directory::install_directory_durably;
 pub use echo::without_echo;
 pub use exclusive_file_lock::{ExclusiveFileLock, lock_exclusive_file};
@@ -47,6 +53,8 @@ pub use private_directory::{create_private_directory, validate_private_directory
 pub use single_link::validate_single_link_file;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite_sector::sqlite_sector_size;
+#[cfg(all(feature = "signals", not(target_arch = "wasm32")))]
+pub use stop_signal::stop_requested;
 pub use thread_priority::{
     favor_this_thread, others_step_back, step_back_this_thread, yield_disk_this_thread,
 };

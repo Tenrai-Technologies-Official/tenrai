@@ -26,6 +26,9 @@ use tenrai_node::{
 use tenrai_primitives::params::node::VERIFIED_SIGNATURE_ENTRIES;
 use tracing::{debug, info, warn};
 
+/// Crash report in the data directory, even when stderr is unavailable.
+const CRASH_FILE: &str = "crash.log";
+
 /// Distinguishes an ordinary shutdown from a safe recovery handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RunExit {
@@ -91,6 +94,14 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
     let (file, source) = config::load(args.config.as_deref(), &chain.data_dir)?;
     let mut runtime = config::resolve(file, &args, &log, chain.network)?;
     init_logging(&runtime.log)?;
+    let crash_file = chain.data_dir.join(CRASH_FILE);
+    match tenrai_platform::record_crashes(&crash_file) {
+        Ok(()) => info!("abnormal exits are recorded in {}", crash_file.display()),
+        Err(error) => warn!(
+            "cannot record abnormal exits in {}: {error}",
+            crash_file.display()
+        ),
+    }
     crate::process_memory::start_trimming(runtime.heap_trim_above);
     if let Some(path) = created {
         info!("created {} with the default settings", path.display());
@@ -557,7 +568,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
             );
             return Ok(RunExit::RestartForHistoryRecovery);
         }
-        result = tokio::signal::ctrl_c() => {
+        result = tenrai_platform::stop_requested() => {
             result.context("signal handler failed")?;
             info!("stopping");
             // The runtime waits for its blocking work, and a package export runs for hours.

@@ -378,6 +378,28 @@ impl CertifiedCut {
         Ok(())
     }
 
+    /// Checks the committee signature for this chain and rules. Only the cut height is verified.
+    pub(crate) fn validate_detached_certificate(
+        candidate: CutCandidate,
+        certificate: &Certificate,
+        chain_id: Hash384,
+        rules: RuleSetId,
+        committee: &ActiveCommittee,
+    ) -> Result<(), CutValidationError> {
+        let commitment = candidate.commitment;
+        if commitment.chain_id() != chain_id {
+            return Err(CutValidationError::Predecessor);
+        }
+        if commitment.rules() != rules {
+            return Err(CutValidationError::Rules);
+        }
+        if commitment.validator_set_id() != committee.validator_set_id() {
+            return Err(CutValidationError::Committee);
+        }
+        certificate.verify_expected(committee, precommit(candidate, certificate))?;
+        Ok(())
+    }
+
     /// Whether `candidate` follows `previous` under a later protocol version than `rules`, the
     /// newest a release knows for that height, and `committee` certified it: the chain moved on
     /// to rules of a later release.

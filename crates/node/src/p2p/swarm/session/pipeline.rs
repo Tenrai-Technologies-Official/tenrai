@@ -448,15 +448,10 @@ impl PeerSession {
         &mut self,
         ticket: CutPlanTicket,
     ) -> (BTreeMap<Hash384, RawWorkPayload>, BTreeSet<Hash384>) {
-        if self
+        if let Some(prefetch) = self
             .prefetch
-            .front()
-            .is_some_and(|prefetch| prefetch.is_for(ticket.cut_id, ticket.cut_height))
+            .pop_front_if(|prefetch| prefetch.is_for(ticket.cut_id, ticket.cut_height))
         {
-            let prefetch = self
-                .prefetch
-                .pop_front()
-                .expect("the first prefetch was checked above");
             return (prefetch.received, prefetch.in_flight);
         }
         self.prefetch.clear();

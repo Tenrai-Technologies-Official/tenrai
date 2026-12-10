@@ -696,3 +696,99 @@ fn verifier_rejects_a_committee_that_only_meets_looser_local_limits() {
         ))
     );
 }
+
+/// Builds an ahead cut under `set` without its intervening history.
+fn ahead(previous: FinalizedHead, set: Hash384, chain_id: Hash384, distance: u64) -> CutCandidate {
+    let height = previous.height() + distance;
+    let state = state_with_parameters(
+        previous.protocol_version(),
+        previous.params_hash(),
+        height,
+        11,
+    );
+    CutCandidate::new(
+        CutCommitment::new(
+            chain_id,
+            previous.protocol_version(),
+            height,
+            previous.pacing_slot() + distance,
+            Hash384([40; 48]),
+            Hash384([21; 48]),
+            Hash384([22; 48]),
+            state.root(),
+            set,
+            previous.params_hash(),
+            no_transition_id(),
+            Hash384([23; 48]),
+            Hash384([24; 48]),
+            crate::ParentPrecommitReceipt::not_sampled().id(),
+        ),
+        state,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_ahead_certificate_of_the_known_set_proves_its_height() {
+    let verifier = verifier(CommitteeLimits {
+        max_active_validators: 1,
+        required_coverage_bps: 10_000,
+    });
+    let (committee, key) = committee();
+    let previous = genesis_resolved(verifier);
+    let head = previous.head();
+    let far = ahead(head, committee.validator_set_id(), head.chain_id(), 5_000);
+
+    verifier
+        .verify_ahead_certificate_with_committee(far, &certificate(far, &key), previous, &committee)
+        .unwrap();
+}
+
+#[test]
+fn an_ahead_certificate_is_refused_for_the_successor_another_set_signer_or_chain() {
+    let verifier = verifier(CommitteeLimits {
+        max_active_validators: 1,
+        required_coverage_bps: 10_000,
+    });
+    let (committee, key) = committee();
+    let (incoming, incoming_key) = incoming_committee();
+    let previous = genesis_resolved(verifier);
+    let head = previous.head();
+    let check = |candidate: CutCandidate, signer: &MlDsa65KeygenSeed| {
+        verifier.verify_ahead_certificate_with_committee(
+            candidate,
+            &certificate(candidate, signer),
+            previous,
+            &committee,
+        )
+    };
+
+    let next = ahead(head, committee.validator_set_id(), head.chain_id(), 1);
+    assert_eq!(
+        check(next, &key),
+        Err(ConsensusCutVerifierError::Cut(
+            CutValidationError::NonContiguousHeight
+        ))
+    );
+    let other_set = ahead(head, incoming.validator_set_id(), head.chain_id(), 5_000);
+    assert_eq!(
+        check(other_set, &incoming_key),
+        Err(ConsensusCutVerifierError::Cut(
+            CutValidationError::Committee
+        ))
+    );
+    let other_signer = ahead(head, committee.validator_set_id(), head.chain_id(), 5_000);
+    assert!(matches!(
+        check(other_signer, &incoming_key),
+        Err(ConsensusCutVerifierError::Cut(
+            CutValidationError::Certificate(_)
+        ))
+    ));
+    let other_chain = ahead(head, committee.validator_set_id(), Hash384([77; 48]), 5_000);
+    assert_eq!(
+        check(other_chain, &key),
+        Err(ConsensusCutVerifierError::Cut(
+            CutValidationError::Predecessor
+        ))
+    );
+}

@@ -74,9 +74,21 @@ async fn admit_transaction(
         .node
         .require_optional_ingress()
         .map_err(Failure::from)?;
-    // Give sync and finality priority while the node is catching up.
+    // One cut install and engine acquisition share the same submission deadline.
+    let mut install_wait = Duration::ZERO;
     if super::live::catching_up_by(&state.node).is_some() {
-        return Err(Failure::unavailable(CATCHING_UP));
+        let waiting = Instant::now();
+        let mut installed = state.node.subscribe_cuts();
+        let backlog = super::live::backlog_after_install(
+            || super::live::catching_up_by(&state.node),
+            &mut installed,
+            SUBMIT_ENGINE_WAIT,
+        )
+        .await;
+        if backlog.is_some() {
+            return Err(Failure::unavailable(CATCHING_UP));
+        }
+        install_wait = waiting.elapsed();
     }
     let queued = Instant::now();
     let permit = state.admit(RpcLane::Submit).await?;
@@ -87,7 +99,7 @@ async fn admit_transaction(
         let _body_lease = body_lease;
         let _permit = permit;
         let started = Instant::now();
-        let deadline = started + SUBMIT_ENGINE_WAIT;
+        let deadline = started + SUBMIT_ENGINE_WAIT.saturating_sub(install_wait);
         let widest = node.rules()?.widest();
         let transaction = request
             .decode_wire(widest.execution_rules().ledger().transaction_limits())

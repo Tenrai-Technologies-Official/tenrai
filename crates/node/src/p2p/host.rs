@@ -203,6 +203,19 @@ pub(crate) enum SyncCutPlan {
     Historical,
 }
 
+/// Result of checking a live cut ahead of the next local cut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AheadCut {
+    /// Its height was certified by the next local committee.
+    Verified(u64),
+    /// Already covered by the verified height or within sync grace.
+    Unchecked,
+    /// Another committee signed it. A bridge must verify the intervening epochs.
+    OtherSet,
+    /// Certificate verification failed.
+    Refused,
+}
+
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error("the local durable vote replay cache conflicts with its signing context")]

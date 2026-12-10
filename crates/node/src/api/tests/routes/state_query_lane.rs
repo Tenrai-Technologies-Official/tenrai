@@ -44,7 +44,7 @@ async fn one_state_query_slot_serves_every_private_read() {
     );
 }
 
-/// Oversubscribe the lane to catch requests that hold one permit while waiting for another.
+/// Run each read in its own task to match HTTP request scheduling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_private_reads_at_once_do_not_hold_the_slots_from_each_other() {
     let cuts = 3;
@@ -52,11 +52,14 @@ async fn many_private_reads_at_once_do_not_hold_the_slots_from_each_other() {
     let (router, _, _, _) =
         api_routers_with_cuts_with_limits("api-private-reads-at-once", cuts, limits);
     for path in private_reads(cuts as u64) {
-        let reads = (0..8 * limits.state_query_slots).map(|_| get(&router, &path));
+        let reads = (0..8 * limits.state_query_slots).map(|_| {
+            let (router, path) = (router.clone(), path.clone());
+            tokio::spawn(async move { get(&router, &path).await.0 })
+        });
         let found: Vec<StatusCode> = futures_util::future::join_all(reads)
             .await
             .into_iter()
-            .map(|(status, _)| status)
+            .map(|read| read.expect("a read task"))
             .collect();
         assert!(
             found
@@ -65,4 +68,37 @@ async fn many_private_reads_at_once_do_not_hold_the_slots_from_each_other() {
             "{path}: {found:?}"
         );
     }
+}
+
+/// Private item reads use a snapshot while a cut install holds the write lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_cut_items_do_not_wait_behind_an_install() {
+    let cuts = 3;
+    let (router, _, node, _, _) = api_routers_with_node(
+        "api-private-cut-items-install",
+        cuts,
+        RpcLimits::default(),
+        PublicApi::default(),
+    );
+    let chain = node.shared_engine().read().unwrap().chain().clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let install = std::thread::spawn(move || {
+        chain.store().with_install_lock_for_test(|| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+    });
+    holding.recv().unwrap();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        get(&router, &format!("/v1/private/cuts/{cuts}")),
+    )
+    .await;
+    release.send(()).unwrap();
+    install.join().unwrap();
+    assert_eq!(
+        read.expect("the read waited for the install").0,
+        StatusCode::OK
+    );
 }

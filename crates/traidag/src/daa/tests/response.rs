@@ -324,3 +324,55 @@ fn stalled_cuts_report() {
         );
     }
 }
+
+/// Measures block rate recovery after a temporary hashrate spike.
+#[test]
+#[ignore = "prints how the block rate recovers after a hashrate spike leaves"]
+fn hashrate_spike_report() {
+    println!(
+        "{:<20} {:>8} {:>10} {:>12} {:>12} {:>12}",
+        "spike", "low", "low at min", "to 50 % min", "to 80 % min", "settle min"
+    );
+    for factor in [2.0, 4.0, 10.0, 20.0, 40.0] {
+        for minutes in [30_u64, 80] {
+            let spike = minutes * 24;
+            let rates = run(
+                controller(INITIAL, 250),
+                &[(HOUR, 1.0), (spike, factor), (6 * HOUR, 1.0)],
+                0x5eed_1234_abcd,
+            );
+            let from = usize::try_from(HOUR + spike).unwrap();
+            let after = &rates[from..];
+            let (low_at, low) = after.iter().copied().enumerate().fold(
+                (0, f64::INFINITY),
+                |lowest, (index, rate)| {
+                    if rate < lowest.1 {
+                        (index, rate)
+                    } else {
+                        lowest
+                    }
+                },
+            );
+            let back = |share: f64| {
+                after[low_at..]
+                    .iter()
+                    .position(|rate| *rate >= share)
+                    .map_or_else(
+                        || "never".to_owned(),
+                        |index| format!("{:.1}", (low_at + index) as f64 / CUTS_PER_MINUTE),
+                    )
+            };
+            println!(
+                "{:<20} {:>8.3} {:>10.1} {:>12} {:>12} {:>12}",
+                format!("x{factor} for {minutes} min"),
+                low,
+                low_at as f64 / CUTS_PER_MINUTE,
+                back(0.5),
+                back(0.8),
+                response(&rates, from)
+                    .settle_minutes
+                    .map_or_else(|| "never".to_owned(), |minutes| format!("{minutes:.1}")),
+            );
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::rocks::ReadView;
 use crate::{CutExecutionRecord, MAX_CUT_EXECUTION_WORK_IDS, RawCertifiedCutRecord};
 
 impl TraiDagStore {
@@ -9,12 +10,39 @@ impl TraiDagStore {
         height: u64,
         rules: RuleSchedule,
     ) -> Result<Tsp2CutItems, Tsp2RowError> {
+        self.cut_items_in(&self.read_view(), height, rules)
+    }
+
+    /// Reads the finalized head, history floor and items from one snapshot.
+    /// Returns `None` outside the retained range.
+    pub fn retained_tsp2_cut_items_held(
+        &self,
+        genesis: GenesisDescriptor,
+        height: u64,
+        rules: RuleSchedule,
+    ) -> Result<Option<Tsp2CutItems>, Tsp2RowError> {
+        let view = self.read_view();
+        let mut reads = rocksdb::ReadOptions::default();
+        view.apply(&mut reads);
+        let head = self.checked_head_with(genesis, rules, &reads)?;
+        let floor = self.read_compact_history_floor_with(&reads)?;
+        if height > head.height() || height < floor {
+            return Ok(None);
+        }
+        self.cut_items_in(&view, height, rules).map(Some)
+    }
+
+    fn cut_items_in(
+        &self,
+        view: &ReadView<'_>,
+        height: u64,
+        rules: RuleSchedule,
+    ) -> Result<Tsp2CutItems, Tsp2RowError> {
         if height == 0 {
             return Ok(Tsp2CutItems::default());
         }
         let malformed = || Tsp2RowError::Malformed(height);
-        let view = self.read_view();
-        let read = |column, key: &[u8]| self.get_value_uncached(column, key, Some(&view));
+        let read = |column, key: &[u8]| self.get_value_uncached(column, key, Some(view));
         let cut_id = read(schema::CF_CUT_HEIGHT, &height.to_be_bytes())?.ok_or_else(malformed)?;
         let marker = read(schema::CF_VERIFIED_FINALITY, &cut_id)?.ok_or_else(malformed)?;
         let head = FinalizedHead::decode_record(&marker).map_err(|_| malformed())?;

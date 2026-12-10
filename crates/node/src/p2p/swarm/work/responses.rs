@@ -36,7 +36,8 @@ pub(super) fn submit_live_cut(
             candidate.commitment().previous_cut_id(),
         );
         if position == Position::Ahead {
-            return Ok(LiveCutOutcome::Ahead);
+            let ahead = node.check_ahead_cut(&cut).unwrap_or(AheadCut::Unchecked);
+            return Ok(LiveCutOutcome::Ahead(ahead));
         }
         if position == Position::Stale
             && candidate.commitment().height() == head.height()

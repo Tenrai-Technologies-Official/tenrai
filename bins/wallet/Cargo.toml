@@ -30,7 +30,7 @@ zeroize.workspace = true
 tenrai-auth = { path = "../../crates/auth" }
 tenrai-client-api = { path = "../../crates/client-api" }
 tenrai-mining = { path = "../../crates/mining" }
-tenrai-platform.workspace = true
+tenrai-platform = { workspace = true, features = ["signals"] }
 tenrai-primitives = { path = "../../crates/primitives" }
 tenrai-traidag = { path = "../../crates/traidag" }
 tenrai-transport = { path = "../../crates/transport" }

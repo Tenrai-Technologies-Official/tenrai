@@ -1,4 +1,5 @@
 use super::*;
+use rocksdb::ReadOptions;
 
 impl TraiDagStore {
     /// Resolves only the data needed to validate a live work anchor.
@@ -196,9 +197,16 @@ impl TraiDagStore {
     pub(crate) fn read_finalized_head_record(
         &self,
     ) -> Result<tenrai_traidag::DecodedFinalizedHeadRecord, FinalizedStateRecordError> {
+        self.read_finalized_head_record_with(&ReadOptions::default())
+    }
+
+    fn read_finalized_head_record_with(
+        &self,
+        reads: &ReadOptions,
+    ) -> Result<tenrai_traidag::DecodedFinalizedHeadRecord, FinalizedStateRecordError> {
         let bytes = self
             .db
-            .get_cf(&self.cf(CF_META)?, FINALIZED_HEAD_KEY)?
+            .get_cf_opt(&self.cf(CF_META)?, FINALIZED_HEAD_KEY, reads)?
             .ok_or(StoreError::FinalizedHeadMissing)?;
         FinalizedHead::decode_record(&bytes)
             .map_err(|_| StoreError::FinalizedHeadMalformed)
@@ -580,10 +588,20 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
     ) -> Result<FinalizedHead, FinalizedStateStoreError> {
-        self.require_finalized_state_context(genesis, rules)?;
-        let current = self.read_finalized_head_record()?;
-        self.require_current_head(rules, current)?;
-        self.require_current_head_records(genesis, rules, current)?;
+        self.checked_head_with(genesis, rules, &ReadOptions::default())
+    }
+
+    /// Validates the durable head against records from the same view. Cut installs commit them in one batch.
+    pub(in crate::rocks) fn checked_head_with(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        reads: &ReadOptions,
+    ) -> Result<FinalizedHead, FinalizedStateStoreError> {
+        self.require_finalized_state_context_with(genesis, rules, reads)?;
+        let current = self.read_finalized_head_record_with(reads)?;
+        self.require_current_head_with(rules, current, reads)?;
+        self.require_current_head_records_with(genesis, rules, current, reads)?;
         Ok(current.into_head())
     }
 
@@ -592,15 +610,29 @@ impl TraiDagStore {
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
     ) -> Result<(), FinalizedStateStoreError> {
+        self.require_finalized_state_context_with(genesis, rules, &ReadOptions::default())
+    }
+
+    fn require_finalized_state_context_with(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        reads: &ReadOptions,
+    ) -> Result<(), FinalizedStateStoreError> {
         if !rules.starts_from(genesis) {
             return Err(FinalizedStateStoreError::ProfileIdentity);
         }
         self.assert_genesis_descriptor(genesis)?;
-        self.require_finality_active()
+        self.require_finality_active_with(reads)
     }
 
-    fn require_finality_active(&self) -> Result<(), FinalizedStateStoreError> {
-        let marker = self.db.get_cf(&self.cf(CF_META)?, FINALITY_HALT_KEY)?;
+    fn require_finality_active_with(
+        &self,
+        reads: &ReadOptions,
+    ) -> Result<(), FinalizedStateStoreError> {
+        let marker = self
+            .db
+            .get_cf_opt(&self.cf(CF_META)?, FINALITY_HALT_KEY, reads)?;
         match marker {
             None => Ok(()),
             Some(marker) if marker.as_slice() == FINALITY_HALT_VALUE => {
@@ -616,6 +648,15 @@ impl TraiDagStore {
         rules: RuleSchedule,
         current: tenrai_traidag::DecodedFinalizedHeadRecord,
     ) -> Result<(), FinalizedStateStoreError> {
+        self.require_current_head_with(rules, current, &ReadOptions::default())
+    }
+
+    fn require_current_head_with(
+        &self,
+        rules: RuleSchedule,
+        current: tenrai_traidag::DecodedFinalizedHeadRecord,
+        reads: &ReadOptions,
+    ) -> Result<(), FinalizedStateStoreError> {
         if !rules.expects(current.height(), current.rules()) {
             return Err(FinalizedStateStoreError::CurrentHeadRules);
         }
@@ -624,7 +665,7 @@ impl TraiDagStore {
         };
         if self
             .db
-            .get_cf(&self.cf(CF_CUT_HEIGHT)?, next_height.to_be_bytes())?
+            .get_cf_opt(&self.cf(CF_CUT_HEIGHT)?, next_height.to_be_bytes(), reads)?
             .is_some()
         {
             return Err(FinalizedStateStoreError::CurrentHeadStale);
@@ -639,9 +680,23 @@ impl TraiDagStore {
         rules: RuleSchedule,
         current: tenrai_traidag::DecodedFinalizedHeadRecord,
     ) -> Result<(), FinalizedStateRecordError> {
+        self.require_current_head_records_with(genesis, rules, current, &ReadOptions::default())
+    }
+
+    fn require_current_head_records_with(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        current: tenrai_traidag::DecodedFinalizedHeadRecord,
+        reads: &ReadOptions,
+    ) -> Result<(), FinalizedStateRecordError> {
         let indexed_cut = self
             .db
-            .get_cf(&self.cf(CF_CUT_HEIGHT)?, current.height().to_be_bytes())?
+            .get_cf_opt(
+                &self.cf(CF_CUT_HEIGHT)?,
+                current.height().to_be_bytes(),
+                reads,
+            )?
             .ok_or(FinalizedStateRecordError::HeightMissing)?;
         if indexed_cut.as_slice() != current.cut_id().as_bytes() {
             return Err(FinalizedStateRecordError::HeightMismatch);
@@ -654,7 +709,11 @@ impl TraiDagStore {
         } else {
             let verified = self
                 .db
-                .get_cf(&self.cf(CF_VERIFIED_FINALITY)?, current.cut_id().as_bytes())?
+                .get_cf_opt(
+                    &self.cf(CF_VERIFIED_FINALITY)?,
+                    current.cut_id().as_bytes(),
+                    reads,
+                )?
                 .ok_or(FinalizedStateRecordError::VerificationMissing)?;
             let verified = FinalizedHead::decode_record(&verified)
                 .map_err(|_| FinalizedStateRecordError::VerificationMalformed)?;
@@ -665,7 +724,7 @@ impl TraiDagStore {
 
         let durable_state = self
             .db
-            .get_cf(&self.cf(CF_CUT_STATE)?, current.cut_id().as_bytes())?
+            .get_cf_opt(&self.cf(CF_CUT_STATE)?, current.cut_id().as_bytes(), reads)?
             .ok_or(FinalizedStateRecordError::StateMissing)?;
         let state = StateCommitment::from_bytes(&durable_state)?;
         if state.height() != current.height() || state.root() != current.state_root() {

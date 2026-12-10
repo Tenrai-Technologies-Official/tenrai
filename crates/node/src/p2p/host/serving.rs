@@ -1,4 +1,5 @@
 use super::*;
+use tenrai_primitives::params::node::SYNC_GRACE_CUTS;
 
 impl NodeHost {
     /// Stages a fetched body only for the certified sync cut that requested it. Its transactions
@@ -67,6 +68,29 @@ impl NodeHost {
         } else {
             Acceptance::Known
         })
+    }
+
+    /// Verifies a new cut beyond sync grace and uses its height to gate mining work.
+    pub(crate) fn check_ahead_cut(&self, cut: &CutAnnouncement) -> Result<AheadCut, HostError> {
+        let height = cut.candidate.commitment().height();
+        let head = self.head()?.height();
+        if height <= head.saturating_add(SYNC_GRACE_CUTS)
+            || self
+                .verified_sync_height()
+                .is_some_and(|verified| verified >= height)
+        {
+            return Ok(AheadCut::Unchecked);
+        }
+        Ok(
+            match self.read(|engine| engine.verified_ahead_height(cut))? {
+                Ok(Some(height)) => {
+                    self.note_verified_sync_height(height);
+                    AheadCut::Verified(height)
+                }
+                Ok(None) => AheadCut::OtherSet,
+                Err(_) => AheadCut::Refused,
+            },
+        )
     }
 
     /// Verifies a sync cut and reserves its stage for one worker-owned session.
@@ -569,3 +593,7 @@ impl NodeHost {
         self.works(ids)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/sync/ahead_certificate.rs"]
+mod ahead_certificate_tests;

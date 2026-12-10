@@ -406,6 +406,32 @@ impl CutEngine {
         Ok(())
     }
 
+    /// Verifies an ahead cut against the next local committee. Other committees require a bridge.
+    pub(crate) fn verified_ahead_height(
+        &self,
+        announcement: &CutAnnouncement,
+    ) -> Result<Option<u64>, CutEngineError> {
+        let chain = self.chain();
+        let rules = chain.rules();
+        let genesis = chain.genesis();
+        let store = chain.store();
+        let predecessor = store.finalized_state(genesis, rules)?.resolved();
+        let resolver =
+            RocksEpochSnapshotResolver::new(store, rules, genesis, chain.genesis_state())?;
+        match ConsensusCutVerifier::new(rules, genesis)?.verify_ahead_certificate(
+            announcement.candidate,
+            &announcement.certificate,
+            predecessor,
+            &resolver,
+        ) {
+            Ok(()) => Ok(Some(announcement.candidate.commitment().height())),
+            Err(tenrai_traidag::ConsensusCutVerifierError::Cut(
+                tenrai_traidag::CutValidationError::Committee,
+            )) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn stage_payload(
         &mut self,
         registration_height: u64,

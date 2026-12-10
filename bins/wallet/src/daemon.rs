@@ -147,7 +147,7 @@ pub(crate) async fn run(mut arguments: DaemonArgs) -> Result<()> {
                 );
                 tokio::select! {
                     () = tokio::time::sleep(START_RETRY) => {}
-                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = tenrai_platform::stop_requested() => return Ok(()),
                 }
             }
             Err(error) => return Err(error),
@@ -200,7 +200,7 @@ pub(crate) async fn run(mut arguments: DaemonArgs) -> Result<()> {
     tokio::spawn({
         let stop = stop.clone();
         async move {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = tenrai_platform::stop_requested().await;
             tracing::info!("stopping");
             let _ = stop.send(true);
         }

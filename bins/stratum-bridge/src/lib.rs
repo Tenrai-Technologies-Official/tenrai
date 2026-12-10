@@ -236,7 +236,7 @@ async fn serve(listeners: Vec<(TcpListener, ListenerConfig)>, config: BridgeConf
                     bail!("template allocator stopped: {reason}");
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = tenrai_platform::stop_requested() => {
                 tracing::info!("stopping");
                 bridge.stop.send_replace(true);
                 tokio::time::sleep(STOP_GRACE).await;

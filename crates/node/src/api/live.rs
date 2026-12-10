@@ -42,6 +42,26 @@ fn verified_backlog_by(sync: &SyncStatus) -> Option<u64> {
     (sync.behind_by > 0).then_some(sync.behind_by)
 }
 
+/// Waits up to `limit` for one cut to install. A larger backlog returns immediately.
+pub(crate) async fn backlog_after_install<T: Clone>(
+    backlog: impl Fn() -> Option<u64>,
+    installed: &mut tokio::sync::broadcast::Receiver<T>,
+    limit: Duration,
+) -> Option<u64> {
+    use tokio::sync::broadcast::error::RecvError;
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match backlog() {
+            Some(1) => {}
+            other => return other,
+        }
+        match tokio::time::timeout_at(deadline, installed.recv()).await {
+            Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) | Err(_) => return backlog(),
+        }
+    }
+}
+
 /// Refusal reason when an unsynchronized node falls outside the grace period
 /// and the operator has not allowed mining during catch-up.
 pub(crate) fn mining_refusal(

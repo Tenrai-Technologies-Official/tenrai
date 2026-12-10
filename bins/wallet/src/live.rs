@@ -67,7 +67,7 @@ pub(crate) async fn watch(session: Session, format: Format) -> (Session, Result<
     });
     let (_, extra) = mpsc::unbounded_channel();
     let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = tenrai_platform::stop_requested().await;
     };
     let result = follow(Arc::clone(&shared), sink, extra, None, stop).await;
     let session = match Arc::try_unwrap(shared) {

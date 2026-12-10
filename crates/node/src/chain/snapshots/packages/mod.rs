@@ -106,7 +106,7 @@ pub(crate) fn export_snapshot_package(
     let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job);
     drop(exported);
     let written = match outcome? {
-        FromCheckpoint::Written(written) => written,
+        FromCheckpoint::Written(written) => *written,
         FromCheckpoint::Unusable(source) => {
             store.remove_export_checkpoints_except(None)?;
             fs::remove_dir_all(&staging_root)?;
@@ -136,7 +136,7 @@ pub(crate) fn export_snapshot_package(
 /// What writing a package from a checkpoint came to: the package or the writer's error, or a
 /// checkpoint that does not hold the epoch end, which then goes.
 enum FromCheckpoint {
-    Written(Result<BootstrapBundlePackage, SnapshotPackageWriteError>),
+    Written(Box<Result<BootstrapBundlePackage, SnapshotPackageWriteError>>),
     Unusable(StateHistoryError),
 }
 
@@ -165,7 +165,7 @@ fn write_from_checkpoint(
         let written = writing
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        Ok(FromCheckpoint::Written(written))
+        Ok(FromCheckpoint::Written(Box::new(written)))
     })
 }
 

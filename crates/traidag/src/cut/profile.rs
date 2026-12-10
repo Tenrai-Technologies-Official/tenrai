@@ -171,6 +171,49 @@ impl ConsensusCutVerifier {
         )
     }
 
+    /// Verifies an ahead cut's height using the committee for the successor of `previous`.
+    /// Verifying the intervening cuts requires a separate proof.
+    pub fn verify_ahead_certificate<R: EpochSnapshotResolver>(
+        &self,
+        candidate: CutCandidate,
+        certificate: &Certificate,
+        previous: ResolvedFinalizedState,
+        resolver: &R,
+    ) -> Result<(), ConsensusCutVerifierError> {
+        let committee = self.resolve_predecessor_committee(previous, resolver)?;
+        self.verify_ahead_certificate_with_resolved_committee(
+            candidate,
+            certificate,
+            previous,
+            &committee,
+        )
+    }
+
+    fn verify_ahead_certificate_with_resolved_committee(
+        &self,
+        candidate: CutCandidate,
+        certificate: &Certificate,
+        previous: ResolvedFinalizedState,
+        committee: &ActiveCommittee,
+    ) -> Result<(), ConsensusCutVerifierError> {
+        self.validate_head(previous.head())?;
+        let height = candidate.commitment().height();
+        if height <= previous.head().height().saturating_add(1) {
+            return Err(ConsensusCutVerifierError::Cut(
+                CutValidationError::NonContiguousHeight,
+            ));
+        }
+        committee.validate_against(self.rules.widest_committee_limits())?;
+        CertifiedCut::validate_detached_certificate(
+            candidate,
+            certificate,
+            previous.head().chain_id(),
+            self.rules.id_at(height),
+            committee,
+        )
+        .map_err(ConsensusCutVerifierError::Cut)
+    }
+
     fn resolve_predecessor_committee<R: EpochSnapshotResolver>(
         &self,
         previous: ResolvedFinalizedState,
@@ -373,5 +416,21 @@ impl ConsensusCutVerifier {
         committee: &ActiveCommittee,
     ) -> Result<(), ConsensusCutVerifierError> {
         self.verify_certificate_with_resolved_committee(candidate, certificate, previous, committee)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_ahead_certificate_with_committee(
+        &self,
+        candidate: CutCandidate,
+        certificate: &Certificate,
+        previous: ResolvedFinalizedState,
+        committee: &ActiveCommittee,
+    ) -> Result<(), ConsensusCutVerifierError> {
+        self.verify_ahead_certificate_with_resolved_committee(
+            candidate,
+            certificate,
+            previous,
+            committee,
+        )
     }
 }

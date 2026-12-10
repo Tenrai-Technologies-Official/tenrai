@@ -115,7 +115,7 @@ pub struct SyncStatus {
     pub api_version: ApiVersion,
     pub synced: bool,
     pub finalized_height: u64,
-    /// Highest successor-QC or rooted bridge tip verified locally; HELLO heights are not proof.
+    /// Highest locally verified successor QC, same-committee cut beyond sync grace, or rooted bridge tip.
     pub best_peer_height: Option<u64>,
     /// Unapplied distance proven by that certificate, not the network's claimed maximum.
     pub behind_by: u64,

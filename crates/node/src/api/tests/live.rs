@@ -1,4 +1,4 @@
-use super::{history_sync_blocker, mining_refusal, verified_backlog_by};
+use super::{backlog_after_install, history_sync_blocker, mining_refusal, verified_backlog_by};
 use crate::p2p::network_status::PeerStatus;
 
 fn peer(authenticated: bool, height: Option<u64>, floor: Option<u64>) -> PeerStatus {
@@ -121,4 +121,83 @@ fn a_short_dip_keeps_the_work_coming() {
     assert!(mining_refusal(&status(500, 3), false, moment(1)).is_some());
     assert!(mining_refusal(&status(0, 0), false, moment(31)).is_some());
     assert!(mining_refusal(&status(3, 3), false, None).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_still_installing_is_waited_for_until_it_is_in() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let behind = Arc::new(AtomicU64::new(1));
+    let (installs, mut installed) = tokio::sync::broadcast::channel::<u64>(4);
+    let install = {
+        let behind = Arc::clone(&behind);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            behind.store(0, Ordering::SeqCst);
+            installs.send(11).unwrap();
+            installs
+        })
+    };
+    let started = tokio::time::Instant::now();
+    let backlog = backlog_after_install(
+        || Some(behind.load(Ordering::SeqCst)).filter(|cuts| *cuts > 0),
+        &mut installed,
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(backlog, None, "admission goes on against the installed cut");
+    assert_eq!(started.elapsed(), std::time::Duration::from_millis(400));
+    drop(install.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_or_an_install_that_takes_too_long_is_still_refused() {
+    let (installs, mut installed) = tokio::sync::broadcast::channel::<u64>(4);
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        backlog_after_install(
+            || Some(3),
+            &mut installed,
+            std::time::Duration::from_secs(2)
+        )
+        .await,
+        Some(3),
+        "more than one certified cut behind is a catch-up, answered at once"
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(
+        backlog_after_install(|| None, &mut installed, std::time::Duration::from_secs(2)).await,
+        None
+    );
+    // A cut install only ends the wait once the backlog clears.
+    installs.send(9).unwrap();
+    assert_eq!(
+        backlog_after_install(
+            || Some(1),
+            &mut installed,
+            std::time::Duration::from_secs(2)
+        )
+        .await,
+        Some(1),
+        "the wait ends at its limit and the submission is refused as before"
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+    drop(installs);
+    let closed = tokio::time::Instant::now();
+    assert_eq!(
+        backlog_after_install(
+            || Some(1),
+            &mut installed,
+            std::time::Duration::from_secs(2)
+        )
+        .await,
+        Some(1)
+    );
+    assert_eq!(
+        closed.elapsed(),
+        std::time::Duration::ZERO,
+        "a closed feed ends the wait"
+    );
 }

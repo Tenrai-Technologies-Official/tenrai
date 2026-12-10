@@ -67,6 +67,64 @@ fn passes(node: &CutEngine, limits: RetentionLimits) -> bool {
     panic!("the retention passes never settled");
 }
 
+/// Read past the highest finalized cut in the test.
+const READ_THROUGH: u64 = SNAPSHOT_AT + RESTORED_CUTS + 4;
+
+/// Checks snapshot reads during cut installation or pruning. Each read returns items or "not held".
+fn reading_while<T>(chain: &ChainStore, work: impl FnOnce() -> T) -> T {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (chain, stop) = (chain.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut rounds = 0_u64;
+            while !stop.load(Relaxed) {
+                for height in 0..=READ_THROUGH {
+                    if let Err(error) = chain.store().retained_tsp2_cut_items_held(
+                        chain.genesis(),
+                        height,
+                        chain.rules(),
+                    ) {
+                        panic!("the private items of the cut at {height}: {error}");
+                    }
+                }
+                rounds += 1;
+            }
+            rounds
+        })
+    };
+    let result = work();
+    stop.store(true, Relaxed);
+    assert!(reader.join().expect("every concurrent read succeeds") > 0);
+    result
+}
+
+/// Snapshot and locked reads agree at every cut.
+fn same_as_locked(chain: &ChainStore) {
+    let store = chain.store();
+    let head = chain.finalized_head().unwrap().height();
+    let floor = store
+        .retained_compact_history_floor(chain.genesis())
+        .unwrap();
+    for height in 0..=READ_THROUGH {
+        let locked = if (floor..=head).contains(&height) {
+            store
+                .retained_tsp2_cut_items(height, chain.rules())
+                .ok()
+                .map(Some)
+        } else {
+            Some(None)
+        };
+        let held = store
+            .retained_tsp2_cut_items_held(chain.genesis(), height, chain.rules())
+            .ok();
+        assert_eq!(held, locked, "the private items of the cut at {height}");
+    }
+}
+
 #[test]
 fn a_pruned_node_drops_old_proofs_and_restores_complete_private_recovery() {
     let (path, manifest) = private_chain("private-pruned");
@@ -77,8 +135,13 @@ fn a_pruned_node_drops_old_proofs_and_restores_complete_private_recovery() {
         ..retention_limits().unwrap()
     };
     let mut node = pruned(&path, &manifest);
-    let registered = grow(&mut node, SNAPSHOT_AT);
-    assert!(passes(&node, limits), "the first passes take a snapshot");
+    let reads = node.chain().clone();
+    let registered = reading_while(&reads, || grow(&mut node, SNAPSHOT_AT));
+    assert!(
+        reading_while(&reads, || passes(&node, limits)),
+        "the first passes take a snapshot"
+    );
+    same_as_locked(node.chain());
     let store = node.chain().store();
     let body_floor = node.chain().storage_status().unwrap().body_history_floor;
     assert!(
@@ -141,13 +204,18 @@ fn a_pruned_node_drops_old_proofs_and_restores_complete_private_recovery() {
         &packages,
         &restored,
     );
+    same_as_locked(&copy);
     let mut resumed = CutEngine::new(copy, seats()).unwrap();
     assert_eq!(resumed.private_state().unwrap(), expected);
     let (_, signed) = registration(&resumed, [0x77; 32]);
     resumed.admit_private_registration(&signed).unwrap();
-    for _ in 0..RESTORED_CUTS {
-        resumed.advance().unwrap();
-    }
+    let resumed_reads = resumed.chain().clone();
+    reading_while(&resumed_reads, || {
+        for _ in 0..RESTORED_CUTS {
+            resumed.advance().unwrap();
+        }
+    });
+    same_as_locked(resumed.chain());
     assert_eq!(
         resumed.chain().finalized_head().unwrap().height(),
         head.height() + RESTORED_CUTS
@@ -157,15 +225,18 @@ fn a_pruned_node_drops_old_proofs_and_restores_complete_private_recovery() {
         expected.expect("private transfers run").record_count() + 1
     );
     drop(resumed);
+    drop(resumed_reads);
 
     // The pruned node itself goes on and keeps passing.
     let (_, signed) = registration(&node, [0x78; 32]);
     node.admit_private_registration(&signed).unwrap();
     node.advance().unwrap();
     assert_eq!(state(&node).record_count() as usize, registered.len() + 1);
-    passes(&node, limits);
+    reading_while(&reads, || passes(&node, limits));
+    same_as_locked(node.chain());
 
     drop(node);
+    drop(reads);
     let _ = std::fs::remove_dir_all(&path);
     let _ = std::fs::remove_dir_all(&restored);
     let _ = std::fs::remove_dir_all(&packages);

@@ -16,7 +16,9 @@ use crate::chain::snapshot_packages::export_snapshot_package;
 use crate::p2p::bootstrap_server::BootstrapPackageResponder;
 use crate::p2p::{
     compact_work::{CompactWork, LiveWork},
-    host::{Acceptance, HostError, LiveWorkAdmission, NodeHost, SyncCutPlan, SyncWorkTimes},
+    host::{
+        Acceptance, AheadCut, HostError, LiveWorkAdmission, NodeHost, SyncCutPlan, SyncWorkTimes,
+    },
     node_auth::NodeIdentityId,
     snapshot_bridge_relay::{BridgeStep, SnapshotBridgeHub, SnapshotBridgeRelayError},
 };
@@ -58,7 +60,7 @@ impl CutApplyMode {
 /// Result of one worker-owned cut admission attempt.
 pub(super) enum LiveCutOutcome {
     Applied(Acceptance),
-    Ahead,
+    Ahead(AheadCut),
 }
 
 /// A response channel is bound to the request-response behaviour that created it.

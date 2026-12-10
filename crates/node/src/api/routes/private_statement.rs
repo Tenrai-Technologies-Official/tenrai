@@ -28,6 +28,7 @@ use tenrai_traidag::tsp2::class_frame::{Tsp2EnterFrame, Tsp2ExitFrame};
 use tenrai_traidag::tsp2::cut_items::{Tsp2CutItems, Tsp2StatementClass, Tsp2StatementId};
 use tenrai_traidag::tsp2::profile::Tsp2Profile;
 use tenrai_traidag::{OutPoint, PaymentRules};
+use tenrai_traidag_storage::Tsp2RowError;
 
 const DEFAULT_LIST_ROWS: usize = 25;
 const MAX_LIST_ROWS: usize = 100;
@@ -258,23 +259,18 @@ pub(crate) async fn cut_items(
 ) -> Result<Json<PrivateCutItems>, Failure> {
     state
         .query(move |chain| {
-            let head = chain
-                .finalized_head()
-                .map_err(|_| Failure::internal())?
-                .height();
-            let floor = chain
-                .store()
-                .retained_compact_history_floor(chain.genesis())
-                .map_err(|_| Failure::internal())?;
-            if height > head || height < floor {
-                return Err(Failure::not_held(
-                    "this node does not hold the private item metadata of this cut",
-                ));
-            }
             let items = chain
                 .store()
-                .retained_tsp2_cut_items(height, chain.rules())
-                .map_err(|_| Failure::unavailable("the private item metadata is unavailable"))?;
+                .retained_tsp2_cut_items_held(chain.genesis(), height, chain.rules())
+                .map_err(|error| match error {
+                    Tsp2RowError::Head(_) | Tsp2RowError::Retention(_) => Failure::internal(),
+                    _ => Failure::unavailable("the private item metadata is unavailable"),
+                })?
+                .ok_or_else(|| {
+                    Failure::not_held(
+                        "this node does not hold the private item metadata of this cut",
+                    )
+                })?;
             Ok(PrivateCutItems {
                 api_version: ApiVersion::V1,
                 height,

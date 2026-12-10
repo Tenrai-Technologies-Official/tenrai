@@ -4175,6 +4175,7 @@ dependencies = [
  "tenrai-metrics",
  "tenrai-mining",
  "tenrai-node",
+ "tenrai-platform",
  "tenrai-primitives",
  "tenrai-stratum-bridge",
  "tenrai-tenq",
@@ -4280,6 +4281,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rusqlite",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -4329,6 +4331,7 @@ dependencies = [
  "subtle",
  "tenrai-metrics",
  "tenrai-mining",
+ "tenrai-platform",
  "tenrai-primitives",
  "tenrai-traidag",
  "tenrai-transport",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::p2p::host::AheadCut;
 
 pub(super) fn handle_completion(
     node: &NodeHost,
@@ -420,7 +421,7 @@ pub(super) fn handle_completion(
                 return;
             }
             match result {
-                Ok(LiveCutOutcome::Ahead) if mode.is_sync() => {
+                Ok(LiveCutOutcome::Ahead(_)) if mode.is_sync() => {
                     let ticket = ticket.expect("sync replays carry a plan ticket");
                     if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
                         session.abort_cut_apply(ticket);
@@ -434,7 +435,13 @@ pub(super) fn handle_completion(
                     debug!(peer = %peer, "sync replay unexpectedly reported an ahead cut");
                     request_preferred_range(node, swarm, state);
                 }
-                Ok(LiveCutOutcome::Ahead) => request_preferred_range(node, swarm, state),
+                Ok(LiveCutOutcome::Ahead(ahead)) => {
+                    // Another set's certificate is checked only through the epoch-end bridges.
+                    if ahead == AheadCut::OtherSet {
+                        super::bridges::request_recovery_probe(state);
+                    }
+                    request_preferred_range(node, swarm, state);
+                }
                 Ok(LiveCutOutcome::Applied(Acceptance::Accepted | Acceptance::Known)) => {
                     mark!(state, Some(peer), "CutApplied", peer_state(state, peer));
                     if mode.is_sync()

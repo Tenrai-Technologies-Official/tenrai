@@ -27,6 +27,10 @@ mod retirement;
 pub enum Tsp2RowError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Head(#[from] FinalizedStateStoreError),
+    #[error(transparent)]
+    Retention(#[from] super::RetentionStoreError),
     #[error("the private row at {0} is malformed")]
     Malformed(u64),
 }
