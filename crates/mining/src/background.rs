@@ -273,7 +273,7 @@ fn build(
                     );
                 }
             }
-            dataset::build(profile, cache, seed, threads)
+            dataset::build(profile, cache, seed, threads, epoch)
         },
     );
     match built {

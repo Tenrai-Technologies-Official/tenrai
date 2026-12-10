@@ -280,7 +280,9 @@ impl TenQContext {
     }
 
     fn prepare(&mut self, epoch: u32) -> Result<(), TenQContextError> {
-        self.prepare_with_dataset(epoch, dataset::build)
+        self.prepare_with_dataset(epoch, |profile, cache, seed, threads| {
+            dataset::build(profile, cache, seed, threads, epoch)
+        })
     }
 
     fn prepare_with_dataset<F>(

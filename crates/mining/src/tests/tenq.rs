@@ -142,7 +142,7 @@ fn epoch_transition_releases_the_old_dataset_before_rebuilding() {
     context
         .prepare_with_dataset(1, |profile, cache, seed, threads| {
             assert_eq!(Arc::strong_count(&previous), 1);
-            crate::dataset::build(profile, cache, seed, threads)
+            crate::dataset::build(profile, cache, seed, threads, 1)
         })
         .unwrap();
 
