@@ -344,7 +344,7 @@ impl TraiDagStore {
         );
         self.stage_compact_history_floor(&mut batch, next)?;
         let prepare = started.elapsed();
-        self.write_sync(batch)?;
+        self.write_unsynced(batch)?;
         let elapsed = started.elapsed();
         drop(guard);
         timing.phases[HistoryPhase::CutBatch as usize] = elapsed;
@@ -388,7 +388,7 @@ impl TraiDagStore {
             }
         }
         self.stage_history_retirement_held(&mut batch, &stay)?;
-        self.write_sync(batch)?;
+        self.write_unsynced(batch)?;
         Ok(())
     }
 

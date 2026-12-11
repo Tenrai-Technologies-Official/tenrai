@@ -646,6 +646,11 @@ pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Do
             "payout_amount requires max_open_transactions",
         ));
     }
+    if payout_amount.is_some() && params.smallest_first {
+        return Err(Fault::invalid(
+            "payout_amount builds large outputs and cannot take smallest_first",
+        ));
+    }
     let documents = spend(
         state,
         None,
@@ -663,6 +668,7 @@ pub(super) async fn compound(state: &State, params: CompoundParams) -> Result<Do
                 transfer::Gather::Compound {
                     above: 1,
                     max_open_transactions: params.max_open_transactions,
+                    smallest_first: params.smallest_first,
                 },
                 &params.fee,
                 None,

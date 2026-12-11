@@ -247,7 +247,11 @@ impl TraiDagStore {
         if plan.retired > 0 {
             self.stage_compact_history_floor(&mut plan.batch, plan.query_floor)?;
         }
-        self.write_sync(plan.batch)?;
+        if background {
+            self.write_unsynced(plan.batch)?;
+        } else {
+            self.write_sync(plan.batch)?;
+        }
         Ok(Some(plan.retired))
     }
 

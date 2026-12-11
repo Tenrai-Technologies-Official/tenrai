@@ -70,6 +70,11 @@ mod index_hold;
 pub use index_hold::{CutSpenders, HeldStateNodes};
 #[cfg(feature = "measurement")]
 mod clash_probe;
+mod journal_lock;
+#[cfg(feature = "measurement")]
+mod step_probe;
+#[cfg(feature = "measurement")]
+pub use step_probe::{StepCost, StepProbe};
 mod node_cache;
 pub use caches::{StoreCaches, StoreCachesError, configure_store_caches};
 mod shallow_preload;
@@ -168,6 +173,9 @@ mod lock_index_tests;
 #[cfg(test)]
 #[path = "tests/install/logged_writes.rs"]
 mod logged_writes_tests;
+#[cfg(test)]
+#[path = "tests/install/unsynced_barrier.rs"]
+mod unsynced_barrier_tests;
 #[cfg(test)]
 #[path = "tests/state/node_cache.rs"]
 mod node_cache_tests;

@@ -70,6 +70,41 @@ impl Account {
         }
         Ok(rows)
     }
+    /// As `largest_holdings` from the other end: the smallest unreserved holdings first.
+    pub fn smallest_holdings(
+        &self,
+        count: usize,
+        address: Option<&str>,
+        reserved: &BTreeSet<OutPoint>,
+    ) -> Result<Vec<Holding>, AccountError> {
+        self.ensure_complete()?;
+        if count == 0 || count > 10_000 {
+            return Err(AccountError::InventoryPage);
+        }
+        let mut rows = Vec::with_capacity(count);
+        let mut after = None;
+        loop {
+            let page = self
+                .holdings
+                .smallest_page(after, inventory::PAGE, address)?;
+            if page.is_empty() {
+                break;
+            }
+            for holding in page {
+                after = Some((holding.coin.amount, holding.coin.outpoint));
+                if reserved.contains(&holding.coin.outpoint)
+                    || address.is_some_and(|address| holding.address.as_ref() != address)
+                {
+                    continue;
+                }
+                rows.push(holding);
+                if rows.len() == count {
+                    return Ok(rows);
+                }
+            }
+        }
+        Ok(rows)
+    }
     pub fn largest_coins(
         &self,
         count: usize,
@@ -81,11 +116,12 @@ impl Account {
             .map(|row| row.coin)
             .collect())
     }
-    /// At most 512 inputs from addresses that actually need consolidation.
+    /// Selects up to 512 inputs from addresses that need consolidation, ordered by amount.
     pub fn consolidation_coins(
         &self,
         above: usize,
         reserved: &BTreeSet<OutPoint>,
+        smallest_first: bool,
     ) -> Result<Vec<Coin>, AccountError> {
         self.ensure_complete()?;
         let mut rows = Vec::new();
@@ -93,7 +129,12 @@ impl Account {
             if self.address_total(&address).1 <= above.max(1) as u64 {
                 continue;
             }
-            let group = self.largest_holdings(512 - rows.len(), Some(&address), reserved)?;
+            let wanted = 512 - rows.len();
+            let group = if smallest_first {
+                self.smallest_holdings(wanted, Some(&address), reserved)?
+            } else {
+                self.largest_holdings(wanted, Some(&address), reserved)?
+            };
             if group.len() > 1 {
                 rows.extend(group.into_iter().map(|holding| holding.coin));
             }

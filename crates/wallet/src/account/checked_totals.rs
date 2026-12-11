@@ -1,7 +1,7 @@
 //! Address rows and their checked aggregate change together; failed updates publish neither.
 use super::AccountError;
 use std::collections::BTreeMap;
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct CheckedTotals {
     rows: BTreeMap<String, (u128, u64)>,
     atoms: u128,

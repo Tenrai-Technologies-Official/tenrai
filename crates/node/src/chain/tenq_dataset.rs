@@ -193,7 +193,7 @@ async fn refresh(
     }
     let mut tried = BTreeSet::new();
     loop {
-        let (missing, ahead, cached) = {
+        let (missing, ahead, cached, to_switch) = {
             let engine = engine
                 .read()
                 .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
@@ -203,7 +203,8 @@ async fn refresh(
                 .copied()
                 .filter(|key| engine.pool().epoch_cache(*key).is_some())
                 .collect::<BTreeSet<_>>();
-            (missing, ahead_key(&engine, settings)?, cached)
+            let to_switch = heights_to_switch(&engine)?;
+            (missing, ahead_key(&engine, settings)?, cached, to_switch)
         };
         let untried = missing.difference(&tried).copied().collect::<Vec<_>>();
 
@@ -268,10 +269,11 @@ async fn refresh(
                 built.push(cache);
                 continue;
             }
+            let early = Some(key) == ahead;
             if let Some(cache) = build(
                 key,
-                settings,
-                Some(key) == ahead,
+                build_threads(settings, early, to_switch),
+                early,
                 holds_cache,
                 reserve,
                 free,
@@ -389,7 +391,7 @@ fn live_dataset(
 /// when the pool already has it.
 async fn build(
     key: TenQCacheKey,
-    settings: TenQDatasetSettings,
+    threads: usize,
     ahead: bool,
     holds_cache: bool,
     reserve: u64,
@@ -412,9 +414,8 @@ async fn build(
         });
     }
     tracing::info!(
-        "building the TenQ dataset for epoch {} with {} threads",
-        key.epoch(),
-        settings.build_threads
+        "building the TenQ dataset for epoch {} with {threads} threads",
+        key.epoch()
     );
     let started = Instant::now();
     let cache = prepare(key).await?;
@@ -425,7 +426,7 @@ async fn build(
         .name("tenq-dataset".into())
         .spawn(move || {
             tenrai_platform::step_back_this_thread();
-            let built = cache.build_dataset_parallel(settings.build_threads);
+            let built = cache.build_dataset_parallel(threads);
             let _ = sent.send((cache, built));
         })
         .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
@@ -636,6 +637,21 @@ fn ahead_key(
     let in_use = engine.pool().active_anchor_cache_keys()?.contains(&next)
         || engine.staged_tenq_cache_keys().contains(&next);
     Ok((!in_use).then_some(next))
+}
+
+/// Heights from the finalized head to the first anchor of the next epoch.
+fn heights_to_switch(engine: &CutEngine) -> Result<u64, TenQDatasetServiceError> {
+    let height = engine.chain().finalized_head()?.height();
+    Ok(TENQ_EPOCH_HEIGHTS - height % TENQ_EPOCH_HEIGHTS)
+}
+
+/// A quarter of the threads for an early build while more than half the prefetch window is left.
+fn build_threads(settings: TenQDatasetSettings, early: bool, to_switch: u64) -> usize {
+    if early && to_switch.saturating_mul(2) > settings.prefetch_heights {
+        settings.build_threads.div_ceil(4)
+    } else {
+        settings.build_threads
+    }
 }
 
 #[cfg(test)]

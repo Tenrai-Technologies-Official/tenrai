@@ -547,38 +547,45 @@ impl FinalityActor {
             .collect::<BTreeSet<_>>();
         let head = installed.head;
         self.installed_cut = Some(installed.announcement);
+        let signer = self.seat.signer_index;
+        let round = tenrai_traidag::RoundContext::new(
+            body.chain_id(),
+            body.protocol_version(),
+            body.height(),
+        );
+        let mut costs = super::store_costs::StoreCosts::default();
         if let Some(retain_from) = head.height().checked_add(1)
-            && let Err(error) = chain
-                .store()
-                .prune_availability_signer_safety(head.height(), retain_from)
+            && let Err(error) = costs.measure("availability_signer_safety", || {
+                chain
+                    .store()
+                    .prune_availability_signer_safety(head.height(), retain_from)
+            })
         {
             tracing::warn!(%error, "availability signer-safety cleanup failed");
         }
-        chain.store().clear_vote_intents_for_round(
-            self.seat.signer_index,
-            tenrai_traidag::RoundContext::new(
-                body.chain_id(),
-                body.protocol_version(),
+        costs.measure("vote_intents", || {
+            chain.store().clear_vote_intents_for_round(
+                signer,
+                round,
+                body.validator_set_id(),
+                MAX_VALIDATOR_OUTBOX_PAGE,
+            )
+        })?;
+        costs.measure("proposal_intents", || {
+            chain.store().clear_proposal_intents_for_round(
+                signer,
+                round,
+                body.validator_set_id(),
+                MAX_VALIDATOR_OUTBOX_PAGE,
+            )
+        })?;
+        if let Err(error) = costs.measure("prepared_proposals", || {
+            chain.store().clear_prepared_proposals_for_height(
                 body.height(),
-            ),
-            body.validator_set_id(),
-            MAX_VALIDATOR_OUTBOX_PAGE,
-        )?;
-        chain.store().clear_proposal_intents_for_round(
-            self.seat.signer_index,
-            tenrai_traidag::RoundContext::new(
-                body.chain_id(),
-                body.protocol_version(),
-                body.height(),
-            ),
-            body.validator_set_id(),
-            MAX_VALIDATOR_OUTBOX_PAGE,
-        )?;
-        if let Err(error) = chain.store().clear_prepared_proposals_for_height(
-            body.height(),
-            MAX_VALIDATOR_PREPARED_PROPOSALS,
-            cleanup_limits,
-        ) {
+                MAX_VALIDATOR_PREPARED_PROPOSALS,
+                cleanup_limits,
+            )
+        }) {
             tracing::warn!(%error, "prepared proposal cleanup failed");
         }
         steps.done("cleanup");
@@ -610,10 +617,17 @@ impl FinalityActor {
         self.availability_receipt = None;
         self.finalized_signers = Some((head.height(), signers));
         steps.done("round");
-        let _ = chain
-            .store()
-            .prune_validator_outbound_before(head.height(), MAX_VALIDATOR_OUTBOX_PAGE);
+        let _ = costs.measure("outbox", || {
+            chain
+                .store()
+                .prune_validator_outbound_before(head.height(), MAX_VALIDATOR_OUTBOX_PAGE)
+        });
         steps.done("outbox");
+        costs.log(
+            "installed cut cleanup",
+            body.height(),
+            std::time::Duration::ZERO,
+        );
         tracing::debug!(
             height = body.height(),
             view = body.view(),

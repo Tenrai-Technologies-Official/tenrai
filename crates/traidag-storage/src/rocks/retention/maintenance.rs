@@ -114,6 +114,8 @@ impl TraiDagStore {
     where
         F: FnMut() -> bool,
     {
+        // Sync any outstanding writes from the previous pass.
+        self.sync_unsynced().map_err(RetentionStoreError::from)?;
         let head = self.finalized_head(genesis, rules)?;
         let outcome =
             self.maintain_retention_at(genesis, rules, head, policy, limits, None, admitted);
@@ -134,6 +136,7 @@ impl TraiDagStore {
         compact: PruningPolicy,
         limits: RetentionLimits,
     ) -> Result<RetentionMaintenanceOutcome, RetentionMaintenanceError> {
+        self.sync_unsynced().map_err(RetentionStoreError::from)?;
         let head = self.finalized_head(genesis, rules)?;
         let outcome =
             self.maintain_retention_at(genesis, rules, head, body, limits, Some(compact), || true);
@@ -295,6 +298,20 @@ impl TraiDagStore {
     /// Delete history covered by a verified local snapshot under soft disk pressure.
     /// Reuse the existing package to keep reclamation within the disk budget.
     pub fn reclaim_retention_with_admission<F>(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        limits: RetentionLimits,
+        admitted: F,
+    ) -> Result<RetentionMaintenanceOutcome, RetentionMaintenanceError>
+    where
+        F: FnMut() -> bool,
+    {
+        self.sync_unsynced().map_err(RetentionStoreError::from)?;
+        self.reclaim_retention(genesis, rules, limits, admitted)
+    }
+
+    fn reclaim_retention<F>(
         &self,
         genesis: GenesisDescriptor,
         rules: RuleSchedule,

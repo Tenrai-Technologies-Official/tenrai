@@ -544,10 +544,12 @@ fn nothing_to_compound(above: usize) -> anyhow::Error {
 pub(crate) enum Gather<'a> {
     /// Everything spendable, from every address, to one address.
     To(&'a str),
-    /// Each address holding more than this many outputs merges them into one of its own.
+    /// Each address holding more than this many outputs merges them into one of its own, the
+    /// largest first unless `smallest_first`.
     Compound {
         above: usize,
         max_open_transactions: Option<usize>,
+        smallest_first: bool,
     },
 }
 
@@ -576,7 +578,11 @@ pub(crate) async fn sweep_steps(
     }
     let policy = fee_policy(session, rules, fee).await?;
     let coins = match gather {
-        Gather::Compound { above, .. } => session.consolidation_coins(above)?,
+        Gather::Compound {
+            above,
+            smallest_first,
+            ..
+        } => session.consolidation_coins(above, smallest_first)?,
         Gather::To(_) => session.spendable()?,
     };
     // Consolidate only addresses above the configured output count.

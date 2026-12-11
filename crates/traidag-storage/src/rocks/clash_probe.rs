@@ -132,7 +132,7 @@ impl Probe {
 
 /// The value of `name` in a perf context report, whose fields read `name = value`; none where
 /// the report does not carry the counter.
-fn counter_in(report: &str, name: &str) -> Option<u64> {
+pub(super) fn counter_in(report: &str, name: &str) -> Option<u64> {
     report.split(',').find_map(|field| {
         let (key, value) = field.split_once('=')?;
         if key.trim() != name {

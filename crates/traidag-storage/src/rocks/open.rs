@@ -84,12 +84,16 @@ pub struct TraiDagStore {
     pub(super) snapshot_lifecycle_lock: Arc<Mutex<()>>,
     pub(super) snapshot_export_lock: Arc<Mutex<()>>,
     pub(super) snapshot_bridge_lock: Arc<Mutex<()>>,
-    pub(super) validator_journal_lock: Arc<Mutex<()>>,
-    pub(super) availability_journal_lock: Arc<Mutex<()>>,
+    pub(super) validator_journal_lock: Arc<super::journal_lock::JournalLock>,
+    pub(super) availability_journal_lock: Arc<super::journal_lock::JournalLock>,
     /// Serializes WAL barriers, including synced writes, before any caller publishes a vote.
     pub(super) durability_lock: Arc<Mutex<()>>,
     /// Set while the log holds records that no synced write has covered yet.
     pub(super) logged: Arc<AtomicBool>,
+    /// The sequence through which every write to the log is on disk.
+    pub(super) durable_through: Arc<AtomicU64>,
+    /// The newest sequence of a background write that waits for a shared barrier.
+    pub(super) unsynced_through: Arc<AtomicU64>,
     /// The highest height whose voted work may still be on disk, 0 when none is.
     pub(super) voted_work_up_to: Arc<AtomicU64>,
     pub(super) nodes: Arc<NodeCache>,
@@ -330,10 +334,12 @@ impl TraiDagStore {
             snapshot_lifecycle_lock: Arc::new(Mutex::new(())),
             snapshot_export_lock: Arc::new(Mutex::new(())),
             snapshot_bridge_lock: Arc::new(Mutex::new(())),
-            validator_journal_lock: Arc::new(Mutex::new(())),
-            availability_journal_lock: Arc::new(Mutex::new(())),
+            validator_journal_lock: Arc::default(),
+            availability_journal_lock: Arc::default(),
             durability_lock: Arc::new(Mutex::new(())),
             logged: Arc::default(),
+            durable_through: Arc::default(),
+            unsynced_through: Arc::default(),
             voted_work_up_to,
             nodes: Arc::new(state_node_cache()),
             state_history,

@@ -67,6 +67,7 @@ pub(super) enum AmountRange {
     All,
     Tie { amount: u128, after: OutPoint },
     Lower(u128),
+    Higher(u128),
 }
 pub(super) fn largest(range: AmountRange, address: Option<&str>, limit: usize) -> Query {
     let index = if address.is_some() {
@@ -88,6 +89,39 @@ pub(super) fn largest(range: AmountRange, address: Option<&str>, limit: usize) -
         AmountRange::Lower(amount) => {
             query.condition("amount", "<", Value::Blob(amount.to_be_bytes().to_vec()));
             "amount DESC,point"
+        }
+        AmountRange::Higher(amount) => {
+            query.condition("amount", ">", Value::Blob(amount.to_be_bytes().to_vec()));
+            "amount DESC,point"
+        }
+    };
+    query.finish(order, limit)
+}
+/// The amount indexes read backwards: smallest amounts first, larger points first within one.
+pub(super) fn smallest(range: AmountRange, address: Option<&str>, limit: usize) -> Query {
+    let index = if address.is_some() {
+        " INDEXED BY holdings_address_amount"
+    } else {
+        " INDEXED BY holdings_amount"
+    };
+    let mut query = Query::from("holdings", COLUMNS, index);
+    if let Some(address) = address {
+        query.condition("address", "=", Value::Text(address.to_owned()));
+    }
+    let order = match range {
+        AmountRange::All => "amount,point DESC",
+        AmountRange::Tie { amount, after } => {
+            query.condition("amount", "=", Value::Blob(amount.to_be_bytes().to_vec()));
+            query.condition("point", "<", Value::Blob(key(after).to_vec()));
+            "point DESC"
+        }
+        AmountRange::Lower(amount) => {
+            query.condition("amount", "<", Value::Blob(amount.to_be_bytes().to_vec()));
+            "amount,point DESC"
+        }
+        AmountRange::Higher(amount) => {
+            query.condition("amount", ">", Value::Blob(amount.to_be_bytes().to_vec()));
+            "amount,point DESC"
         }
     };
     query.finish(order, limit)

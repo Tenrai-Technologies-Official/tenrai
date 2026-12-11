@@ -252,14 +252,23 @@ impl FinalityActor {
         }
         // A failed sync cannot qualify a later retry as durable.
         self.durable_round_recovery = None;
-        chain.store().store_round_recovery_with_availability(
-            self.seat.signer_index,
-            recovery,
-            parent,
-            &proofs,
-            limits,
-            retention,
-        )?;
+        let mut costs = super::store_costs::StoreCosts::default();
+        let stored = costs.measure("round_recovery", || {
+            chain.store().store_round_recovery_with_availability(
+                self.seat.signer_index,
+                recovery,
+                parent,
+                &proofs,
+                limits,
+                retention,
+            )
+        });
+        costs.log(
+            "round recovery",
+            recovery.context().height(),
+            std::time::Duration::from_millis(10),
+        );
+        stored?;
         self.protected_values = proofs;
         self.protected_values_context = Some(context);
         self.durable_round_recovery = Some(recovery.clone());

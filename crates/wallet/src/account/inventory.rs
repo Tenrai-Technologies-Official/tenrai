@@ -14,6 +14,8 @@ use budget::Budget;
 pub(super) mod checkpoint;
 mod codec;
 mod hash_index;
+#[cfg(test)]
+pub(super) use hash_index::ROW_STREAMS;
 mod queries;
 use codec::{decode, key};
 pub const PAGE: usize = 256;
@@ -230,6 +232,41 @@ impl Inventory {
         if rows.len() < limit {
             let more = queries::largest(
                 queries::AmountRange::Lower(amount),
+                address,
+                limit - rows.len(),
+            )
+            .holdings(&state.connection)?;
+            rows.extend(more);
+        }
+        Ok(rows)
+    }
+    /// As `largest_page` from the other end: smallest amounts first.
+    pub fn smallest_page(
+        &self,
+        after: Option<(u128, OutPoint)>,
+        limit: usize,
+        address: Option<&str>,
+    ) -> Result<Vec<Holding>, AccountError> {
+        let state = self.lock()?;
+        if limit == 0 || limit > PAGE {
+            return Err(AccountError::InventoryPage);
+        }
+        let Some((amount, point)) = after else {
+            return queries::smallest(queries::AmountRange::All, address, limit)
+                .holdings(&state.connection);
+        };
+        let mut rows = queries::smallest(
+            queries::AmountRange::Tie {
+                amount,
+                after: point,
+            },
+            address,
+            limit,
+        )
+        .holdings(&state.connection)?;
+        if rows.len() < limit {
+            let more = queries::smallest(
+                queries::AmountRange::Higher(amount),
                 address,
                 limit - rows.len(),
             )

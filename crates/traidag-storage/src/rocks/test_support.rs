@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tenrai_primitives::Hash384;
@@ -23,6 +24,43 @@ pub(crate) fn test_directory(label: &str) -> PathBuf {
 
 pub(crate) fn remove_test_directory(path: PathBuf) {
     let _ = std::fs::remove_dir_all(path);
+}
+
+/// The length of each write-ahead log in a store directory.
+pub(crate) fn wal_lengths(path: &Path) -> BTreeMap<String, u64> {
+    let mut lengths = BTreeMap::new();
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name.ends_with(".log") {
+            lengths.insert(name, entry.metadata().unwrap().len());
+        }
+    }
+    lengths
+}
+
+/// A copy of a store directory that was never closed, as a power cut leaves it: each log keeps the
+/// bytes `kept` names for it, and a log `kept` does not name loses all of them.
+pub(crate) fn power_cut_copy(path: &Path, kept: &BTreeMap<String, u64>, label: &str) -> PathBuf {
+    let copy = test_directory(label);
+    std::fs::create_dir_all(&copy).unwrap();
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name == "LOCK" || !entry.file_type().unwrap().is_file() {
+            continue;
+        }
+        let target = copy.join(&name);
+        std::fs::copy(entry.path(), &target).unwrap();
+        if name.ends_with(".log") {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .unwrap();
+            file.set_len(kept.get(&name).copied().unwrap_or(0)).unwrap();
+        }
+    }
+    copy
 }
 
 pub(crate) fn validator_endpoint(marker: u8) -> ValidatorOverlayEndpoint {

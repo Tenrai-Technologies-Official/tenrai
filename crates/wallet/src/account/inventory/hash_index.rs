@@ -352,11 +352,17 @@ impl Inventory {
         }
         Ok((value, work))
     }
+    /// The root commitment the store holds as of its last commit or the open transaction.
+    pub(in crate::account) fn root_commitment(&self) -> Result<Commitment, AccountError> {
+        current(&self.lock()?.connection)
+    }
     /// Reopen alone streams all rows. Per-bucket row order remains the canonical outpoint order.
     pub(in crate::account) async fn verify_hash_rows(
         &self,
         mut take: impl FnMut(&Holding) -> Result<(), AccountError>,
     ) -> Result<Commitment, AccountError> {
+        #[cfg(test)]
+        ROW_STREAMS.with(|count| count.set(count.get() + 1));
         let mut after = None;
         let mut buckets = std::collections::BTreeMap::<u16, Rows>::new();
         loop {
@@ -428,6 +434,13 @@ impl Inventory {
         }
         Ok(value)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread streamed every row of a store.
+    pub(in crate::account) static ROW_STREAMS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

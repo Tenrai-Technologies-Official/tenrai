@@ -62,12 +62,18 @@ pub(super) struct Leftovers {
 
 impl Leftovers {
     pub(super) fn finish(self, store: &TraiDagStore) {
+        let mut costs = super::store_costs::StoreCosts::default();
         if let Some(height) = self.retire_through {
-            CutEngine::retire_voted_work(store, height);
+            costs.measure("voted_work", || CutEngine::retire_voted_work(store, height));
         }
         if let Some(nodes) = self.nodes {
-            nodes.apply();
+            costs.measure("cached_nodes", || nodes.apply());
         }
+        costs.log(
+            "install leftovers",
+            self.retire_through.unwrap_or_default(),
+            std::time::Duration::ZERO,
+        );
     }
 }
 

@@ -407,6 +407,173 @@ fn availability_retirement_defers_for_install_and_durability() {
     remove_test_directory(path);
 }
 
+fn retired_without_barrier(
+    label: &str,
+) -> (
+    std::path::PathBuf,
+    TraiDagStore,
+    GenesisDescriptor,
+    ConsensusProfile,
+    Hash384,
+) {
+    let (path, store, genesis, profile) = prepared_store(label);
+    let work = available_work(profile);
+    let id = work.block_id();
+    let source = source(genesis, 99);
+    persist_source(&store, &source);
+    put_availability_record(&store, &source, &[id]);
+    put_history(&store, &work, 1);
+    set_retirement_floor(&store, 99);
+    let limits = BodyPruningLimits::new(1, 4).unwrap();
+    store.sync_logged().unwrap();
+    let prepared = store
+        .prepare_availability_retirement(genesis, profile.into(), limits)
+        .unwrap()
+        .unwrap();
+    let applied = store
+        .apply_prepared_availability_retirement(genesis, prepared)
+        .unwrap();
+    assert_eq!(applied.retired_cut_records(), 1);
+    // The journal barrier before a vote does not carry the retirement.
+    assert!(!store.has_logged_records());
+    (path, store, genesis, profile, id)
+}
+
+fn fail_next_sync() {
+    crate::rocks::DURABILITY_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| {
+            Err(crate::rocks::StoreError::Io(std::io::Error::other(
+                "injected durability failure",
+            )))
+        }));
+    });
+}
+
+#[test]
+fn retirement_batches_wait_for_one_barrier_that_reports_a_failed_sync() {
+    let (path, store, genesis, _, id) = retired_without_barrier("availability-history-barrier");
+    fail_next_sync();
+    assert!(store.sync_unsynced().is_err());
+    assert!(store.has_logged_records());
+    store.sync_unsynced().unwrap();
+    assert!(!store.has_logged_records());
+    drop(store);
+    let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
+    assert_eq!(history_references(&store, id), None);
+    assert_eq!(
+        store
+            .get_value(schema::CF_RETENTION, AVAILABILITY_HISTORY_FLOOR_KEY)
+            .unwrap()
+            .unwrap(),
+        100_u64.to_be_bytes()
+    );
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_later_synced_write_takes_the_retirement_to_disk_and_spares_its_barrier() {
+    let (path, store, _, _, _) = retired_without_barrier("availability-history-covered");
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        &store.cf(schema::CF_RETENTION).unwrap(),
+        b"test-later-synced-write",
+        [1],
+    );
+    store.write_sync(batch).unwrap();
+    fail_next_sync();
+    store.sync_unsynced().unwrap();
+    let barrier_skipped =
+        crate::rocks::DURABILITY_TEST_HOOK.with(|hook| hook.borrow_mut().take().is_some());
+    assert!(barrier_skipped);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_power_cut_leaves_a_retirement_whole_or_untouched() {
+    use crate::rocks::test_support::{power_cut_copy, wal_lengths};
+
+    let (path, store, genesis, profile) = prepared_store("availability-history-power-cut");
+    let work = available_work(profile);
+    let id = work.block_id();
+    let source = source(genesis, 99);
+    persist_source(&store, &source);
+    put_availability_record(&store, &source, &[id]);
+    put_history(&store, &work, 1);
+    set_retirement_floor(&store, 99);
+    store.db.flush_wal(true).unwrap();
+    let before = wal_lengths(&path);
+    let limits = BodyPruningLimits::new(1, 4).unwrap();
+    let prepared = store
+        .prepare_availability_retirement(genesis, profile.into(), limits)
+        .unwrap()
+        .unwrap();
+    let applied = store
+        .apply_prepared_availability_retirement(genesis, prepared)
+        .unwrap();
+    assert_eq!(applied.retired_cut_records(), 1);
+    // The store is never closed; each copy loses the log from another byte of the batch on.
+    let after = wal_lengths(&path);
+    let newest = after.keys().max().unwrap().clone();
+    let (start, end) = (before.get(&newest).copied().unwrap_or(0), after[&newest]);
+    assert!(end > start);
+    for cut in [start, start + 1, start.midpoint(end), end - 1, end] {
+        let mut kept = after.clone();
+        kept.insert(newest.clone(), cut);
+        let copy = power_cut_copy(&path, &kept, "availability-history-power-cut-copy");
+        let recovered = TraiDagStore::open_with_genesis(&copy, genesis).unwrap();
+        let floor = recovered
+            .get_value(schema::CF_RETENTION, AVAILABILITY_HISTORY_FLOOR_KEY)
+            .unwrap()
+            .unwrap();
+        let record = recovered
+            .db
+            .get_cf(
+                &recovered.cf(schema::CF_CUT_AVAILABILITY).unwrap(),
+                source.source.cut_id().as_bytes(),
+            )
+            .unwrap();
+        let references = history_references(&recovered, id);
+        let retired = floor == 100_u64.to_be_bytes();
+        if retired {
+            assert_eq!((record, references), (None, None), "cut at byte {cut}");
+        } else {
+            assert_eq!(floor, 99_u64.to_be_bytes(), "cut at byte {cut}");
+            assert!(record.is_some(), "cut at byte {cut}");
+            assert_eq!(references, Some(1), "cut at byte {cut}");
+        }
+        assert_eq!(retired, cut == end, "cut at byte {cut}");
+        drop(recovered);
+        remove_test_directory(copy);
+    }
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_maintenance_pass_first_takes_the_last_passes_batches_to_disk() {
+    let (path, store, genesis, profile, _) = retired_without_barrier("availability-history-pass");
+    let limits = crate::RetentionLimits {
+        pruning: BodyPruningLimits::new(1, 4).unwrap(),
+        kept_height: None,
+        keep_private_rows: true,
+        compact_history_days: None,
+    };
+    let policy = crate::PruningPolicy::new(1, u32::MAX).unwrap();
+    fail_next_sync();
+    let pass = store.maintain_retention(genesis, profile.into(), policy, limits);
+    assert!(matches!(
+        pass,
+        Err(crate::RetentionMaintenanceError::Retention(
+            crate::RetentionStoreError::Storage(crate::rocks::StoreError::Io(_))
+        ))
+    ));
+    assert!(store.has_logged_records());
+    drop(store);
+    remove_test_directory(path);
+}
+
 #[test]
 fn retirement_keeps_references_added_after_preparation() {
     let (path, store, genesis, profile) = prepared_store("availability-history-new-reference");

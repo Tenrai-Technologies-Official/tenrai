@@ -244,7 +244,7 @@ impl TraiDagStore {
             &self.cf(super::schema::CF_META)?,
             ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
         );
-        if self.cut_store_busy() || !self.try_write_sync(batch)? {
+        if self.cut_store_busy() || !self.try_write_unsynced(batch)? {
             return Ok(None);
         }
         Ok(Some(floor))
@@ -444,7 +444,7 @@ impl TraiDagStore {
         );
         let prepare = started.elapsed();
         if defer {
-            if self.cut_store_busy() || !self.try_write_sync(batch)? {
+            if self.cut_store_busy() || !self.try_write_unsynced(batch)? {
                 return Ok(None);
             }
         } else {

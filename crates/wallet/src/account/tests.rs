@@ -234,6 +234,44 @@ fn a_change_moves_the_outputs_and_has_to_end_at_the_index_balance() {
 }
 
 #[test]
+fn consolidation_takes_the_smallest_free_outputs_only_when_asked_and_skips_quiet_addresses() {
+    let (wallet, mut account) = blank("consolidate");
+    let crowded = account
+        .derive(&wallet, AddressBranch::Receive, 0)
+        .unwrap()
+        .address;
+    let quiet = account
+        .derive(&wallet, AddressBranch::Receive, 1)
+        .unwrap()
+        .address;
+    account.synced.insert(crowded.clone(), 10);
+    account.synced.insert(quiet.clone(), 10);
+    for marker in 1..=12 {
+        account
+            .hold(&crowded, &record(marker, u128::from(marker) * 10, 9))
+            .unwrap();
+    }
+    account.hold(&quiet, &record(40, 1, 9)).unwrap();
+    account.hold(&quiet, &record(41, 2, 9)).unwrap();
+    let reserved = BTreeSet::from([OutPoint {
+        transaction_id: hash(1),
+        output_index: 0,
+    }]);
+    let amounts = |coins: Vec<Coin>| coins.iter().map(|coin| coin.amount).collect::<Vec<_>>();
+    let smallest = account.consolidation_coins(4, &reserved, true).unwrap();
+    assert_eq!(
+        amounts(smallest),
+        [20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+        "the reserved and the quiet address's outputs stay out"
+    );
+    let largest = account.consolidation_coins(4, &reserved, false).unwrap();
+    assert_eq!(
+        amounts(largest),
+        [120, 110, 100, 90, 80, 70, 60, 50, 40, 30, 20]
+    );
+}
+
+#[test]
 fn outputs_that_leave_the_account_are_reported_once() {
     let (wallet, mut account) = blank("spent");
     let address = account

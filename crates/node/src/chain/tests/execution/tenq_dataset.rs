@@ -45,6 +45,23 @@ fn settings_cap_dataset_workers() {
     ));
 }
 
+#[test]
+fn an_early_build_takes_a_quarter_of_the_threads_until_half_the_window_is_left() {
+    let settings = TenQDatasetSettings {
+        build_threads: 8,
+        prefetch_heights: 1_024,
+    };
+    assert_eq!(build_threads(settings, true, 1_024), 2);
+    assert_eq!(build_threads(settings, true, 513), 2);
+    assert_eq!(build_threads(settings, true, 512), 8);
+    assert_eq!(build_threads(settings, false, 1_024), 8);
+    let single = TenQDatasetSettings {
+        build_threads: 1,
+        prefetch_heights: 1_024,
+    };
+    assert_eq!(build_threads(single, true, 1_024), 1);
+}
+
 #[tokio::test]
 async fn without_room_work_is_checked_light_until_the_dataset_fits() {
     let path = directory("tenq-dataset-room");
@@ -272,13 +289,14 @@ async fn a_dataset_beside_the_live_node_needs_room_for_the_live_one_too() {
     let free: FreeMemory = || Some(FREE.load(Ordering::Relaxed));
 
     let mut short = Short::new();
-    let light = build(key, settings, false, false, reserve, free, &mut short)
+    let threads = settings.build_threads;
+    let light = build(key, threads, false, false, reserve, free, &mut short)
         .await
         .unwrap()
         .unwrap();
     assert!(!light.has_dataset());
     assert_eq!(short, BTreeSet::from([(key, false)]));
-    let alone = build(key, settings, false, false, 0, free, &mut short)
+    let alone = build(key, threads, false, false, 0, free, &mut short)
         .await
         .unwrap()
         .unwrap();
@@ -286,7 +304,7 @@ async fn a_dataset_beside_the_live_node_needs_room_for_the_live_one_too() {
     let old_live_budget = own_tables + key.profile().dataset_bytes() + TENQ_SPARE_MEMORY_BYTES;
     for available in [old_live_budget, own_tables + reserve - 1] {
         FREE.store(available, Ordering::Relaxed);
-        let too_short = build(key, settings, false, true, reserve, free, &mut short)
+        let too_short = build(key, threads, false, true, reserve, free, &mut short)
             .await
             .unwrap();
         assert!(
@@ -295,7 +313,7 @@ async fn a_dataset_beside_the_live_node_needs_room_for_the_live_one_too() {
         );
     }
     FREE.store(own_tables + reserve, Ordering::Relaxed);
-    let beside = build(key, settings, false, false, reserve, free, &mut short)
+    let beside = build(key, threads, false, false, reserve, free, &mut short)
         .await
         .unwrap()
         .unwrap();
@@ -318,10 +336,11 @@ async fn building_a_dataset_reserves_its_fresh_light_cache_even_when_one_is_held
     static FREE: AtomicU64 = AtomicU64::new(0);
     let free: FreeMemory = || Some(FREE.load(Ordering::Relaxed));
     let mut short = Short::new();
+    let threads = settings.build_threads;
 
     for available in [dataset_bytes, needed - 1] {
         FREE.store(available, Ordering::Relaxed);
-        let built = build(key, settings, false, true, 0, free, &mut short)
+        let built = build(key, threads, false, true, 0, free, &mut short)
             .await
             .unwrap();
         assert!(
@@ -332,7 +351,7 @@ async fn building_a_dataset_reserves_its_fresh_light_cache_even_when_one_is_held
     }
 
     FREE.store(needed, Ordering::Relaxed);
-    let built = build(key, settings, false, true, 0, free, &mut short)
+    let built = build(key, threads, false, true, 0, free, &mut short)
         .await
         .unwrap()
         .expect("the exact combined cache and dataset budget is sufficient");

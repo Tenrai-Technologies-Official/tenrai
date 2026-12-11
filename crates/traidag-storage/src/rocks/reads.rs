@@ -505,12 +505,44 @@ impl TraiDagStore {
             );
             return Ok(());
         }
+        self.flush_wal_holding(wait, started)
+    }
+
+    /// Syncs outstanding background writes outside their install lock.
+    #[track_caller]
+    pub(super) fn sync_unsynced(&self) -> Result<(), StoreError> {
+        let target = self.unsynced_through.load(Ordering::Acquire);
+        if self.durable_through.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let requested = std::time::Instant::now();
+        let _guard = self
+            .durability_lock
+            .lock()
+            .map_err(|_| StoreError::DurabilityLockPoisoned)?;
+        let started = std::time::Instant::now();
+        if self.durable_through.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        self.logged.store(false, Ordering::Release);
+        self.flush_wal_holding(started.duration_since(requested), started)
+    }
+
+    /// Syncs the log while the caller holds the durability lock and has cleared `logged`.
+    #[track_caller]
+    fn flush_wal_holding(
+        &self,
+        wait: std::time::Duration,
+        started: std::time::Instant,
+    ) -> Result<(), StoreError> {
+        let covered = self.db.latest_sequence_number();
         let synced =
             durability_test_hook().and_then(|()| self.db.flush_wal(true).map_err(StoreError::from));
         if let Err(error) = synced {
             self.logged.store(true, Ordering::Release);
             return Err(error);
         }
+        self.durable_through.fetch_max(covered, Ordering::AcqRel);
         note_slow_sync(wait, started.elapsed(), std::panic::Location::caller());
         Ok(())
     }
@@ -552,6 +584,44 @@ impl TraiDagStore {
         Ok(true)
     }
 
+    /// Defers replayable work while a sync is active or RocksDB throttles writes.
+    pub(super) fn try_write_unsynced(&self, batch: WriteBatch) -> Result<bool, StoreError> {
+        match self.durability_lock.try_lock() {
+            Ok(guard) => drop(guard),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(StoreError::DurabilityLockPoisoned);
+            }
+        }
+        let mut options = WriteOptions::default();
+        options.set_no_slowdown(true);
+        match self.db.write_opt(batch, &options) {
+            Ok(()) => {
+                self.note_unsynced();
+                Ok(true)
+            }
+            Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => Ok(false),
+            Err(error) => {
+                self.note_unsynced();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Writes a replayable batch for the shared `sync_unsynced` barrier.
+    pub(super) fn write_unsynced(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let written = self.db.write(batch);
+        self.note_unsynced();
+        written?;
+        Ok(())
+    }
+
+    /// A failed write may still be visible, so it waits for the barrier too.
+    fn note_unsynced(&self) {
+        self.unsynced_through
+            .fetch_max(self.db.latest_sequence_number(), Ordering::AcqRel);
+    }
+
     #[track_caller]
     fn write_sync_holding(
         &self,
@@ -564,6 +634,8 @@ impl TraiDagStore {
         options.set_sync(true);
         // A synced write puts everything logged before it on disk as well.
         self.logged.swap(false, Ordering::AcqRel);
+        // An empty batch cannot guarantee a WAL sync.
+        let covered = (!batch.is_empty()).then(|| self.db.latest_sequence_number());
         let synced = durability_test_hook()
             .and_then(|()| self.db.write_opt(batch, &options).map_err(StoreError::from));
         if let Err(error) = synced {
@@ -571,6 +643,9 @@ impl TraiDagStore {
             // An idempotent retry must still pass a durability barrier.
             self.logged.store(true, Ordering::Release);
             return Err(error);
+        }
+        if let Some(covered) = covered {
+            self.durable_through.fetch_max(covered, Ordering::AcqRel);
         }
         note_slow_sync(
             started.duration_since(requested),

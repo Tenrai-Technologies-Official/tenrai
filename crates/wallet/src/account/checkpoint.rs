@@ -25,6 +25,21 @@ pub(super) struct Retained {
     updating: bool,
     phases: BTreeMap<String, crate::address_outputs::ReadProgress>,
     pages: u32,
+    /// The account as of this process's last commit of the store.
+    committed: Option<Box<Committed>>,
+}
+
+/// Account state that can be restored after a storage rollback.
+struct Committed {
+    owned: BTreeMap<String, Owned>,
+    active: BTreeSet<String>,
+    last_receive: Option<u32>,
+    last_change: Option<u32>,
+    totals: checked_totals::CheckedTotals,
+    crowded: Vec<String>,
+    synced: BTreeMap<String, u64>,
+    indexed_height: u64,
+    phases: BTreeMap<String, crate::address_outputs::ReadProgress>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +147,7 @@ impl Account {
             updating: false,
             phases: BTreeMap::new(),
             pages: 0,
+            committed: None,
         });
         let restored = match self.restore_cache(Some(wallet)).await {
             Ok(()) => true,
@@ -323,31 +339,153 @@ impl Account {
         let updating = retained.updating;
         let interrupted = self.holdings.begin_checkpoint()?;
         if interrupted || updating {
-            match self.restore_cache(None).await {
-                Ok(()) => {}
-                Err(error) if invalid_cache(&error) => {
-                    self.holdings.discard_checkpoint().await?;
-                    self.holdings.begin_checkpoint()?;
-                    self.totals.clear();
-                    self.synced.clear();
-                    self.crowded.clear();
-                    self.checkpoint
-                        .as_mut()
-                        .ok_or(AccountError::InventoryIncomplete)?
-                        .phases
-                        .clear();
-                }
-                Err(error) => return Err(error),
+            // Reuse memory only when the sealed checkpoint and stored root agree.
+            let committed = self
+                .checkpoint
+                .as_mut()
+                .and_then(|retained| retained.committed.take());
+            let taken_back = match committed {
+                Some(committed) => self.take_back(*committed)?,
+                None => false,
+            };
+            if !taken_back {
+                self.restore_or_discard().await?;
             }
             self.spent.clear();
         }
+        let committed = Box::new(self.committed());
         let retained = self
             .checkpoint
             .as_mut()
             .ok_or(AccountError::InventoryIncomplete)?;
         retained.updating = true;
         retained.pages = 0;
+        retained.committed = Some(committed);
         Ok(())
+    }
+
+    async fn restore_or_discard(&mut self) -> Result<(), AccountError> {
+        match self.restore_cache(None).await {
+            Ok(()) => Ok(()),
+            Err(error) if invalid_cache(&error) => {
+                self.holdings.discard_checkpoint().await?;
+                self.holdings.begin_checkpoint()?;
+                self.totals.clear();
+                self.synced.clear();
+                self.crowded.clear();
+                self.checkpoint
+                    .as_mut()
+                    .ok_or(AccountError::InventoryIncomplete)?
+                    .phases
+                    .clear();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn committed(&self) -> Committed {
+        Committed {
+            owned: self.owned.clone(),
+            active: self.active.clone(),
+            last_receive: self.last_receive,
+            last_change: self.last_change,
+            totals: self.totals.clone(),
+            crowded: self.crowded.clone(),
+            synced: self.synced.clone(),
+            indexed_height: self.indexed_height,
+            phases: self
+                .checkpoint
+                .as_ref()
+                .map(|retained| retained.phases.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Restores the committed state if it matches the store.
+    fn take_back(&mut self, committed: Committed) -> Result<bool, AccountError> {
+        if !self.store_describes(&committed)? {
+            return Ok(false);
+        }
+        self.owned = committed.owned;
+        self.active = committed.active;
+        self.last_receive = committed.last_receive;
+        self.last_change = committed.last_change;
+        self.totals = committed.totals;
+        self.crowded = committed.crowded;
+        self.synced = committed.synced;
+        self.indexed_height = committed.indexed_height;
+        self.checkpoint
+            .as_mut()
+            .ok_or(AccountError::InventoryIncomplete)?
+            .phases = committed.phases;
+        Ok(true)
+    }
+
+    /// Whether the sealed checkpoint and the root commitment in the store match `committed`.
+    fn store_describes(&self, committed: &Committed) -> Result<bool, AccountError> {
+        let retained = self
+            .checkpoint
+            .as_ref()
+            .ok_or(AccountError::InventoryIncomplete)?;
+        let Some(sealed) = self.holdings.saved_checkpoint_bytes()? else {
+            return Ok(false);
+        };
+        let Ok(raw) = retained.key.open(&sealed) else {
+            return Ok(false);
+        };
+        let Ok(completed) = serde_json::from_slice::<Completed>(&raw) else {
+            return Ok(false);
+        };
+        let stored = self.holdings.root_commitment()?;
+        let indexed_height = committed
+            .indexed_height
+            .max(
+                committed
+                    .phases
+                    .values()
+                    .map(crate::address_outputs::ReadProgress::upper_height)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(committed.synced.values().copied().max().unwrap_or(0));
+        if completed.domain != DOMAIN
+            || completed.scope != retained.scope
+            || Hash384::from_hex(&completed.digest).ok() != Some(stored.digest)
+            || completed.count != stored.count
+            || stored.count != committed.totals.outputs()
+            || stored.atoms != committed.totals.total()
+            || completed.indexed_height != indexed_height
+            || completed.phases != committed.phases
+        {
+            return Ok(false);
+        }
+        for row in &completed.addresses {
+            let total = committed
+                .totals
+                .get(&row.address)
+                .copied()
+                .unwrap_or_default();
+            if !committed.owned.contains_key(&row.address)
+                || row.head != committed.synced.get(&row.address).copied()
+                || row.active != committed.active.contains(&row.address)
+                || row.atoms != total.0.to_string()
+                || row.count != total.1
+            {
+                return Ok(false);
+            }
+        }
+        // An address derived after the commit has no head and no coins yet.
+        let listed = completed
+            .addresses
+            .iter()
+            .map(|row| row.address.as_str())
+            .collect::<BTreeSet<_>>();
+        Ok(committed.owned.keys().all(|address| {
+            listed.contains(address.as_str())
+                || (!committed.synced.contains_key(address)
+                    && committed.totals.get(address).is_none())
+        }))
     }
 
     pub(in crate::account) async fn finish_cache_update(&mut self) -> Result<(), AccountError> {
@@ -413,10 +551,14 @@ impl Account {
             .seal(&bytes, &mut OsRng)
             .map_err(|_| AccountError::InventoryIncomplete)?;
         self.holdings.commit_progress(&sealed, complete)?;
-        self.checkpoint
+        // Taken right after the commit: a later failure rolls the store back to exactly this.
+        let committed = Box::new(self.committed());
+        let retained = self
+            .checkpoint
             .as_mut()
-            .ok_or(AccountError::InventoryIncomplete)?
-            .updating = false;
+            .ok_or(AccountError::InventoryIncomplete)?;
+        retained.updating = false;
+        retained.committed = Some(committed);
         Ok(())
     }
 }

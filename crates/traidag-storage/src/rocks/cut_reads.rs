@@ -3,11 +3,20 @@
 use super::TraiDagStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Reads a walk of a view makes at once while a cut reads: a read of the cut waits behind at most
 /// this many of the walk's, and the walk keeps half the pace of its four readers. Between cuts all
 /// its readers read at once.
 const WALK_READS_BESIDE_CUTS: usize = 2;
+
+/// Defer walk reads under disk pressure.
+const WALK_PAUSE_UNDER_PRESSURE: Duration = Duration::from_millis(5);
+
+/// Linux I/O PSI `some avg10` threshold, in percent.
+const PRESSED_PERCENT: f64 = 10.0;
+
+const PRESSURE_SAMPLE: Duration = Duration::from_millis(250);
 
 /// Work on a cut whose reads the node waits for: running it ahead, loading its paths, checking a
 /// proposal, the precheck and the install. Long walks of a view read fewer nodes at once while one
@@ -56,6 +65,9 @@ impl TraiDagStore {
     /// once. A cut in the store's install lock is first waited out as before, for at most two
     /// seconds. Hold the turn for the read.
     pub(crate) fn walk_turn(&self) -> WalkTurn<'_> {
+        if disk_pressed() {
+            std::thread::sleep(WALK_PAUSE_UNDER_PRESSURE);
+        }
         self.step_aside_for_cuts();
         if !self.walks_take_turns() {
             return WalkTurn { turns: None };
@@ -89,6 +101,44 @@ impl WalkTurn<'_> {
     pub(crate) const fn takes_turns(&self) -> bool {
         self.turns.is_some()
     }
+}
+
+/// Reuses a recent I/O pressure sample across walk readers.
+fn disk_pressed() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Some((at, pressed)) = *LAST.lock().unwrap_or_else(PoisonError::into_inner)
+        && now.duration_since(at) < PRESSURE_SAMPLE
+    {
+        return pressed;
+    }
+    let pressed = pressure_report()
+        .and_then(|report| waited_share(&report))
+        .is_some_and(|share| share >= PRESSED_PERCENT);
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, pressed));
+    pressed
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn pressure_report() -> Option<String> {
+    std::fs::read_to_string("/proc/pressure/io").ok()
+}
+
+/// Tests keep their pace whatever the disk of the machine they run on does.
+#[cfg(any(test, feature = "test-support"))]
+const fn pressure_report() -> Option<String> {
+    None
+}
+
+/// The `some avg10` share of a pressure report.
+fn waited_share(report: &str) -> Option<f64> {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix("some "))?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10="))?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

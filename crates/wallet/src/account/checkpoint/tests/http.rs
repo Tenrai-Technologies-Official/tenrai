@@ -186,6 +186,53 @@ async fn reopened_inventory_refresh_uses_one_real_authenticated_tail_request_and
     assert!(!last.ready);
 }
 
+/// A service pinned like `trust` whose port no longer listens, as a restarting node.
+fn unreachable(trust: &crate::Trust) -> Service {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut service = Service::new(&url).unwrap();
+    service.pin(trust.clone());
+    service
+}
+
+fn row_streams() -> usize {
+    inventory::ROW_STREAMS.with(std::cell::Cell::get)
+}
+
+#[tokio::test]
+async fn a_refresh_the_node_does_not_answer_resumes_without_reading_every_row_again() {
+    let f = Fixture::new();
+    let mut first = f.fresh(0);
+    f.attach(&mut first).await;
+    f.seed(&mut first).await;
+    drop(first);
+    let mut reopened = f.fresh(0);
+    assert!(f.attach(&mut reopened).await);
+    let server = Server::new(f.trust.rules().chain_id());
+    assert!(reopened.refresh(&unreachable(&server.trust)).await.is_err());
+    let streams = row_streams();
+    reopened.refresh(&server.service()).await.unwrap();
+    assert_eq!(
+        row_streams(),
+        streams,
+        "the rolled-back store was not read again"
+    );
+    assert_eq!(reopened.total().unwrap(), 300);
+    assert_eq!(reopened.outputs().unwrap(), 2);
+    assert_eq!(reopened.indexed_height(), 6);
+    assert_eq!(server.calls.load(Ordering::Acquire), 1);
+    drop(reopened);
+    let mut last = f.fresh(0);
+    assert!(f.attach(&mut last).await);
+    assert_eq!(
+        row_streams(),
+        streams + 1,
+        "a reopened store still checks every row"
+    );
+    assert_eq!(last.indexed_height(), 6);
+}
+
 #[tokio::test]
 async fn an_index_behind_the_inventory_is_named_and_leaves_the_inventory_as_it_was() {
     let f = Fixture::new();

@@ -407,6 +407,7 @@ pub(crate) async fn sweep(
         Gather::Compound {
             above: 1,
             max_open_transactions: None,
+            smallest_first: false,
         },
         Gather::To,
     );

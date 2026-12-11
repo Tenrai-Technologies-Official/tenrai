@@ -144,7 +144,7 @@ pub(crate) async fn compound_first(
         }
         let rules = super::rules(session).await?;
         let policy = fee_policy(session, &rules, &submit.fee).await?;
-        let coins = session.consolidation_coins(1)?;
+        let coins = session.consolidation_coins(1, false)?;
         let registered = session.registered_spend_locks(&coins).await;
         let network = session.network();
         let crowded = session.account.crowded().to_vec();

@@ -53,3 +53,15 @@ fn a_walk_reads_two_nodes_at_a_time_while_a_cut_reads_and_never_stops() {
     drop(store);
     remove_test_directory(path);
 }
+
+#[test]
+fn walks_read_the_ten_second_share_of_a_pressure_report() {
+    let report = "some avg10=12.50 avg60=20.80 avg300=23.28 total=132794442925\n\
+                  full avg10=9.84 avg60=19.22 avg300=21.34 total=121468870444\n";
+    assert_eq!(super::waited_share(report), Some(12.5));
+    assert_eq!(
+        super::waited_share("full avg10=3.00 avg60=1.00 avg300=1.00 total=1\n"),
+        None
+    );
+    assert_eq!(super::waited_share(""), None);
+}

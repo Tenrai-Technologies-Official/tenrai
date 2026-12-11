@@ -539,11 +539,17 @@ impl Session {
             .largest_coins(512, &self.spending_reservations())?)
     }
 
-    pub(crate) fn consolidation_coins(&self, above: usize) -> Result<Vec<Coin>> {
+    pub(crate) fn consolidation_coins(
+        &self,
+        above: usize,
+        smallest_first: bool,
+    ) -> Result<Vec<Coin>> {
         self.ensure_public_coins_current()?;
-        Ok(self
-            .account
-            .consolidation_coins(above, &self.spending_reservations())?)
+        Ok(self.account.consolidation_coins(
+            above,
+            &self.spending_reservations(),
+            smallest_first,
+        )?)
     }
 
     pub(crate) fn coin_source(&self) -> Result<tenrai_wallet::AccountCoins<'_>> {

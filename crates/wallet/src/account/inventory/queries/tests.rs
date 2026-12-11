@@ -87,6 +87,22 @@ fn deep_cursor_queries_seek_real_primary_and_address_indexes() {
             assert!(count <= PAGE);
             assert!(steps < 50000, "amount cursor used {steps} VM instructions");
         }
+        for range in [
+            AmountRange::Tie {
+                amount: 13,
+                after: deep,
+            },
+            AmountRange::Higher(12),
+        ] {
+            let query = smallest(range, address, PAGE);
+            seek(&details(&state.connection, &query));
+            let (count, steps) = traced(&state.connection, &query);
+            assert!(count <= PAGE);
+            assert!(
+                steps < 50000,
+                "smallest cursor used {steps} VM instructions"
+            );
+        }
     }
     drop(state);
     let mut after = None;
@@ -129,6 +145,41 @@ fn mixed_amount_order_pages_preserve_all_ties_and_address_subsets() {
             .map(|row| row.coin)
             .collect::<Vec<_>>();
         expected.sort_by(|a, b| b.amount.cmp(&a.amount).then(a.outpoint.cmp(&b.outpoint)));
+        let facts = |coins: Vec<Coin>| {
+            coins
+                .into_iter()
+                .map(|coin| (coin.outpoint, coin.amount, coin.lock, coin.path))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(facts(actual), facts(expected));
+    }
+}
+#[test]
+fn smallest_first_pages_preserve_all_ties_and_address_subsets() {
+    let inventory = Inventory::temporary().unwrap();
+    for index in 0..4097 {
+        inventory.insert(&sample(index)).unwrap();
+    }
+    for address in [None, Some("owner4")] {
+        let mut actual = Vec::new();
+        let mut cursor = None;
+        loop {
+            let rows = inventory.smallest_page(cursor, 37, address).unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            assert!(rows.len() <= 37);
+            for row in rows {
+                cursor = Some((row.coin.amount, row.coin.outpoint));
+                actual.push(row.coin);
+            }
+        }
+        let mut expected = (0..4097)
+            .map(sample)
+            .filter(|row| address.is_none_or(|address| row.address.as_ref() == address))
+            .map(|row| row.coin)
+            .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.amount.cmp(&b.amount).then(b.outpoint.cmp(&a.outpoint)));
         let facts = |coins: Vec<Coin>| {
             coins
                 .into_iter()

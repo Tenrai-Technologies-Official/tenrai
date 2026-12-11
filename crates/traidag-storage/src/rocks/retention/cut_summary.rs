@@ -190,7 +190,7 @@ impl TraiDagStore {
             next_cursor.to_be_bytes(),
         );
         let writing = acquired.map(|_| Instant::now());
-        if self.cut_store_busy() || !self.try_write_sync(batch)? {
+        if self.cut_store_busy() || !self.try_write_unsynced(batch)? {
             return Ok(CutSummaryRetirementApply {
                 retired_cut_summaries: 0,
                 pending: true,

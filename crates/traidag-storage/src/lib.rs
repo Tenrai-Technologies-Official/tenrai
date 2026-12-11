@@ -151,6 +151,8 @@ pub use rocks::{
     validator_handoff_certificate_outbound_id, validator_handoff_vote_outbound_id,
     validator_proposal_outbound_id, validator_vote_outbound_id,
 };
+#[cfg(feature = "measurement")]
+pub use rocks::{StepCost, StepProbe};
 
 pub use work_record::{RETAINED_HEADER_BYTES, RetainedWork, RetainedWorkError};
 

@@ -349,6 +349,9 @@ struct CompoundParams {
     max_open_transactions: Option<usize>,
     #[serde(default)]
     payout_amount: Option<String>,
+    /// Merge the smallest outputs first, which lowers the output count most; not with `payout_amount`.
+    #[serde(default)]
+    smallest_first: bool,
 }
 
 #[derive(Deserialize)]
@@ -600,6 +603,7 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
         .put("send_many_durable_preflight_deferral", true)
         .put("compound_open_limit", true)
         .put("compound_for_payout", true)
+        .put("compound_smallest_first", true)
         .put("request_archive_id", archive_id)
         .put(
             "pending_compounds",

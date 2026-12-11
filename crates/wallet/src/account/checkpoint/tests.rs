@@ -2,6 +2,7 @@ use super::*;
 mod fixture;
 mod http;
 mod progress;
+mod take_back;
 use fixture::{Fixture, record};
 
 #[tokio::test]

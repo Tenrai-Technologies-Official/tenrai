@@ -132,6 +132,7 @@ async fn pass(state: &State) -> Result<()> {
                 Gather::Compound {
                     above: limit,
                     max_open_transactions: Some(MAX_OPEN_COMPOUND_TRANSFERS),
+                    smallest_first: false,
                 }
             }
             _ => return Ok(()),
