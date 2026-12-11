@@ -123,6 +123,7 @@ fn provider(manifest: &GenesisManifest, exit_runs: ExitRuns) -> PathBuf {
                     chain,
                     chain.finalized_head().unwrap(),
                     &build.join(PACKAGES),
+                    &|| false,
                 )
                 .unwrap()
                 .expect("each epoch end gets a package");

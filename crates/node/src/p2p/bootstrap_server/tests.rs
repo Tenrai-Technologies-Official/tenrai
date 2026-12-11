@@ -34,6 +34,7 @@ fn responder() -> BootstrapPackageResponder {
         bridge_bytes: 0,
         stored_bridges: None,
         metadata_deferred: false,
+        waiting: Vec::new(),
     }
 }
 
@@ -148,7 +149,7 @@ fn every_stored_link_from_genesis_is_offered_past_the_bridges_held() {
     use crate::chain::snapshot_bridge_tests::{
         genesis_anchor, grow, short_day_manifest, store_bridge,
     };
-    use crate::chain::snapshot_limits::{bootstrap_package_limits, snapshot_semantic_limits};
+    use crate::chain::snapshot_limits::bootstrap_package_limits;
 
     let chain = ChainStore::open(directory("stored-bridge-offers"), &short_day_manifest()).unwrap();
     let mut engine = CutEngine::new(chain, seats()).unwrap();
@@ -185,7 +186,6 @@ fn every_stored_link_from_genesis_is_offered_past_the_bridges_held() {
             committees: &committees,
         },
         bootstrap_package_limits().unwrap(),
-        snapshot_semantic_limits().unwrap(),
         served.into_newest_bridges(),
         &[],
     )

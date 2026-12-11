@@ -19,7 +19,7 @@ pub use batch::{BatchMark, PatriciaBatch};
 pub use diff::{LeafChange, diff_leaves};
 pub use map::PatriciaMap;
 pub use memory::MemoryNodeStore;
-pub use node::{max_node_bytes, node_depth};
+pub use node::{max_node_bytes, node_depth, node_matches};
 pub use overlay::PatriciaOverlay;
 pub use proof::{MAX_PROOF_NODES, Proof, max_proof_bytes};
 pub use released::released_nodes;

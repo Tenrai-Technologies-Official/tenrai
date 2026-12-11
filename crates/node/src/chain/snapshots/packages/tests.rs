@@ -85,7 +85,7 @@ fn an_epoch_end_a_restart_passed_by_is_due_until_its_package_is_written() {
         (due.height(), due.cut_id(), due.state_root()),
         (end, locator.cut_id(), locator.state_root())
     );
-    let written = export_snapshot_package(&chain, due, &root)
+    let written = export_snapshot_package(&chain, due, &root, &|| false)
         .unwrap()
         .unwrap();
     assert!(missed_package_end(&chain, &root, end).is_none());
@@ -138,7 +138,7 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
     chain
         .store()
         .pause_package_after_view_for_test(Box::new(move || stopping.stop_whole_state_walks()));
-    let error = export_snapshot_package(&chain, due, &root).unwrap_err();
+    let error = export_snapshot_package(&chain, due, &root, &|| false).unwrap_err();
     assert!(error.to_string().contains("the node stops"), "{error}");
     assert!(
         !package_written(&root, end),
@@ -149,7 +149,7 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
         "the staged part of the package is gone"
     );
     // An export that starts while the node stops ends before it writes anything.
-    let error = export_snapshot_package(&chain, due, &root).unwrap_err();
+    let error = export_snapshot_package(&chain, due, &root, &|| false).unwrap_err();
     assert!(error.to_string().contains("the node stops"), "{error}");
     assert!(!package_written(&root, end) && nothing_staged(&root));
     // Cuts are still installed while the walks stay stopped.
@@ -159,7 +159,7 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
     drop((engine, chain));
     let chain = ChainStore::open(&path, &manifest).unwrap();
     let due = missed_package_end(&chain, &root, end).expect("the package is due again");
-    let written = export_snapshot_package(&chain, due, &root)
+    let written = export_snapshot_package(&chain, due, &root, &|| false)
         .unwrap()
         .expect("the package is written");
     BootstrapBundlePackage::open(
@@ -170,5 +170,78 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
     )
     .unwrap();
     assert!(package_written(&root, end) && nothing_staged(&root));
+    assert!(missed_package_end(&chain, &root, end).is_none());
+}
+
+#[test]
+fn a_disk_short_of_room_stops_the_package_export_and_takes_back_its_staging() {
+    use crate::chain::engine::{CutEngine, tests::seats};
+    use crate::chain::snapshot_bridge_tests::{DAY_CUTS, grow, short_day_manifest};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let manifest = short_day_manifest();
+    let path = directory("short-of-room-package");
+    let root = directory("short-of-room-package-packages");
+    let mut engine = CutEngine::new(ChainStore::open(&path, &manifest).unwrap(), seats()).unwrap();
+    grow(&mut engine, DAY_CUTS + 3);
+    let chain = engine.chain().clone();
+    let end =
+        crate::chain::snapshot_bridges::newest_bridge_target(chain.rules(), DAY_CUTS + 3).unwrap();
+    let due = missed_package_end(&chain, &root, end).expect("the package of the end is due");
+
+    // The disk runs short while the export walks the maps of the state.
+    let (short, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (running_short, answered) = (Arc::clone(&short), Arc::clone(&asked));
+    chain
+        .store()
+        .pause_package_after_view_for_test(Box::new(move || {
+            running_short.store(true, Ordering::Release);
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while !answered.load(Ordering::Acquire) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(ROOM_CHECK);
+        }));
+    let short_of_room = || {
+        let short = short.load(Ordering::Acquire);
+        asked.fetch_or(short, Ordering::AcqRel);
+        short
+    };
+    let error = export_snapshot_package(&chain, due, &root, &short_of_room).unwrap_err();
+    assert!(
+        matches!(error, SnapshotPackageExportError::ShortOfRoom),
+        "{error}"
+    );
+    assert!(
+        !package_written(&root, end),
+        "nothing unfinished is published"
+    );
+    assert!(
+        fs::symlink_metadata(staging_root(&root).unwrap()).is_err(),
+        "the staged part of the package is gone"
+    );
+    assert!(
+        chain.store().has_export_checkpoint(end),
+        "the checkpoint stays for the disk guard to keep or take back"
+    );
+
+    // Cuts go on, and with room again the package is written whole.
+    grow(&mut engine, DAY_CUTS + 5);
+    short.store(false, Ordering::Release);
+    let written = export_snapshot_package(&chain, due, &root, &short_of_room)
+        .unwrap()
+        .expect("the package is written");
+    BootstrapBundlePackage::open(
+        &written,
+        chain.genesis(),
+        chain.rules(),
+        bootstrap_package_limits().unwrap(),
+    )
+    .unwrap();
+    assert!(package_written(&root, end));
     assert!(missed_package_end(&chain, &root, end).is_none());
 }

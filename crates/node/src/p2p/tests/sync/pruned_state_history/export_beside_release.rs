@@ -34,7 +34,7 @@ fn a_package_whose_state_is_released_while_it_walks_restores() {
         }));
     let export = std::thread::spawn({
         let (chain, packages) = (node.chain().clone(), packages.clone());
-        move || export_snapshot_package(&chain, exported, &packages)
+        move || export_snapshot_package(&chain, exported, &packages, &|| false)
     });
     view_taken.recv().unwrap();
 
@@ -138,7 +138,7 @@ fn a_package_whose_cuts_below_are_released_is_skipped() {
 
     for _ in 0..2 {
         assert!(
-            export_snapshot_package(&chain, end, &packages)
+            export_snapshot_package(&chain, end, &packages, &|| false)
                 .expect("a released end is skipped, not failed")
                 .is_none()
         );
@@ -187,7 +187,7 @@ fn the_anchors_below_an_epoch_end_go_once_its_package_has_read_them() {
     assert_eq!(node.chain().store().state_history_floor(), held);
 
     assert!(
-        export_snapshot_package(node.chain(), end_head, &packages)
+        export_snapshot_package(node.chain(), end_head, &packages, &|| false)
             .unwrap()
             .is_some()
     );

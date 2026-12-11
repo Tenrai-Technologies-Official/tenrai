@@ -1,5 +1,6 @@
 //! Exact inventory hints select bodies; the genuine cut plan still verifies and executes them.
 use super::*;
+use crate::{chain::engine::tests::engine, p2p::swarm_socket_tests::open};
 
 #[test]
 #[ignore = "authenticated TCP complementary body catchup with the higher QC source unable to serve bodies; run serially"]

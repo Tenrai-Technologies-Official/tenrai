@@ -128,22 +128,32 @@ pub(crate) fn source_of(
     let chain = ChainStore::open_with_storage_mode(&dir, &funded.manifest, storage).unwrap();
     let mut engine = CutEngine::new(chain, seats()).unwrap();
     engine.keep_state_history_cuts(0);
-    engine.advance().unwrap();
-    if let Some((height, copy)) = left_at {
-        grow(&mut engine, height);
-        drop(engine);
-        copy_tree(&dir, copy);
-        let chain = ChainStore::open_with_storage_mode(&dir, &funded.manifest, storage).unwrap();
-        engine = CutEngine::new(chain, seats()).unwrap();
-        engine.keep_state_history_cuts(0);
+    match left_at {
+        // The node left behind follows without seats, so it holds no validator journal.
+        Some((height, copy)) => {
+            let left = ChainStore::open_with_storage_mode(copy, &funded.manifest, storage).unwrap();
+            let mut follower = CutEngine::new(left, Vec::new()).unwrap();
+            while engine.chain().finalized_head().unwrap().height() < height {
+                let cut = engine.advance_detailed().unwrap();
+                follower.apply_certified_cut(cut.payload).unwrap();
+            }
+        }
+        None => {
+            engine.advance().unwrap();
+        }
     }
     for end in epoch_ends(engine.chain(), height) {
         grow(&mut engine, end);
         let chain = engine.chain();
         store_bridge(chain, end);
-        export_snapshot_package(chain, chain.finalized_head().unwrap(), &dir.join(PACKAGES))
-            .unwrap()
-            .expect("each epoch end gets a package");
+        export_snapshot_package(
+            chain,
+            chain.finalized_head().unwrap(),
+            &dir.join(PACKAGES),
+            &|| false,
+        )
+        .unwrap()
+        .expect("each epoch end gets a package");
         retention(chain, storage);
     }
     grow(&mut engine, height);

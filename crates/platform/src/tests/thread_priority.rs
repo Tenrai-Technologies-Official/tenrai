@@ -84,6 +84,23 @@ fn linux_moves_only_the_thread_that_yields_the_disk_to_the_idle_class() {
     assert_eq!((class(), other), (before, before));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linux_threads_a_yielding_thread_starts_stay_in_the_idle_class() {
+    use super::imp::{IOPRIO_CLASS_IDLE, IOPRIO_CLASS_SHIFT, IOPRIO_WHO_PROCESS};
+    fn class() -> libc::c_long {
+        // SAFETY: a call with plain values for the calling thread, which 0 names.
+        unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) >> IOPRIO_CLASS_SHIFT }
+    }
+    let started = std::thread::spawn(|| {
+        yield_disk_this_thread();
+        std::thread::spawn(class).join().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(started, libc::c_long::from(IOPRIO_CLASS_IDLE));
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_runs_a_thread_that_stepped_back_below_the_normal_priority_with_low_pages() {

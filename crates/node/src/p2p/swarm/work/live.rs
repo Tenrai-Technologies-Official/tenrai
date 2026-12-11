@@ -489,23 +489,22 @@ impl LiveWorkQueue {
     /// Expires only queued anchor waits. Taken work remains owned until its physical worker
     /// settles. The reactor releases each expired relay fetch before scheduling other work.
     pub(super) fn expire_parked(&mut self, now: Instant) -> Vec<(PeerId, Hash384)> {
-        let mut retained = VecDeque::with_capacity(self.pending.len());
+        let early = &self.early;
         let mut expired = Vec::new();
-        while let Some(work) = self.pending.pop_front() {
+        self.pending.retain(|work| {
             let key = (work.peer, work.expected_id);
             let overdue = work.waits_for_cut
-                && self
-                    .early
+                && early
                     .get(&key)
                     .is_none_or(|since| now.saturating_duration_since(*since) > ANCHOR_WAIT);
             if overdue {
-                self.release(work.peer);
                 expired.push(key);
-            } else {
-                retained.push_back(work);
             }
+            !overdue
+        });
+        for (peer, _) in &expired {
+            self.release(*peer);
         }
-        self.pending = retained;
         self.prune_early();
         expired
     }
@@ -513,6 +512,9 @@ impl LiveWorkQueue {
     /// Neutral results may be Known (finished), Busy (requeued) or Early (parked again).
     /// Keep their original age only when queued or physically taken ownership still exists.
     fn prune_early(&mut self) {
+        if self.early.is_empty() {
+            return;
+        }
         let owned = self
             .pending
             .iter()

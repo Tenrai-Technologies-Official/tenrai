@@ -531,3 +531,42 @@ fn database_reset_targets_exclude_the_lock_and_marker() {
         ]
     );
 }
+
+#[test]
+fn reclaim_keeps_the_export_checkpoint_of_the_active_slot_and_drops_those_of_old_slots() {
+    let data_dir = directory();
+    fs::create_dir_all(&data_dir).unwrap();
+    let (_, genesis_state) = crate::chain::engine::tests::manifest().build().unwrap();
+    let genesis = genesis_state.descriptor();
+    let old = recovered_slot(genesis, [3; SLOT_ID_BYTES], 2, 6);
+    let active = recovered_slot(genesis, [9; SLOT_ID_BYTES], 3, 8);
+    let checkpoint = |slot: RecoveredSlot, suffix: &str| {
+        let mut name = slot.database_path(&data_dir).into_os_string();
+        name.push(format!(".export-{:020}{suffix}", 345_599));
+        PathBuf::from(name)
+    };
+    for path in [
+        old.database_path(&data_dir),
+        active.database_path(&data_dir),
+        checkpoint(old, ""),
+        checkpoint(old, ".partial"),
+        checkpoint(active, ""),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    reservation(&data_dir, active.id).activate(active).unwrap();
+
+    reclaim_inactive_slots(&data_dir).unwrap();
+    assert!(active.database_path(&data_dir).is_dir());
+    assert!(checkpoint(active, "").is_dir());
+    assert!(!old.database_path(&data_dir).exists());
+    assert!(!checkpoint(old, "").exists());
+    assert!(!checkpoint(old, ".partial").exists());
+
+    fs::create_dir(slots_root(&data_dir).join("snapshot-unknown")).unwrap();
+    assert!(matches!(
+        reclaim_inactive_slots(&data_dir),
+        Err(SnapshotSlotError::SlotContents)
+    ));
+    let _ = fs::remove_dir_all(data_dir);
+}

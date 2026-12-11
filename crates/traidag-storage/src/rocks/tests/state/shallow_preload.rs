@@ -270,3 +270,74 @@ fn each_subtree_starts_from_the_newest_state() {
     drop(store);
     remove_test_directory(path);
 }
+
+#[test]
+fn a_preload_beside_a_reading_cut_takes_turns_and_reads_the_same() {
+    let alone = store_with_maps("shallow-preload-alone", 3_000, 500);
+    let beside = store_with_maps("shallow-preload-beside", 3_000, 500);
+    let depth = 6;
+    for maps in [&alone, &beside] {
+        maps.store
+            .nodes()
+            .reshape_shallow_for_test(64 * 1024 * 1024, depth);
+    }
+    let read_alone = alone.store.preload_shallow_trie(
+        &alone.roots,
+        &unchanged(&alone.roots),
+        &AtomicBool::new(false),
+    );
+    let cut = beside.store.reading_for_a_cut();
+    assert!(beside.store.walk_turn().takes_turns(), "a cut reads");
+    let read_beside = beside.store.preload_shallow_trie(
+        &beside.roots,
+        &unchanged(&beside.roots),
+        &AtomicBool::new(false),
+    );
+    drop(cut);
+    assert!(read_alone.complete && read_beside.complete);
+    assert_eq!(
+        (read_beside.nodes, read_beside.bytes),
+        (read_alone.nodes, read_alone.bytes)
+    );
+    holds_upper_nodes(
+        &beside.store,
+        &beside.nodes.iter().cloned().collect(),
+        depth,
+    );
+    for Maps { path, store, .. } in [alone, beside] {
+        drop(store);
+        remove_test_directory(path);
+    }
+}
+
+#[test]
+fn the_preload_reads_at_most_its_rate_and_earns_no_credit_while_it_waits_elsewhere() {
+    let pace = Pace {
+        per_second: 1_000,
+        next: Mutex::new(Instant::now()),
+    };
+    let going = AtomicBool::new(false);
+    let started = Instant::now();
+    pace.take(200, &going);
+    pace.take(200, &going);
+    assert!(started.elapsed() >= Duration::from_millis(190));
+
+    std::thread::sleep(Duration::from_millis(400));
+    let after_a_pause = Instant::now();
+    pace.take(100, &going);
+    assert!(
+        after_a_pause.elapsed() < Duration::from_millis(50),
+        "a pause is not paid back"
+    );
+    pace.take(100, &going);
+    assert!(after_a_pause.elapsed() >= Duration::from_millis(90));
+
+    let stopped = AtomicBool::new(true);
+    let asked = Instant::now();
+    pace.take(10_000, &stopped);
+    pace.take(10_000, &stopped);
+    assert!(
+        asked.elapsed() < Duration::from_millis(50),
+        "a stop ends the wait"
+    );
+}

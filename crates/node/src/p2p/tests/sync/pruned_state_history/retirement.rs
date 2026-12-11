@@ -552,7 +552,8 @@ fn what_each_kind_holds_as_the_days_go_by() {
             grow_loaded(&mut node, &fixture.owner, &mut coins, end);
             let chain = node.chain();
             crate::chain::snapshot_bridge_tests::store_bridge(chain, end);
-            export_snapshot_package(chain, chain.finalized_head().unwrap(), &packages).unwrap();
+            export_snapshot_package(chain, chain.finalized_head().unwrap(), &packages, &|| false)
+                .unwrap();
             if let Some(days) = storage.prune_days() {
                 let limits = RetentionLimits {
                     keep_private_rows: storage.keeps_private_rows(),

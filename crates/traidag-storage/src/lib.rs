@@ -134,7 +134,7 @@ pub use rocks::{
     RocksEpochSnapshotResolver, RocksEpochSnapshotResolverError, RocksEvidenceCommitteeResolver,
     RocksSnapshotStateNodeSink, RocksSnapshotStateNodeSinkError, RocksSnapshotStateNodeSinkLimits,
     RocksSnapshotStateNodeSinkLimitsError, RocksSnapshotStateNodeVisitError,
-    SNAPSHOT_STATE_NODE_SINK_DIRECTORY, ShallowPreload, SignerSafetyStoreError,
+    SNAPSHOT_STATE_NODE_SINK_DIRECTORY, SavedShallow, ShallowPreload, SignerSafetyStoreError,
     SnapshotActivationError, SnapshotAnchorNodes, SnapshotArtifactStoreError,
     SnapshotBridgeBuildError, SnapshotBridgeIntentSlot, SnapshotExportError, SnapshotExportLimits,
     SnapshotPackageJob, SnapshotPackageWriteError, SnapshotRestoreError, SnapshotRestoreLimits,
@@ -147,7 +147,7 @@ pub use rocks::{
     VerifiedBootstrapRecovery, VerifiedBootstrapRecoveryStream, VerifiedLocalSnapshotRecovery,
     VerifiedSnapshotArtifact, VerifiedStoredSnapshotBridge, VoteIntentSlot, VotedWorkError,
     certified_snapshot_bridge_record_commitment, configure_store_caches, crash_point,
-    tsp2_application_records, validator_certificate_outbound_id,
+    export_checkpoint_store_name, tsp2_application_records, validator_certificate_outbound_id,
     validator_handoff_certificate_outbound_id, validator_handoff_vote_outbound_id,
     validator_proposal_outbound_id, validator_vote_outbound_id,
 };

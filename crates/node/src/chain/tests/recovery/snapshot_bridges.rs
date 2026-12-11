@@ -245,7 +245,7 @@ fn every_epoch_end_gets_a_bridge_from_the_local_chain() {
         }
         assert_eq!(source, target);
         let packages = chain.database_path().with_file_name("packages");
-        let written = export_snapshot_package(chain, target.head(), &packages)
+        let written = export_snapshot_package(chain, target.head(), &packages, &|| false)
             .unwrap()
             .expect("the newest epoch end gets a package");
         let package = BootstrapBundlePackage::load(
@@ -264,7 +264,7 @@ fn every_epoch_end_gets_a_bridge_from_the_local_chain() {
             .unwrap();
         assert_eq!(recovered.head(), target.head());
         assert!(
-            export_snapshot_package(chain, target.head(), &packages)
+            export_snapshot_package(chain, target.head(), &packages, &|| false)
                 .unwrap()
                 .is_none()
         );
@@ -304,7 +304,7 @@ fn a_package_written_beside_an_earlier_one_is_the_same_byte_for_byte() {
 
         grow(&mut engine, DAY_CUTS);
         let first = chain.finalized_head().unwrap();
-        let earlier = export_snapshot_package(&chain, first, &dir("beside"))
+        let earlier = export_snapshot_package(&chain, first, &dir("beside"), &|| false)
             .unwrap()
             .unwrap();
         let damaged = dir("damaged").join(earlier.file_name().unwrap());
@@ -324,13 +324,13 @@ fn a_package_written_beside_an_earlier_one_is_the_same_byte_for_byte() {
 
         grow(&mut engine, 2 * DAY_CUTS);
         let head = chain.finalized_head().unwrap();
-        let alone = export_snapshot_package(&chain, head, &dir("alone"))
+        let alone = export_snapshot_package(&chain, head, &dir("alone"), &|| false)
             .unwrap()
             .unwrap();
-        let beside = export_snapshot_package(&chain, head, &dir("beside"))
+        let beside = export_snapshot_package(&chain, head, &dir("beside"), &|| false)
             .unwrap()
             .unwrap();
-        let after_damage = export_snapshot_package(&chain, head, &dir("damaged"))
+        let after_damage = export_snapshot_package(&chain, head, &dir("damaged"), &|| false)
             .unwrap()
             .unwrap();
         let expected = files_below(&alone);

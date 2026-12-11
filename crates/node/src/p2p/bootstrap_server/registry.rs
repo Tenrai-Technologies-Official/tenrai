@@ -2,6 +2,10 @@ use crate::chain::snapshot_packages::KEPT_PACKAGES;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tenrai_traidag::{
     ActiveCommittee, FinalizedHead, GenesisDescriptor, RuleSchedule, SnapshotSemanticLimits,
@@ -15,6 +19,8 @@ use thiserror::Error;
 use tracing::warn;
 
 pub(crate) const MAX_BOOTSTRAP_PACKAGES: usize = 8;
+/// Limit scratch-store writes to leave disk bandwidth for cuts.
+const CHECK_WRITE_BYTES_PER_SECOND: u64 = 4 << 20;
 
 /// One package verified against a checkpoint rooted in local finality.
 pub(crate) struct VerifiedBootstrapPackage {
@@ -41,6 +47,8 @@ pub(crate) enum BootstrapPackageRegistryError {
     UntrustedTarget,
     #[error("bootstrap package registry has more than one package for an exact target")]
     DuplicateTarget,
+    #[error("a waiting snapshot package could not be checked: {0}")]
+    Check(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -65,21 +73,29 @@ pub(crate) struct PackageTrust<'a> {
     pub(crate) committees: &'a [ActiveCommittee],
 }
 
+/// The packages of a registry this node wrote or checked, and those still waiting for a check.
+pub(crate) struct LoadedPackages {
+    pub(crate) verified: Vec<VerifiedBootstrapPackage>,
+    pub(crate) metadata_deferred: bool,
+    /// Packages from elsewhere whose head a trusted checkpoint reaches, newest first. None is
+    /// served before [`check_waiting_package`] found it to be the state of that head.
+    pub(crate) waiting: Vec<PathBuf>,
+}
+
 /// Loads one package directory or a bounded registry of package directories.
 ///
 /// A registry has only direct package directories. Its names are limited to a portable identifier
-/// alphabet so an operator cannot accidentally turn this into a path map.
+/// alphabet so an operator cannot accidentally turn this into a path map. Loading checks no
+/// package in full: that takes as long as a fresh node's restore and runs on its own.
 pub(crate) fn load_verified_packages(
     root: impl AsRef<Path>,
     rules: RuleSchedule,
     genesis: GenesisDescriptor,
     trust: PackageTrust<'_>,
     package_limits: BootstrapBundlePackageLimits,
-    semantic_limits: SnapshotSemanticLimits,
     protected_heights: &[u64],
-) -> Result<(Vec<VerifiedBootstrapPackage>, bool), BootstrapPackageRegistryError> {
+) -> Result<LoadedPackages, BootstrapPackageRegistryError> {
     validate_trusted(genesis, trust.heads)?;
-    let scratch = check_scratch(root.as_ref());
     let root = canonical_registry_root(root.as_ref())?;
     let mut package_paths = package_paths(&root)?;
     // Locally owned export names are routing hints only; exact target trust is checked below.
@@ -99,6 +115,7 @@ pub(crate) fn load_verified_packages(
         .saturating_mul(u64::try_from(KEPT_PACKAGES.saturating_add(1)).unwrap_or(u64::MAX));
     let mut total_bytes = 0_u64;
     let mut memory_deferred = false;
+    let mut waiting = Vec::new();
 
     // Active final-phase packages first, then the newest; at most two pins share the same budget.
     for path in package_paths.into_iter().rev() {
@@ -119,6 +136,13 @@ pub(crate) fn load_verified_packages(
         let Some(trusted) = trusted_checkpoint_for(package.manifest(), trust.heads) else {
             continue;
         };
+        let target = trusted.head();
+        // Packages this node exported or checked are served as they are; clients still verify
+        // the complete package.
+        if !package.is_checked_for(target) {
+            waiting.push(path);
+            continue;
+        }
         let Some(total) = total_bytes
             .checked_add(package.total_bytes())
             .filter(|total| *total <= byte_limit)
@@ -126,25 +150,6 @@ pub(crate) fn load_verified_packages(
             warn!(path = %path.display(), "snapshot package not served: newer ones take its bytes");
             continue;
         };
-        let target = trusted.head();
-        // Reuse verification for packages this node exported or already checked.
-        // Clients still verify the complete package.
-        if !package.is_checked_for(target)
-            && let Err(error) = check_package(
-                &scratch,
-                &package,
-                trusted,
-                trust.committees,
-                semantic_limits,
-            )
-        {
-            if matches!(error, BootstrapPackageCheckError::MetadataBusy) {
-                memory_deferred = true;
-                continue;
-            }
-            warn!(path = %path.display(), %error, "snapshot package not served: it does not verify");
-            continue;
-        }
         if verified
             .iter()
             .any(|known: &VerifiedBootstrapPackage| known.target == target)
@@ -168,7 +173,106 @@ pub(crate) fn load_verified_packages(
             verified.truncate(1);
         }
     }
-    Ok((verified, memory_deferred))
+    Ok(LoadedPackages {
+        verified,
+        metadata_deferred: memory_deferred,
+        waiting,
+    })
+}
+
+/// Package size and semantic verification limits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CheckLimits {
+    pub(crate) package: BootstrapBundlePackageLimits,
+    pub(crate) semantic: SnapshotSemanticLimits,
+}
+
+#[derive(Debug)]
+pub(crate) enum PackageCheck {
+    /// The package is verified and eligible to serve.
+    Checked { height: u64 },
+    /// Verification could not start or finish yet.
+    Later,
+    /// Verification failed. The package was moved out of the registry.
+    Rejected { reason: String, set_aside: PathBuf },
+}
+
+/// Verifies a waiting package against its trusted head before serving it.
+pub(crate) fn check_waiting_package(
+    root: &Path,
+    path: &Path,
+    rules: RuleSchedule,
+    genesis: GenesisDescriptor,
+    trust: PackageTrust<'_>,
+    limits: CheckLimits,
+    stop: &Arc<AtomicBool>,
+) -> Result<PackageCheck, BootstrapPackageRegistryError> {
+    let CheckLimits {
+        package: package_limits,
+        semantic: semantic_limits,
+    } = limits;
+    validate_trusted(genesis, trust.heads)?;
+    let scratch = check_scratch(root);
+    let root = canonical_registry_root(root)?;
+    let Ok(path) = path.canonicalize() else {
+        return Ok(PackageCheck::Later);
+    };
+    // A registry of one package is that package's own directory.
+    if path != root && path.parent() != Some(root.as_path()) {
+        return Err(BootstrapPackageRegistryError::PathEscape);
+    }
+    let Ok(package) = BootstrapBundlePackage::open(&path, genesis, rules, package_limits) else {
+        return Ok(PackageCheck::Later);
+    };
+    let Some(trusted) = trusted_checkpoint_for(package.manifest(), trust.heads) else {
+        return Ok(PackageCheck::Later);
+    };
+    let target = trusted.head();
+    if package.is_checked_for(target) {
+        return Ok(PackageCheck::Checked {
+            height: target.height(),
+        });
+    }
+    match check_package(
+        &scratch,
+        &package,
+        trusted,
+        trust.committees,
+        semantic_limits,
+        stop,
+    ) {
+        Ok(()) => Ok(PackageCheck::Checked {
+            height: target.height(),
+        }),
+        Err(BootstrapPackageCheckError::MetadataBusy | BootstrapPackageCheckError::Stopped) => {
+            Ok(PackageCheck::Later)
+        }
+        Err(error @ (BootstrapPackageCheckError::Head | BootstrapPackageCheckError::Verify(_))) => {
+            drop(package);
+            Ok(PackageCheck::Rejected {
+                reason: error.to_string(),
+                set_aside: set_aside(&root, &path)?,
+            })
+        }
+        Err(error) => Err(BootstrapPackageRegistryError::Check(error.to_string())),
+    }
+}
+
+/// Moves a package that failed its check beside the registry, under a name no later one takes.
+fn set_aside(root: &Path, path: &Path) -> Result<PathBuf, BootstrapPackageRegistryError> {
+    let mut name = root.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    name.push(".rejected");
+    let rejected = root.with_file_name(name);
+    fs::create_dir_all(&rejected)?;
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut moved = path.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    moved.push(format!("-{since_epoch}"));
+    let target = rejected.join(moved);
+    fs::rename(path, &target)?;
+    Ok(target)
 }
 
 /// Beside the registry as it was named: RocksDB does not open a canonical Windows path.
@@ -186,14 +290,20 @@ fn check_package(
     trusted: TrustedFinalizedCheckpoint,
     committees: &[ActiveCommittee],
     limits: SnapshotSemanticLimits,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), BootstrapPackageCheckError> {
     if fs::symlink_metadata(scratch).is_ok() {
         fs::remove_dir_all(scratch)?;
     }
-    let sink =
-        RocksSnapshotStateNodeSink::create(scratch, RocksSnapshotStateNodeSinkLimits::default())?;
+    let sink = RocksSnapshotStateNodeSink::create(
+        scratch,
+        RocksSnapshotStateNodeSinkLimits::default().writing_at_most(CHECK_WRITE_BYTES_PER_SECOND),
+    )?
+    .stopping_with(Arc::clone(stop));
     let checked = package.verify_into_sink(trusted, committees, limits, sink);
     let result = match checked {
+        // Shutdown can interrupt verification without invalidating the package.
+        _ if stop.load(Ordering::Acquire) => Err(BootstrapPackageCheckError::Stopped),
         Ok(recovered) if recovered.head() == trusted.head() => package
             .record_checked(trusted.head())
             .map_err(BootstrapPackageCheckError::Record),
@@ -213,6 +323,8 @@ fn check_package(
 enum BootstrapPackageCheckError {
     #[error("snapshot semantic verification is waiting for memory headroom")]
     MetadataBusy,
+    #[error("the node is stopping")]
+    Stopped,
     #[error("the package is the state of another head")]
     Head,
     #[error("{0}")]

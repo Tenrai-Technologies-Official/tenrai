@@ -1,6 +1,7 @@
 use super::super::bootstrap::ChainStore;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use tenrai_primitives::Hash384;
 use tenrai_traidag::read_purpose::{ReadPurpose, with_read_purpose};
 use tenrai_traidag::{OutPoint, StateCommitment};
 
@@ -37,6 +38,8 @@ struct Shared {
 #[derive(Default)]
 struct Queue {
     outputs: Vec<OutPoint>,
+    /// Blocks whose status records a later cut writes, by block ID.
+    blocks: Vec<Hash384>,
     chain: Option<ChainStore>,
     /// The newest state asked for; all outputs waiting load under it.
     state: Option<StateCommitment>,
@@ -46,6 +49,9 @@ struct Queue {
     /// Outputs asked for since the start, those past the queue included.
     #[cfg(test)]
     requested: usize,
+    /// Blocks asked for since the start, those past the queue included.
+    #[cfg(test)]
+    requested_blocks: usize,
 }
 
 impl WarmAhead {
@@ -86,6 +92,7 @@ impl Drop for WarmAhead {
         let mut queue = self.shared.lock();
         queue.closed = true;
         queue.outputs = Vec::new();
+        queue.blocks = Vec::new();
         queue.chain = None;
         queue.state = None;
         drop(queue);
@@ -115,8 +122,37 @@ impl WarmRequests {
         if queue.closed {
             return;
         }
-        let room = QUEUED.saturating_sub(queue.outputs.len());
+        let room = QUEUED.saturating_sub(queue.outputs.len() + queue.blocks.len());
         queue.outputs.extend(outputs.into_iter().take(room));
+        if queue.chain.is_none() {
+            queue.chain = Some(chain.clone());
+        }
+        queue.state = Some(state);
+        drop(queue);
+        self.0.wake.notify_all();
+    }
+
+    /// Queues the status record paths of `blocks`, which a later cut inserts, for a load under
+    /// `state`: a block is known well before the cut that registers it.
+    pub(crate) fn request_blocks(
+        &self,
+        chain: &ChainStore,
+        state: StateCommitment,
+        blocks: Vec<Hash384>,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut queue = self.0.lock();
+        #[cfg(test)]
+        {
+            queue.requested_blocks += blocks.len();
+        }
+        if queue.closed {
+            return;
+        }
+        let room = QUEUED.saturating_sub(queue.outputs.len() + queue.blocks.len());
+        queue.blocks.extend(blocks.into_iter().take(room));
         if queue.chain.is_none() {
             queue.chain = Some(chain.clone());
         }
@@ -140,11 +176,17 @@ impl WarmRequests {
         self.0.lock().requested
     }
 
+    fn requested_blocks(&self) -> usize {
+        self.0.lock().requested_blocks
+    }
+
     /// Waits until the thread loaded everything asked for so far.
     fn wait_idle(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut queue = self.0.lock();
-        while !queue.closed && (queue.loading || !queue.outputs.is_empty()) {
+        while !queue.closed
+            && (queue.loading || !queue.outputs.is_empty() || !queue.blocks.is_empty())
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the warm-ahead thread did not finish"
@@ -164,9 +206,9 @@ impl Shared {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The outputs queued so far, the store to load them from and the state they load under;
-    /// `None` once closed.
-    fn next(&self) -> Option<(ChainStore, StateCommitment, Vec<OutPoint>)> {
+    /// The outputs and blocks queued so far, the store to load them from and the state they load
+    /// under; `None` once closed.
+    fn next(&self) -> Option<Loads> {
         let mut queue = self.lock();
         queue.loading = false;
         self.wake.notify_all();
@@ -174,12 +216,17 @@ impl Shared {
             if queue.closed {
                 return None;
             }
-            if !queue.outputs.is_empty()
+            if !(queue.outputs.is_empty() && queue.blocks.is_empty())
                 && let Some(state) = queue.state
                 && let Some(chain) = queue.chain.take()
             {
                 queue.loading = true;
-                return Some((chain, state, std::mem::take(&mut queue.outputs)));
+                return Some(Loads {
+                    chain,
+                    state,
+                    outputs: std::mem::take(&mut queue.outputs),
+                    blocks: std::mem::take(&mut queue.blocks),
+                });
             }
             queue = self
                 .wake
@@ -189,7 +236,13 @@ impl Shared {
     }
 
     fn serve(&self) {
-        while let Some((chain, state, outputs)) = self.next() {
+        while let Some(Loads {
+            chain,
+            state,
+            outputs,
+            blocks,
+        }) = self.next()
+        {
             let reader = chain.store().state_nodes();
             let outputs = super::warm_paths::unique_in_trie_order(outputs);
             for chunk in outputs.chunks(CHUNK) {
@@ -200,8 +253,25 @@ impl Shared {
                     super::warm_paths::warm_outputs_on(&reader, state, chunk.to_vec(), READERS);
                 });
             }
+            for chunk in blocks.chunks(CHUNK) {
+                if self.lock().closed {
+                    break;
+                }
+                with_read_purpose(ReadPurpose::WarmAhead, || {
+                    super::warm_paths::warm_blocks_on(&reader, state, chunk.to_vec(), READERS);
+                });
+            }
         }
     }
+}
+
+/// What the thread takes in one go: the outputs and blocks queued, the store to read them from
+/// and the state they load under.
+struct Loads {
+    chain: ChainStore,
+    state: StateCommitment,
+    outputs: Vec<OutPoint>,
+    blocks: Vec<Hash384>,
 }
 
 #[cfg(test)]

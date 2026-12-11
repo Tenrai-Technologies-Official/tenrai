@@ -73,15 +73,18 @@ const READ_THROUGH: u64 = SNAPSHOT_AT + RESTORED_CUTS + 4;
 /// Checks snapshot reads during cut installation or pruning. Each read returns items or "not held".
 fn reading_while<T>(chain: &ChainStore, work: impl FnOnce() -> T) -> T {
     use std::sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicBool, Ordering::Relaxed},
     };
     let stop = Arc::new(AtomicBool::new(false));
+    // The work starts with the reader's first round; the reader ends the round it is in.
+    let started = Arc::new(Barrier::new(2));
     let reader = {
-        let (chain, stop) = (chain.clone(), Arc::clone(&stop));
+        let (chain, stop, started) = (chain.clone(), Arc::clone(&stop), Arc::clone(&started));
         std::thread::spawn(move || {
+            started.wait();
             let mut rounds = 0_u64;
-            while !stop.load(Relaxed) {
+            loop {
                 for height in 0..=READ_THROUGH {
                     if let Err(error) = chain.store().retained_tsp2_cut_items_held(
                         chain.genesis(),
@@ -92,10 +95,13 @@ fn reading_while<T>(chain: &ChainStore, work: impl FnOnce() -> T) -> T {
                     }
                 }
                 rounds += 1;
+                if stop.load(Relaxed) {
+                    return rounds;
+                }
             }
-            rounds
         })
     };
+    started.wait();
     let result = work();
     stop.store(true, Relaxed);
     assert!(reader.join().expect("every concurrent read succeeds") > 0);

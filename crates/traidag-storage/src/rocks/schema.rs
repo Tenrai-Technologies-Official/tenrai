@@ -330,6 +330,9 @@ const WORK_BODY_MIN_BLOB_BYTES: u64 = 256;
 const COMPACT_WORK_MIN_BLOB_BYTES: u64 = 768;
 /// A release list of a few dozen nodes still fits a table block.
 const STATE_RELEASE_MIN_BLOB_BYTES: u64 = 4096;
+/// Garbage collection reads the live blobs of an old file in file order, a few hundred bytes each:
+/// one read answers hundreds of them. A compaction keeps one such buffer per old file it reads.
+const BLOB_COMPACTION_READAHEAD_BYTES: u64 = 64 * 1024;
 
 static BLOCK_CACHE: OnceLock<Cache> = OnceLock::new();
 
@@ -389,6 +392,7 @@ fn column_options() -> Options {
     options.set_compression_type(DBCompressionType::Lz4);
     options.set_bottommost_compression_type(DBCompressionType::Zstd);
     options.set_level_compaction_dynamic_level_bytes(true);
+    options.set_blob_compaction_readahead_size(BLOB_COMPACTION_READAHEAD_BYTES);
     options
 }
 

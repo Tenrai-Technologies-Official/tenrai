@@ -390,6 +390,7 @@ fn run(phase: PauseAt) {
                 source.chain(),
                 source.chain().finalized_head().unwrap(),
                 &packages,
+                &|| false,
             )
             .unwrap()
             .unwrap();

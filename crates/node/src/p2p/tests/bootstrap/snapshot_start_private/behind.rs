@@ -62,6 +62,7 @@ fn ended_then_registered(manifest: &GenesisManifest) -> PathBuf {
         chain,
         chain.finalized_head().unwrap(),
         &provider.join(PACKAGES),
+        &|| false,
     )
     .unwrap()
     .expect("the epoch end gets a package");

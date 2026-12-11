@@ -103,7 +103,7 @@ fn restore_with_known_committees(
     restored: &Path,
 ) -> ChainStore {
     let head = chain.finalized_head().unwrap();
-    let written = export_snapshot_package(chain, head, packages)
+    let written = export_snapshot_package(chain, head, packages, &|| false)
         .unwrap()
         .unwrap();
     let package = BootstrapBundlePackage::open(

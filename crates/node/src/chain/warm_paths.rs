@@ -121,6 +121,39 @@ pub(super) fn warm_cut_paths<R: NodeReader + OrderedIndexNodeReader + Sync>(
     );
 }
 
+/// Anchors after the next to close whose work rewards load ahead of their cut.
+pub(super) const LATER_ANCHORS: u64 = 6;
+
+/// Where the work rewards of the `anchors` anchors closing after the next one go in the outputs
+/// map. Their blocks registered a whole window before, so these random paths through a large map
+/// can load beside the cuts instead of in the cut that inserts the rewards.
+pub(super) fn later_rewards<R: NodeReader + OrderedIndexNodeReader>(
+    rules: RuleSchedule,
+    view: &FinalizedStateView<'_>,
+    reader: &R,
+    anchors: u64,
+) -> Vec<OutPoint> {
+    let profile = rules.at(view.head().height().saturating_add(1));
+    let Some(settlement) = view
+        .settlement_record()
+        .ok()
+        .and_then(|record| SettlementState::entering(rules, view.head().height(), record).ok())
+    else {
+        return Vec::new();
+    };
+    let next = settlement.next_anchor_to_close();
+    let chain_id = profile.execution_rules().chain_id();
+    (1..=anchors)
+        .filter_map(|ahead| next.checked_add(ahead))
+        .flat_map(|anchor| {
+            settlement
+                .anchor_members(reader, anchor)
+                .unwrap_or_default()
+        })
+        .map(|block_id| work_reward_outpoint(chain_id, block_id))
+        .collect()
+}
+
 /// The outputs these transactions spend, and where the ones they create go.
 pub(in crate::chain) fn touched_by<'a>(
     transactions: impl IntoIterator<Item = &'a WireTransaction>,
@@ -161,6 +194,16 @@ pub(in crate::chain) fn warm_outputs_on<R: NodeReader + Sync>(
     readers: usize,
 ) {
     warm(reader, state, Vec::new(), outputs, readers, Load::Ahead);
+}
+
+/// As [`warm_outputs_on`] for the status record paths of blocks a later cut registers.
+pub(in crate::chain) fn warm_blocks_on<R: NodeReader + Sync>(
+    reader: &R,
+    state: StateCommitment,
+    blocks: Vec<Hash384>,
+    readers: usize,
+) {
+    warm(reader, state, blocks, Vec::new(), readers, Load::Ahead);
 }
 
 /// The blocks a cut registers get status records of their own; their paths load in parallel

@@ -783,5 +783,11 @@ pub(super) fn handle_completion(
         WorkCompletion::BootstrapResponderLoaded { result } => {
             packages::loaded(node, state, result)
         }
+        WorkCompletion::SnapshotPackageChecked { path, result } => {
+            packages::checked(state, path, result);
+        }
+        WorkCompletion::ExportCheckpointReleased { height, result } => {
+            packages::released(state, height, result);
+        }
     }
 }

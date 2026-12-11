@@ -2,8 +2,12 @@
 use crate::{
     chain::engine::{
         CutEngine, CutOutcome,
-        tests::{advance_with_receipt, directory, engine, mine_to, receipt_for_current_head},
+        tests::{
+            advance_with_receipt, directory, mine_to, prepare_signer, receipt_for_current_head,
+            seats,
+        },
     },
+    chain::snapshot_bridge_tests::short_day_manifest,
     identity::mldsa::load_or_create_mldsa_identity,
     p2p::{
         bootstrap_client::BootstrapClient,
@@ -12,7 +16,7 @@ use crate::{
         resync_tests::{peer_entry, reach},
         staged_tail_client::{StagedTailClient, StagedTailError, TailHello},
         swarm::{SwarmPeer, run_public_swarm},
-        swarm_socket_tests::{Transport, config, exclusive, listen_addr, open, runtime},
+        swarm_socket_tests::{Transport, config, exclusive, listen_addr, open_with, runtime},
     },
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -28,6 +32,13 @@ fn advance_into_the_next_epoch(producer: &mut CutEngine) -> CutOutcome {
         .prepare_certified_candidate(build, certificate)
         .unwrap();
     producer.install_candidate(prepared).unwrap()
+}
+/// The epoch ends of a day of 2.5 s cuts are 34,560 cuts apart; the bridge tests' short day is 512.
+fn short_day_engine(path: &PathBuf) -> CutEngine {
+    let chain = crate::chain::bootstrap::ChainStore::open(path, &short_day_manifest()).unwrap();
+    let engine = CutEngine::new(chain, seats()).unwrap();
+    prepare_signer(&engine);
+    engine
 }
 fn server(
     node: NodeHost,
@@ -130,7 +141,7 @@ fn run_on_node_stack() {
     let paths = [directory("serve-sync-a"), directory("serve-sync-b")];
     let tail_path = directory("serve-sync-tail");
     let package_client_path = directory("serve-sync-bootstrap");
-    let mut producer = engine(&source_path);
+    let mut producer = short_day_engine(&source_path);
     let boundary =
         tenrai_traidag::next_snapshot_bridge_anchor_height(producer.chain().rules(), 0).unwrap();
     assert!(boundary > 1);
@@ -145,6 +156,7 @@ fn run_on_node_stack() {
         producer.chain(),
         baseline,
         &source_path.join("packages"),
+        &|| false,
     )
     .unwrap()
     .expect("the authenticated epoch boundary owns a real immutable package");
@@ -153,7 +165,7 @@ fn run_on_node_stack() {
     for path in &paths {
         crate::p2p::swarm_socket_tests::copy_store(&source_path, path);
     }
-    let mut producer = engine(&source_path);
+    let mut producer = short_day_engine(&source_path);
     let next_height = boundary.checked_add(1).unwrap();
     mine_to(&mut producer, next_height, [7; 40], 0);
     mine_to(&mut producer, next_height, [8; 40], 1);
@@ -164,8 +176,12 @@ fn run_on_node_stack() {
     drop(producer);
     let rt = runtime();
     rt.block_on(async {
-        let source = open(&source_path);
-        let nodes = [open(&paths[0]), open(&paths[1])];
+        let manifest = short_day_manifest();
+        let source = open_with(&source_path, &manifest);
+        let nodes = [
+            open_with(&paths[0], &manifest),
+            open_with(&paths[1], &manifest),
+        ];
         let held = nodes
             .iter()
             .zip(&paths)

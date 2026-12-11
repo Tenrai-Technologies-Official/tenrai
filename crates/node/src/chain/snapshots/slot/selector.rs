@@ -171,7 +171,15 @@ pub(super) fn validate_optional_slots_directory(path: &Path) -> Result<(), Snaps
 }
 
 fn is_slot_directory_name(name: &std::ffi::OsStr) -> bool {
-    slot_id_from_directory_name(name).is_some()
+    slot_of_directory_entry(name).is_some()
+}
+
+/// The slot a directory in the slot root belongs to: its store, or an export checkpoint of it.
+pub(super) fn slot_of_directory_entry(name: &std::ffi::OsStr) -> Option<[u8; SLOT_ID_BYTES]> {
+    slot_id_from_directory_name(name).or_else(|| {
+        let store = tenrai_traidag_storage::export_checkpoint_store_name(name.to_str()?)?;
+        slot_id_from_directory_name(std::ffi::OsStr::new(store))
+    })
 }
 
 pub(super) fn slot_id_from_directory_name(name: &std::ffi::OsStr) -> Option<[u8; SLOT_ID_BYTES]> {

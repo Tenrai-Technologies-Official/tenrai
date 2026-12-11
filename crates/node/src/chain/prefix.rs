@@ -340,6 +340,7 @@ pub(crate) struct PrefixRun {
     cache: Arc<PrefixCache>,
     /// Set while `head` is a cut still voted on.
     voted_on: Option<VotedCut>,
+    ahead: super::warm_ahead::WarmRequests,
 }
 
 /// A cut still voted on, whose successor's prefix runs before it is installed: the head it
@@ -362,9 +363,13 @@ impl PrefixRun {
 
     /// Runs the prefix unless this head's run is held or going on; `true` if it ran here.
     pub(crate) fn precompute(&self) -> Result<bool, CutEngineError> {
-        let _reading = self.chain.store().reading_for_a_cut();
+        let reading = self.chain.store().reading_for_a_cut();
         let (_, source) = self.cache.get_or_run(self.head, || self.execute())?;
-        warm_cut(&self.chain, self.head, &self.queue, &self.cache);
+        let loaded = warm_cut(&self.chain, self.head, &self.queue, &self.cache);
+        drop(reading);
+        if loaded {
+            request_later_rewards(&self.chain, self.head, &self.ahead);
+        }
         Ok(source == PrefixSource::Ran)
     }
 
@@ -520,13 +525,18 @@ pub(crate) struct CutPaths {
     head: FinalizedHead,
     queue: RegistrationQueue,
     cache: Arc<PrefixCache>,
+    ahead: super::warm_ahead::WarmRequests,
 }
 
 impl CutPaths {
     /// Loads them while the validator still waits for the cut.
     pub(crate) fn warm(&self) {
-        let _reading = self.chain.store().reading_for_a_cut();
-        warm_cut(&self.chain, self.head, &self.queue, &self.cache);
+        let reading = self.chain.store().reading_for_a_cut();
+        let loaded = warm_cut(&self.chain, self.head, &self.queue, &self.cache);
+        drop(reading);
+        if loaded {
+            request_later_rewards(&self.chain, self.head, &self.ahead);
+        }
     }
 }
 
@@ -537,6 +547,27 @@ fn warm_cut(
     head: FinalizedHead,
     queue: &RegistrationQueue,
     cache: &PrefixCache,
+) -> bool {
+    let rules = chain.rules();
+    let Ok(view) = chain.store().finalized_state(chain.genesis(), rules) else {
+        return false;
+    };
+    if view.head() != head {
+        return false;
+    }
+    let Some(_loading) = cache.load_paths(head) else {
+        return false;
+    };
+    super::warm_paths::warm_cut_paths(rules, &view, &view.state_nodes(), queue);
+    true
+}
+
+/// Hands the rewards of the anchors after the next one to the speculative readers, which load
+/// them beside the cuts before the cuts that pay them; no cut waits for this.
+fn request_later_rewards(
+    chain: &ChainStore,
+    head: FinalizedHead,
+    ahead: &super::warm_ahead::WarmRequests,
 ) {
     let rules = chain.rules();
     let Ok(view) = chain.store().finalized_state(chain.genesis(), rules) else {
@@ -545,9 +576,13 @@ fn warm_cut(
     if view.head() != head {
         return;
     }
-    if let Some(_loading) = cache.load_paths(head) {
-        super::warm_paths::warm_cut_paths(rules, &view, &view.state_nodes(), queue);
-    }
+    let later = super::warm_paths::later_rewards(
+        rules,
+        &view,
+        &view.state_nodes(),
+        super::warm_paths::LATER_ANCHORS,
+    );
+    ahead.request(chain, view.state(), later);
 }
 
 /// The state nodes a prefix reads: the stored ones and, for a cut still voted on, those it writes.
@@ -667,6 +702,7 @@ impl CutEngine {
             head: self.chain.finalized_head()?,
             queue: self.queue.clone(),
             cache: self.prefixes.clone(),
+            ahead: self.warm_ahead.requests(),
         })
     }
 
@@ -757,6 +793,7 @@ impl CutEngine {
             anchor_states: self.anchor_states_for(&prefix.entries, staged)?,
             cache: self.prefixes.clone(),
             voted_on,
+            ahead: self.warm_ahead.requests(),
         })
     }
 

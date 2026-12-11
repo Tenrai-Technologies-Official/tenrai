@@ -186,14 +186,19 @@ the [node metrics](../../bins/tenraid/README.md#metrics) for the series and
 scrape behavior.
 
 On Linux with glibc, the node checks its anonymous RSS once a minute. When it
-has grown by more than `heap_trim_above_mib` since the last decision, or every
-30 minutes, the node reads the allocator accounting and calls `malloc_trim` if
-the resident free heap exceeds the threshold. Both calls lock every glibc arena
-while they walk the free memory, which can take seconds on a large heap, so
-they run only then. `heap_trim_above_mib` defaults to 1024 when missing or
-`null`. Set it to `0` to disable trimming or to at least 64 to set a custom
-threshold. `tenrai_node_heap_trims_total` and
-`tenrai_node_heap_trim_seconds_total` record trim activity and duration.
+has grown by more than `heap_trim_above_mib` past the highest RSS of an
+earlier decision, or every 30 minutes, the node reads the allocator accounting
+and calls `malloc_trim` if the resident free heap exceeds the threshold. Both
+calls lock every glibc arena while they walk the free memory, which can take
+seconds on a large heap, so they run only then. When the node allocates most
+of the trimmed memory again before the next periodic look, that look waits
+twice as long, up to 4 hours. Growth past the peak brings it back to 30
+minutes, so the RSS never passes that peak by more than the threshold without
+a decision. `heap_trim_above_mib` defaults to 1024 when missing or `null`. Set
+it to `0` to disable trimming or to at least 64 to set a custom threshold.
+`tenrai_node_heap_trims_total` and `tenrai_node_heap_trim_seconds_total`
+record trim activity and duration, `tenrai_node_heap_look_interval_seconds`
+the current wait between periodic looks.
 
 At startup the node caps glibc arenas at twice the available CPU count,
 with a minimum of 8 and a maximum of 64.

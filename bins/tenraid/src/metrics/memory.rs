@@ -193,6 +193,13 @@ impl Sample {
             &[],
             took.as_secs_f64(),
         );
+        if let Some(interval) = process_memory::look_interval() {
+            out.gauge(
+                "tenrai_node_heap_look_interval_seconds",
+                "Seconds between periodic looks at the heap for a trim",
+                interval.as_secs_f64(),
+            );
+        }
     }
 }
 

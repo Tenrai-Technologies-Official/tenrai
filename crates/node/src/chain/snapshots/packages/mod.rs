@@ -8,6 +8,8 @@ use super::snapshot_limits::{
 use crate::StorageMode;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
 use tenrai_traidag_storage::{
     BootstrapBundlePackage, FinalizedStateLocator, SnapshotPackageJob, SnapshotPackageWriteError,
@@ -44,15 +46,21 @@ pub(crate) enum SnapshotPackageExportError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Storage(#[from] tenrai_traidag_storage::StoreError),
+    #[error("the disk ran short of room and the package export stopped")]
+    ShortOfRoom,
 }
+
+/// How often a running export asks whether the disk guard wants its room back.
+const ROOM_CHECK: Duration = Duration::from_millis(250);
 
 /// Writes the package of the epoch end `head` into `root` and returns its path, or `None` when
 /// a package for it is there already. It is written beside `root` first and moved in whole, so
-/// `root` never holds a partial package.
+/// `root` never holds a partial package. It stops as soon as `short_of_room` says so.
 pub(crate) fn export_snapshot_package(
     chain: &ChainStore,
     head: FinalizedHead,
     root: &Path,
+    short_of_room: &dyn Fn() -> bool,
 ) -> Result<Option<PathBuf>, SnapshotPackageExportError> {
     let name = package_name(head.height());
     let target = root.join(&name);
@@ -103,10 +111,11 @@ pub(crate) fn export_snapshot_package(
         scratch: &scratch,
         root: &staging,
     };
-    let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job);
+    let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job, short_of_room);
     drop(exported);
     let written = match outcome? {
-        FromCheckpoint::Written(written) => *written,
+        FromCheckpoint::Written(written) => (*written).map_err(SnapshotPackageExportError::from),
+        FromCheckpoint::ShortOfRoom => Err(SnapshotPackageExportError::ShortOfRoom),
         FromCheckpoint::Unusable(source) => {
             store.remove_export_checkpoints_except(None)?;
             fs::remove_dir_all(&staging_root)?;
@@ -119,7 +128,7 @@ pub(crate) fn export_snapshot_package(
         if let Err(cleanup) = fs::remove_dir_all(&staging_root) {
             tracing::warn!(error = %cleanup, "a failed snapshot package could not be removed");
         }
-        return Err(error.into());
+        return Err(error);
     }
     let _packages = store.retention_package_lifecycle()?;
     tenrai_platform::install_directory_durably(&staging, &target)?;
@@ -133,10 +142,11 @@ pub(crate) fn export_snapshot_package(
     Ok(Some(target))
 }
 
-/// What writing a package from a checkpoint came to: the package or the writer's error, or a
-/// checkpoint that does not hold the epoch end, which then goes.
+/// What writing a package from a checkpoint came to: the package or the writer's error, an
+/// export the disk guard stopped, or a checkpoint that does not hold the epoch end, which then goes.
 enum FromCheckpoint {
     Written(Box<Result<BootstrapBundlePackage, SnapshotPackageWriteError>>),
+    ShortOfRoom,
     Unusable(StateHistoryError),
 }
 
@@ -146,6 +156,7 @@ fn write_from_checkpoint(
     rules: RuleSchedule,
     locator: FinalizedStateLocator,
     job: SnapshotPackageJob<'_>,
+    short_of_room: &dyn Fn() -> bool,
 ) -> std::io::Result<FromCheckpoint> {
     let kept = match exported
         .snapshot_state_floor(genesis, rules, locator)
@@ -156,16 +167,31 @@ fn write_from_checkpoint(
     };
     // Keep epoch-end package export off the cut-installation thread.
     std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
         let writing = std::thread::Builder::new()
             .name("snapshot package".to_owned())
-            .spawn_scoped(scope, || {
+            .spawn_scoped(scope, move || {
                 tenrai_platform::step_back_this_thread();
-                exported.write_snapshot_package(genesis, rules, locator, job, kept)
+                // Its readers start from this thread and keep its idle disk class.
+                tenrai_platform::yield_disk_this_thread();
+                let written = exported.write_snapshot_package(genesis, rules, locator, job, kept);
+                drop(done);
+                written
             })?;
+        let mut stopped = false;
+        while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(ROOM_CHECK) {
+            if !stopped && short_of_room() {
+                exported.stop_export();
+                stopped = true;
+            }
+        }
         let written = writing
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        Ok(FromCheckpoint::Written(Box::new(written)))
+        Ok(match written {
+            Err(_) if stopped => FromCheckpoint::ShortOfRoom,
+            written => FromCheckpoint::Written(Box::new(written)),
+        })
     })
 }
 
@@ -324,7 +350,7 @@ pub(crate) fn restored_from_new_package(
     use tenrai_traidag_storage::BootstrapBundlePackage;
 
     let head = chain.finalized_head().unwrap();
-    let written = export_snapshot_package(chain, head, packages)
+    let written = export_snapshot_package(chain, head, packages, &|| false)
         .unwrap()
         .unwrap();
     let package = BootstrapBundlePackage::open(

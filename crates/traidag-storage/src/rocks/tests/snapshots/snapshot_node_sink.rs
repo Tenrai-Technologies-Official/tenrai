@@ -311,3 +311,49 @@ fn cleanup_rejects_a_symbolic_link_target() {
     fs::remove_file(&path).unwrap();
     remove_test_directory(target);
 }
+
+#[test]
+fn a_sink_that_writes_at_a_set_rate_keeps_and_reads_its_nodes_as_any_other() {
+    assert_eq!(
+        RocksSnapshotStateNodeSinkLimits::default().write_bytes_per_second(),
+        None,
+        "a node that restores itself writes as fast as it can"
+    );
+    let limits = RocksSnapshotStateNodeSinkLimits::default().writing_at_most(1 << 20);
+    assert_eq!(limits.write_bytes_per_second(), Some(1 << 20));
+    let path = test_directory("snapshot-node-sink-rate");
+    {
+        let mut sink =
+            RocksSnapshotStateNodeSink::create_with_mask_key(&path, limits, MASK_KEY).unwrap();
+        sink.insert_state_node(id(3), b"three").unwrap();
+        sink.insert_state_node(id(4), b"four").unwrap();
+        sink.begin_closure_check().unwrap();
+        assert_eq!(sink.read_node(id(3)).unwrap(), Some(b"three".to_vec()));
+        assert_eq!(sink.read_node(id(4)).unwrap(), Some(b"four".to_vec()));
+        sink.require_complete_closure().unwrap();
+    }
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_sink_whose_node_stops_ends_every_later_write_and_read() {
+    let path = test_directory("snapshot-node-sink-stop");
+    {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sink = RocksSnapshotStateNodeSink::create_with_mask_key(
+            &path,
+            RocksSnapshotStateNodeSinkLimits::default(),
+            MASK_KEY,
+        )
+        .unwrap()
+        .stopping_with(std::sync::Arc::clone(&stop));
+        sink.insert_state_node(id(5), b"five").unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            sink.insert_state_node(id(6), b"six"),
+            Err(RocksSnapshotStateNodeSinkError::Stopped)
+        ));
+        assert!(sink.read_node(id(5)).is_err());
+    }
+    remove_test_directory(path);
+}

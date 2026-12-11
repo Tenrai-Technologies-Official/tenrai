@@ -130,7 +130,7 @@ fn a_pruned_provider_can_export_the_latest_epoch_end_after_activation() {
     assert!(store.history_retirement_cursor().unwrap() > origin);
 
     let (genesis, rules) = (chain.genesis(), chain.rules());
-    let written = export_snapshot_package(&chain, end, &path.join("packages"))
+    let written = export_snapshot_package(&chain, end, &path.join("packages"), &|| false)
         .unwrap()
         .unwrap();
     assert!(store.history_retirement_held().unwrap().contains(&origin));

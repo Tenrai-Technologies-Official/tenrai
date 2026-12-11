@@ -149,3 +149,27 @@ fn repeated_early_response_keeps_first_age_instead_of_resetting_timeout() {
         vec![(peer, id)]
     );
 }
+#[test]
+fn expiring_parked_work_keeps_the_rest_in_order() {
+    let mut queue = LiveWorkQueue::new(LiveWorkLimits::for_test(800, 400, 100, 800, 800));
+    let (peer, parker) = (PeerId::random(), PeerId::random());
+    let now = Instant::now();
+    let (first, raw) = work(20, 16);
+    assert_eq!(queue.enqueue(peer, first, raw, |_| false), Enqueued::Queued);
+    let (parked, raw) = work(21, 16);
+    assert!(queue.park(parker, parked, raw));
+    let (last, raw) = work(22, 16);
+    assert_eq!(queue.enqueue(peer, last, raw, |_| false), Enqueued::Queued);
+
+    assert!(queue.expire_parked(now).is_empty());
+    assert_eq!(queue.len(), 3);
+    assert_eq!(
+        queue.expire_parked(now + ANCHOR_WAIT + Duration::from_secs(1)),
+        vec![(parker, parked)]
+    );
+    assert!(queue.early.is_empty());
+    assert!(!queue.peer_bytes.contains_key(&parker));
+    assert_eq!(queue.queued_bytes, 200);
+    let order: Vec<_> = queue.pending.iter().map(|work| work.expected_id).collect();
+    assert_eq!(order, vec![first, last]);
+}

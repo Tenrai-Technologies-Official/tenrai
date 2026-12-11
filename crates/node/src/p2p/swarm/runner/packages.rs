@@ -4,10 +4,11 @@
 use super::super::work::{Work, start_work};
 use super::{RunnerState, WorkQueues};
 use crate::chain::snapshot_bridges::is_bridge_target;
-use crate::p2p::bootstrap_server::BootstrapPackageResponder;
+use crate::p2p::bootstrap_server::{BootstrapPackageResponder, PackageCheck};
 use crate::p2p::host::NodeHost;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tenrai_traidag::{FinalizedHead, RuleSchedule};
 use tracing::{info, warn};
@@ -19,16 +20,25 @@ pub(in crate::p2p::swarm) struct PackageLane {
     refresh_due: bool,
     retry_after: Option<Instant>,
     export_retry_after: Option<Instant>,
+    checking: bool,
+    /// Pending package checks, newest first.
+    waiting: Vec<PathBuf>,
+    check_retry_after: Option<Instant>,
     /// An epoch end that went by while the node caught up or wrote another package.
     passed: Option<FinalizedHead>,
     head_height: u64,
     /// The package of the newest end was looked for once after the start.
     looked_for_written: bool,
+    /// Checkpoint that a verified, served package can replace.
+    release: Option<u64>,
+    releasing: bool,
+    /// Pauses checkpoint cleanup when an export is due.
+    release_yields: Arc<AtomicBool>,
 }
 
 impl PackageLane {
     /// `root` is the configured package directory; without one the node writes nothing.
-    pub(in crate::p2p::swarm) const fn new(root: Option<PathBuf>) -> Self {
+    pub(in crate::p2p::swarm) fn new(root: Option<PathBuf>) -> Self {
         // Verify the existing packages on the first tick.
         let refresh_due = root.is_some();
         Self {
@@ -38,9 +48,15 @@ impl PackageLane {
             refresh_due,
             retry_after: None,
             export_retry_after: None,
+            checking: false,
+            waiting: Vec::new(),
+            check_retry_after: None,
             passed: None,
             head_height: 0,
             looked_for_written: false,
+            release: None,
+            releasing: false,
+            release_yields: Arc::default(),
         }
     }
 
@@ -101,6 +117,7 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     // A checkpoint keeps the files the store replaced since it was taken; with the disk short
     // of room they go first.
     if !lane.exporting
+        && !lane.releasing
         && node.pauses_optional_background_work()
         && let Ok(chain) = node.chain_store()
         && chain.store().has_export_checkpoint(end.height())
@@ -114,12 +131,18 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
         }
     }
     if lane.exporting
+        || lane.checking
         || lane
             .export_retry_after
             .is_some_and(|after| Instant::now() < after)
         || state.advertises_catching_up_at(node, lane.head_height)
         || node.pauses_optional_background_work()
     {
+        return;
+    }
+    if lane.releasing {
+        // The export comes first; the checkpoint release goes on after it.
+        lane.release_yields.store(true, Ordering::Release);
         return;
     }
     let lane = &mut state.packages;
@@ -137,6 +160,8 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
 pub(in crate::p2p::swarm) fn tick(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     // Schedule exports for epoch ends reached during catch-up.
     export_passed(node, state, work);
+    check_waiting(node, state, work);
+    release_checkpoint(node, state, work);
     let lane = &mut state.packages;
     let Some(root) = lane.root.clone() else {
         return;
@@ -156,6 +181,131 @@ pub(in crate::p2p::swarm) fn tick(node: &NodeHost, state: &mut RunnerState, work
         (),
         work.completions.clone(),
     );
+}
+
+const CHECK_RETRY: Duration = Duration::from_secs(300);
+
+/// Checks one package when the node is caught up and the export lane is idle.
+fn check_waiting(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
+    let lane = &state.packages;
+    let (Some(root), Some(path)) = (lane.root.clone(), lane.waiting.first().cloned()) else {
+        return;
+    };
+    if lane.checking
+        || lane.exporting
+        || lane.releasing
+        || lane
+            .check_retry_after
+            .is_some_and(|after| Instant::now() < after)
+        || state.advertises_catching_up_at(node, lane.head_height)
+        || node.pauses_optional_background_work()
+    {
+        return;
+    }
+    let lane = &mut state.packages;
+    lane.check_retry_after = None;
+    lane.checking = true;
+    info!(path = %path.display(), "snapshot package from elsewhere: checking it in full before it is served");
+    start_work(
+        node.clone(),
+        Work::CheckSnapshotPackage { root, path },
+        (),
+        work.completions.clone(),
+    );
+}
+
+/// Releases a covered export checkpoint while the package lane is idle.
+fn release_checkpoint(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
+    let lane = &state.packages;
+    let Some(height) = lane.release else {
+        return;
+    };
+    if lane.releasing
+        || lane.exporting
+        || lane.checking
+        || state.advertises_catching_up_at(node, lane.head_height)
+    {
+        return;
+    }
+    let lane = &mut state.packages;
+    lane.releasing = true;
+    lane.release_yields.store(false, Ordering::Release);
+    start_work(
+        node.clone(),
+        Work::ReleaseExportCheckpoint {
+            height,
+            yields: Arc::clone(&lane.release_yields),
+        },
+        (),
+        work.completions.clone(),
+    );
+}
+
+pub(in crate::p2p::swarm) fn released(
+    state: &mut RunnerState,
+    height: u64,
+    result: std::io::Result<bool>,
+) {
+    let lane = &mut state.packages;
+    lane.releasing = false;
+    match result {
+        Ok(true) => {
+            info!(
+                height,
+                "snapshot package checkpoint let go: the package of its epoch end is checked, published and served"
+            );
+            if lane.release == Some(height) {
+                lane.release = None;
+            }
+        }
+        // Stopped or yielded to an export: the rest goes the next time.
+        Ok(false) => {}
+        Err(error) => {
+            warn!(height, %error, "snapshot package checkpoint could not be let go; the next load tries again");
+            lane.release = None;
+            lane.refresh_due = true;
+            lane.retry_after = Some(Instant::now() + Duration::from_secs(30));
+        }
+    }
+}
+
+pub(in crate::p2p::swarm) fn checked(
+    state: &mut RunnerState,
+    path: PathBuf,
+    result: std::io::Result<PackageCheck>,
+) {
+    let lane = &mut state.packages;
+    lane.checking = false;
+    match result {
+        Ok(PackageCheck::Checked { height }) => {
+            info!(
+                height,
+                path = %path.display(),
+                "snapshot package from elsewhere checked; the next load serves it"
+            );
+            lane.waiting.retain(|waiting| *waiting != path);
+            lane.refresh_due = true;
+        }
+        Ok(PackageCheck::Later) => {
+            lane.check_retry_after = Some(Instant::now() + CHECK_RETRY);
+        }
+        Ok(PackageCheck::Rejected { reason, set_aside }) => {
+            warn!(
+                path = %path.display(),
+                set_aside = %set_aside.display(),
+                %reason,
+                "snapshot package from elsewhere is not the state it names; it was set aside"
+            );
+            lane.waiting.retain(|waiting| *waiting != path);
+            lane.refresh_due = true;
+            // Its epoch end may be due for a package of this node's own again.
+            lane.looked_for_written = false;
+        }
+        Err(error) => {
+            warn!(path = %path.display(), %error, "snapshot package from elsewhere could not be checked; it is tried again");
+            lane.check_retry_after = Some(Instant::now() + CHECK_RETRY);
+        }
+    }
 }
 
 pub(in crate::p2p::swarm) fn exported(
@@ -195,19 +345,23 @@ pub(in crate::p2p::swarm) fn loaded(
     state.packages.refreshing = false;
     match result {
         Ok(responder) => {
+            state.packages.waiting = responder.waiting_packages().to_vec();
             if responder.metadata_deferred() {
                 state.packages.refresh_due = true;
                 state.packages.retry_after = Some(Instant::now() + Duration::from_secs(30));
             }
             if let Some(bootstrap) = state.bootstrap.as_mut() {
                 bootstrap.replace_responder(responder.clone());
-                if let Err(error) =
-                    crate::p2p::swarm::settings::publish_bootstrap_retention_provider(
-                        node, &responder,
-                    )
-                {
-                    state.packages.refresh_due = true;
-                    warn!(%error, "snapshot responder could not authorize history retirement");
+                match crate::p2p::swarm::settings::publish_bootstrap_retention_provider(
+                    node, &responder,
+                ) {
+                    // What it serves is checked, published and in use, so the export
+                    // checkpoint of one of those epoch ends has nothing left to give.
+                    Ok(()) => state.packages.release = served_checkpoint(node, &responder),
+                    Err(error) => {
+                        state.packages.refresh_due = true;
+                        warn!(%error, "snapshot responder could not authorize history retirement");
+                    }
                 }
             }
         }
@@ -220,6 +374,15 @@ pub(in crate::p2p::swarm) fn loaded(
     }
 }
 
+/// The epoch end among the served packages whose export checkpoint is still beside the store.
+fn served_checkpoint(node: &NodeHost, responder: &BootstrapPackageResponder) -> Option<u64> {
+    let chain = node.chain_store().ok()?;
+    responder
+        .targets()
+        .map(|target| target.height())
+        .find(|height| chain.store().holds_export_checkpoint(*height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +391,70 @@ mod tests {
     fn a_lane_with_packages_checks_them_at_its_first_tick() {
         assert!(PackageLane::new(Some(PathBuf::from("packages"))).refresh_due);
         assert!(!PackageLane::new(None).refresh_due);
+    }
+
+    #[test]
+    fn a_checkpoint_release_runs_alone_and_yields_to_an_export_that_comes_due() {
+        use super::super::completion_tests::{ENGINE_FIXTURE_LOCK, Fixture, queues, state, swarm};
+
+        let _lock = ENGINE_FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = Fixture::new("package-checkpoint-release");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            let swarm = swarm(&fixture.node);
+            let mut state = state(&fixture.node, &fixture.path, *swarm.local_peer_id());
+            let work = queues();
+            let head = fixture
+                .node
+                .chain_store()
+                .unwrap()
+                .finalized_head()
+                .unwrap();
+            state.packages = PackageLane::new(Some(fixture.path.join("packages")));
+            state.packages.refresh_due = false;
+            state.packages.head_height = head.height();
+            state.packages.release = Some(7);
+
+            state.packages.exporting = true;
+            release_checkpoint(&fixture.node, &mut state, &work);
+            assert!(!state.packages.releasing, "no release beside an export");
+            state.packages.exporting = false;
+            state.packages.checking = true;
+            release_checkpoint(&fixture.node, &mut state, &work);
+            assert!(!state.packages.releasing, "nor beside a check");
+            state.packages.checking = false;
+            release_checkpoint(&fixture.node, &mut state, &work);
+            assert!(state.packages.releasing);
+
+            state.packages.waiting = vec![fixture.path.join("packages").join("from-elsewhere")];
+            check_waiting(&fixture.node, &mut state, &work);
+            assert!(!state.packages.checking, "no check beside a release");
+            state.packages.passed = Some(head);
+            export_passed(&fixture.node, &mut state, &work);
+            assert!(
+                !state.packages.exporting,
+                "the export waits for the release"
+            );
+            assert!(
+                state.packages.release_yields.load(Ordering::Acquire),
+                "and ends it early"
+            );
+
+            released(&mut state, 7, Ok(false));
+            assert!(!state.packages.releasing);
+            assert_eq!(state.packages.release, Some(7), "the rest goes later");
+            released(&mut state, 7, Ok(true));
+            assert_eq!(state.packages.release, None);
+            released(&mut state, 8, Err(std::io::Error::other("disk")));
+            assert!(state.packages.refresh_due, "the next load looks again");
+        }
+        drop(runtime);
+        fixture.close();
     }
 
     #[test]

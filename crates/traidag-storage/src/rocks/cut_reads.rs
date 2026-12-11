@@ -57,7 +57,7 @@ impl TraiDagStore {
     /// seconds. Hold the turn for the read.
     pub(crate) fn walk_turn(&self) -> WalkTurn<'_> {
         self.step_aside_for_cuts();
-        if self.cut_reads.load(Ordering::Acquire) == 0 && !self.cut_store_busy() {
+        if !self.walks_take_turns() {
             return WalkTurn { turns: None };
         }
         let turns = &*self.walk_turns;
@@ -72,6 +72,11 @@ impl TraiDagStore {
         WalkTurn { turns: Some(turns) }
     }
 
+    /// Whether a walk's reads take turns now: while a cut is read, checked or installed.
+    pub(crate) fn walks_take_turns(&self) -> bool {
+        self.cut_reads.load(Ordering::Acquire) > 0 || self.cut_store_busy()
+    }
+
     /// Whether a cut's reads are counted now.
     #[cfg(test)]
     pub(crate) fn cut_reads_running(&self) -> bool {
@@ -81,8 +86,7 @@ impl TraiDagStore {
 
 impl WalkTurn<'_> {
     /// Whether this read holds one of the walk's turns.
-    #[cfg(test)]
-    pub(crate) fn takes_turns(&self) -> bool {
+    pub(crate) const fn takes_turns(&self) -> bool {
         self.turns.is_some()
     }
 }

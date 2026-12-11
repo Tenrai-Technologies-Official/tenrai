@@ -10,6 +10,8 @@ use tenrai_traidag::patricia::{KEY_BYTES, NodeReader, PatriciaConfig, node_depth
 
 /// Nodes one read asks the store for at once.
 const BATCH: usize = 512;
+/// Nodes one read asks for while a cut reads; the walk turns then let two such reads run.
+const BATCH_BESIDE_CUTS: usize = 16;
 /// Readers at once: enough for a disk that serves several requests in parallel, few enough
 /// that the reads of the node's own work keep a short queue while the preload runs.
 const READERS: usize = 4;
@@ -21,6 +23,48 @@ const FILL_PERCENT: usize = 90;
 const NODE_COST: usize = 320;
 /// How long the newest roots stay in use: asking for them takes the lock cut installs take.
 const NEWEST_FOR: Duration = Duration::from_secs(1);
+
+/// Nodes the preload reads a second at most, over all its readers: the upper levels of a large
+/// state in hours, while most of a slow disk's reads stay with the node's own work.
+const NODES_PER_SECOND: u64 = 1_000;
+
+/// Spaces the preload's reads to at most a rate. A read that waited for the disk earns no credit,
+/// so a slow stretch is never followed by a burst.
+struct Pace {
+    per_second: u64,
+    next: Mutex<Instant>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        let per_second = crate::measurement_text("TENRAI_PRELOAD_NODES_PER_SECOND")
+            .and_then(|rate| rate.trim().parse::<u64>().ok())
+            .filter(|rate| *rate > 0)
+            .unwrap_or(NODES_PER_SECOND);
+        Self {
+            per_second,
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Waits until `nodes` more reads fit in the rate, or the walk is told to stop.
+    fn take(&self, nodes: usize, stop: &AtomicBool) {
+        let slot = Duration::from_secs_f64(nodes as f64 / self.per_second as f64);
+        let start = {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            let start = (*next).max(Instant::now());
+            *next = start + slot;
+            start
+        };
+        while !stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= start {
+                return;
+            }
+            std::thread::sleep((start - now).min(Duration::from_millis(100)));
+        }
+    }
+}
 
 /// What one preload read.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -53,6 +97,7 @@ struct Walk<'a> {
     depth: u16,
     stop: &'a AtomicBool,
     counts: &'a Counts,
+    pace: &'a Pace,
 }
 
 #[derive(Default)]
@@ -74,6 +119,7 @@ impl TraiDagStore {
     ) -> ShallowPreload {
         let depth = self.nodes().shallow_depth();
         let counts = Counts::default();
+        let pace = Pace::new();
         let newest = Newest {
             ask: newest,
             known: Mutex::new(None),
@@ -87,6 +133,7 @@ impl TraiDagStore {
                 depth,
                 stop,
                 counts: &counts,
+                pace: &pace,
             };
             let mut level: Pending = vec![(([0; KEY_BYTES], 0), *root)];
             // Down to enough subtrees for the readers, one level at a time.
@@ -104,7 +151,7 @@ impl TraiDagStore {
                         tenrai_traidag::read_purpose::set_thread_read_purpose(
                             tenrai_traidag::read_purpose::ReadPurpose::Preload,
                         );
-                        // The node's own work goes first.
+                        // The disk serves the node's own reads first; what this reads is kept.
                         tenrai_platform::step_back_this_thread();
                         tenrai_platform::yield_disk_this_thread();
                         while let Some((place, _)) = next_subtree(&queue) {
@@ -161,9 +208,8 @@ impl TraiDagStore {
         {
             return None;
         }
-        self.step_aside_for_cuts();
         let ids = batch.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-        let read = self.state_nodes().read_nodes(&ids).ok()?;
+        let read = self.preload_nodes(walk, &ids)?;
         let mut below = Vec::new();
         let mut newest = None;
         for ((place, id), node) in batch.iter().zip(read) {
@@ -198,6 +244,36 @@ impl TraiDagStore {
             }
         }
         Some(below)
+    }
+
+    /// Reads beside the cuts as a package walk does: the whole batch between cuts, a few nodes
+    /// per walk turn while a cut reads. The rate is waited for before a turn is taken, so the
+    /// wait holds nothing a cut or another reader could wait for.
+    fn preload_nodes(&self, walk: &Walk<'_>, ids: &[Hash384]) -> Option<Vec<Option<Vec<u8>>>> {
+        let mut read = Vec::with_capacity(ids.len());
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let wanted = if self.walks_take_turns() {
+                BATCH_BESIDE_CUTS.min(rest.len())
+            } else {
+                rest.len()
+            };
+            walk.pace.take(wanted, walk.stop);
+            if walk.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let turn = self.walk_turn();
+            let take = if turn.takes_turns() {
+                BATCH_BESIDE_CUTS.min(wanted)
+            } else {
+                wanted
+            };
+            let (now, later) = rest.split_at(take);
+            read.extend(self.state_nodes().read_nodes(now).ok()?);
+            drop(turn);
+            rest = later;
+        }
+        Some(read)
     }
 
     /// The node the newest state, under `root`, has at `place` or, past an extension, the first

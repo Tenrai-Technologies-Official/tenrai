@@ -209,21 +209,81 @@ impl ChainStore {
         self.store.stop_whole_state_walks();
     }
 
+    /// The finalized height and the roots of the UTXO, block status and key tries, in the order
+    /// the preload walks them and a saved shallow part keeps them.
+    fn shallow_roots(
+        &self,
+    ) -> Result<
+        (
+            u64,
+            [(
+                tenrai_traidag::patricia::PatriciaConfig,
+                tenrai_primitives::Hash384,
+            ); 3],
+        ),
+        ChainStoreError,
+    > {
+        use tenrai_traidag::patricia::maps::{BLOCK_STATUS_MAP, KEY_REGISTRY_MAP, UTXO_MAP};
+        let view = self.store.finalized_state(self.genesis, self.rules)?;
+        let state = view.state();
+        Ok((
+            view.head().height(),
+            [
+                (UTXO_MAP, state.utxo().root()),
+                (BLOCK_STATUS_MAP, state.block_status_root()),
+                (KEY_REGISTRY_MAP, state.key_registry_root()),
+            ],
+        ))
+    }
+
+    /// Where the shallow part of the cache is kept between runs: beside the store in the standard
+    /// layout, nowhere for any other.
+    pub fn shallow_trie_file(&self) -> Option<PathBuf> {
+        if self.database_path.file_name()? != CHAIN_DATABASE_DIRECTORY {
+            return None;
+        }
+        Some(
+            self.database_path
+                .parent()?
+                .join("state-cache")
+                .join("shallow-nodes.bin"),
+        )
+    }
+
+    /// Keeps the cached upper levels of the finalized tries in `path`, for the next start.
+    pub fn save_shallow_trie(
+        &self,
+        path: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<tenrai_traidag_storage::SavedShallow> {
+        let (height, roots) = self.shallow_roots().map_err(std::io::Error::other)?;
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        self.store.save_shallow_trie(&roots, height, path, stop)
+    }
+
+    /// Puts the upper levels a run before kept in `path` back into the cache; none without a
+    /// file.
+    pub fn load_shallow_trie(
+        &self,
+        path: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<tenrai_traidag_storage::SavedShallow> {
+        let (height, roots) = self.shallow_roots().map_err(std::io::Error::other)?;
+        let configs = roots.map(|(config, _)| config);
+        match self.store.load_shallow_trie(&configs, height, path, stop) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            loaded => loaded,
+        }
+    }
+
     /// Warm the decoded cache for the current UTXO, block status and key tries.
     pub fn preload_shallow_trie(
         &self,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<tenrai_traidag_storage::ShallowPreload, ChainStoreError> {
-        use tenrai_traidag::patricia::maps::{BLOCK_STATUS_MAP, KEY_REGISTRY_MAP, UTXO_MAP};
-        let state = self
-            .store
-            .finalized_state(self.genesis, self.rules)?
-            .state();
-        let roots = [
-            (UTXO_MAP, state.utxo().root()),
-            (BLOCK_STATUS_MAP, state.block_status_root()),
-            (KEY_REGISTRY_MAP, state.key_registry_root()),
-        ];
+        let (_, roots) = self.shallow_roots()?;
         let newest = || {
             let state = self
                 .store

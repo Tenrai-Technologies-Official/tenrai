@@ -504,7 +504,7 @@ pub(in crate::chain) fn activate_history_store(
         // A restart may have happened after the selector was removed.
         for entry in fs::read_dir(slots_root(data_dir))? {
             let entry = entry?;
-            let id = slot_id_from_directory_name(&entry.file_name())
+            let id = slot_of_directory_entry(&entry.file_name())
                 .ok_or(SnapshotSlotError::SlotContents)?;
             require_no_validator_state(
                 data_dir,
@@ -660,8 +660,8 @@ pub(super) fn reclaim_inactive_slots(data_dir: &Path) -> Result<(), SnapshotSlot
     }
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
-        let id = slot_id_from_directory_name(&entry.file_name())
-            .ok_or(SnapshotSlotError::SlotContents)?;
+        let id =
+            slot_of_directory_entry(&entry.file_name()).ok_or(SnapshotSlotError::SlotContents)?;
         if Some(id) != active && Some(id) != recovery {
             remove_directory_tree(&entry.path())?;
         }

@@ -34,15 +34,65 @@ fn only_more_kept_free_heap_than_the_setting_is_trimmed() {
 }
 
 #[test]
-fn the_allocator_is_read_after_growth_or_after_a_long_while() {
+fn the_allocator_is_read_after_growth_past_the_peak_or_after_a_long_while() {
     let gib = 1 << 30;
     let minute = Duration::from_secs(60);
-    assert!(!time_to_look(5 * gib, 5 * gib, gib, minute));
-    assert!(!time_to_look(6 * gib, 5 * gib, gib, minute));
-    assert!(time_to_look(6 * gib + 1, 5 * gib, gib, minute));
+    let mut schedule = TrimSchedule::new(gib);
+    assert!(!schedule.due(5 * gib, minute));
+    assert!(!schedule.due(6 * gib, minute));
+    assert!(schedule.due(6 * gib + 1, minute));
+    schedule.looked(6 * gib + 1, None);
     // A shrinking RSS never counts as growth.
-    assert!(!time_to_look(4 * gib, 5 * gib, gib, minute));
-    assert!(time_to_look(5 * gib, 5 * gib, gib, LOOK_AT_LEAST_EVERY));
+    assert!(!schedule.due(4 * gib, minute));
+    assert!(schedule.due(4 * gib, LOOK_AT_LEAST_EVERY));
+}
+
+#[test]
+fn memory_a_trim_returned_counts_as_growth_only_past_the_peak_before_it() {
+    let gib = 1 << 30;
+    let minute = Duration::from_secs(60);
+    let mut schedule = TrimSchedule::new(gib);
+    assert!(!schedule.due(10 * gib, minute));
+    schedule.looked(10 * gib, Some(9 * gib));
+    assert!(!schedule.due(10 * gib, minute));
+    assert!(!schedule.due(11 * gib, minute));
+    assert!(schedule.due(11 * gib + 1, minute));
+}
+
+#[test]
+fn the_periodic_look_waits_longer_while_trimmed_memory_is_allocated_again() {
+    let gib = 1 << 30;
+    let minute = Duration::from_secs(60);
+    let mut schedule = TrimSchedule::new(gib);
+    let mut every = LOOK_AT_LEAST_EVERY;
+    assert!(!schedule.due(10 * gib, minute));
+    for _ in 0..6 {
+        assert!(schedule.due(10 * gib, every));
+        schedule.looked(10 * gib, Some(9 * gib));
+        // Less than three quarters of the returned memory is in use again.
+        assert!(!schedule.due(9 * gib + gib / 2, minute));
+        assert_eq!(schedule.look_every, every);
+        assert!(!schedule.due(10 * gib - gib / 4, minute));
+        every = (every * 2).min(LOOK_AT_MOST_EVERY);
+        assert_eq!(schedule.look_every, every);
+        assert!(!schedule.due(10 * gib, every - minute));
+    }
+    assert_eq!(schedule.look_every, LOOK_AT_MOST_EVERY);
+    // Growth past the peak brings the periodic look back to its shortest wait.
+    assert!(schedule.due(11 * gib + 1, minute));
+    assert_eq!(schedule.look_every, LOOK_AT_LEAST_EVERY);
+}
+
+#[test]
+fn a_trim_whose_memory_stays_returned_keeps_the_shortest_wait() {
+    let gib = 1 << 30;
+    let minute = Duration::from_secs(60);
+    let mut schedule = TrimSchedule::new(gib);
+    assert!(!schedule.due(12 * gib, minute));
+    schedule.looked(12 * gib, Some(8 * gib));
+    assert!(!schedule.due(8 * gib, minute));
+    assert!(schedule.due(8 * gib, LOOK_AT_LEAST_EVERY));
+    assert_eq!(schedule.look_every, LOOK_AT_LEAST_EVERY);
 }
 
 #[test]

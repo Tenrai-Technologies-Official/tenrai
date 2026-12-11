@@ -8,6 +8,9 @@ mod availability_history_retention;
 mod availability_proposal_safety;
 #[path = "validator/availability_signer_safety.rs"]
 mod availability_signer_safety;
+#[cfg(test)]
+#[path = "tests/blob_readahead.rs"]
+mod blob_readahead_tests;
 #[path = "retention/body_pruning.rs"]
 mod body_pruning;
 #[path = "bootstrap/continuation_model.rs"]
@@ -34,6 +37,7 @@ mod cut_summary;
 mod cut_summary_retention;
 mod earlier_nodes;
 mod export_checkpoint;
+pub use export_checkpoint::export_checkpoint_store_name;
 #[path = "snapshots/epoch.rs"]
 mod epoch_snapshot;
 #[path = "snapshots/epoch_resolver.rs"]
@@ -70,6 +74,8 @@ mod node_cache;
 pub use caches::{StoreCaches, StoreCachesError, configure_store_caches};
 mod shallow_preload;
 pub use shallow_preload::{NewestRoots, ShallowPreload};
+mod shallow_saved;
+pub use shallow_saved::SavedShallow;
 mod package_map_walk;
 #[path = "retention/pending_releases.rs"]
 mod pending_releases;

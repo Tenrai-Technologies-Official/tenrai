@@ -20,6 +20,11 @@ pub fn node_depth(bytes: &[u8]) -> Option<u16> {
     }
 }
 
+/// Whether `bytes` encode a node of a map with `config` whose content hash is `id`.
+pub fn node_matches(config: PatriciaConfig, id: Hash384, bytes: &[u8]) -> bool {
+    Node::decode(config, id, bytes).is_ok()
+}
+
 pub const fn max_node_bytes(config: PatriciaConfig) -> usize {
     let leaf = LEAF_FIXED_BYTES + config.max_value_bytes() as usize;
     let internal = if BRANCH_BYTES > EXTENSION_BYTES {

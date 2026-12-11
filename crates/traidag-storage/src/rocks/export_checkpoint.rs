@@ -5,6 +5,8 @@
 use super::{StoreError, TraiDagStore, schema};
 use rocksdb::{DB, checkpoint::Checkpoint};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use std::{fs, io, sync::Arc};
 
 const CHECKPOINT_INFIX: &str = ".export-";
@@ -85,6 +87,39 @@ impl TraiDagStore {
         }
         Ok(())
     }
+
+    /// Whether the store has a finished or partial checkpoint at `height`.
+    pub fn holds_export_checkpoint(&self, height: u64) -> bool {
+        let target = self.export_checkpoint_path(height);
+        fs::symlink_metadata(partial_path(&target)).is_ok() || fs::symlink_metadata(target).is_ok()
+    }
+
+    /// Marks the checkpoint partial before paced deletion. Returns `false` on shutdown or yield,
+    /// so the next call can finish cleanup.
+    pub fn release_export_checkpoint(
+        &self,
+        height: u64,
+        freed_per_second: u64,
+        yields: &AtomicBool,
+    ) -> Result<bool, StoreError> {
+        let target = self.export_checkpoint_path(height);
+        let partial = partial_path(&target);
+        let ends = || self.stopping.load(Ordering::Acquire) || yields.load(Ordering::Acquire);
+        if !remove_paced(&partial, freed_per_second, &ends)? {
+            return Ok(false);
+        }
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::rename(&target, &partial)?;
+        }
+        Ok(remove_paced(&partial, freed_per_second, &ends)?)
+    }
+}
+
+/// Extracts the store name from a finished or partial checkpoint name.
+pub fn export_checkpoint_store_name(name: &str) -> Option<&str> {
+    let (store, height) = name.split_once(CHECKPOINT_INFIX)?;
+    let height = height.strip_suffix(PARTIAL_SUFFIX).unwrap_or(height);
+    (height.len() == 20 && height.bytes().all(|byte| byte.is_ascii_digit())).then_some(store)
 }
 
 fn checkpoint_path(db: &Path, height: u64) -> PathBuf {
@@ -108,6 +143,63 @@ fn remove_tree(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Removes `path` one entry at a time, at most `freed_per_second` bytes of freed space a second;
+/// `false` if `ends` came first.
+fn remove_paced(path: &Path, freed_per_second: u64, ends: &dyn Fn() -> bool) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return fs::remove_file(path).map(|()| true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    let entries = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let started = Instant::now();
+    let mut freed = 0_u64;
+    for entry in entries {
+        if ends() {
+            return Ok(false);
+        }
+        freed = freed.saturating_add(freed_by_removing(&entry)?);
+        let due = Duration::from_secs_f64(freed as f64 / freed_per_second.max(1) as f64);
+        while let Some(wait) = due.checked_sub(started.elapsed()) {
+            if ends() {
+                return Ok(false);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(100)));
+        }
+    }
+    fs::remove_dir(path)?;
+    Ok(true)
+}
+
+/// Removes one entry of a checkpoint and returns the space that frees: a file the store still
+/// links frees none.
+fn freed_by_removing(path: &Path) -> io::Result<u64> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)?;
+        return Ok(0);
+    }
+    fs::remove_file(path)?;
+    Ok(if only_link(&metadata) {
+        metadata.len()
+    } else {
+        0
+    })
+}
+
+#[cfg(unix)]
+fn only_link(metadata: &fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(metadata) <= 1
+}
+
+#[cfg(not(unix))]
+fn only_link(_: &fs::Metadata) -> bool {
+    true
 }
 
 #[cfg(test)]

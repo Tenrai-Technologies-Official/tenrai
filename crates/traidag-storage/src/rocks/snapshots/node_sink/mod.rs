@@ -10,7 +10,10 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
@@ -57,6 +60,8 @@ const UNLIMITED_RUNS: i32 = 1 << 30;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RocksSnapshotStateNodeSinkLimits {
     maximum_batch_bytes: usize,
+    /// Flush and compaction writes a second at most; none for a node that restores itself.
+    write_bytes_per_second: Option<u64>,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -70,6 +75,8 @@ pub enum RocksSnapshotStateNodeSinkLimitsError {
 pub enum RocksSnapshotStateNodeSinkError {
     #[error("snapshot validation encountered a local state-node read failure")]
     LocalReadFailure,
+    #[error("the node is stopping, so the snapshot check ends")]
+    Stopped,
     #[error("snapshot node sink destination already exists")]
     DestinationExists,
     #[error("snapshot node sink destination has no parent directory")]
@@ -156,6 +163,8 @@ pub struct RocksSnapshotStateNodeSink {
     pending_walked: Mutex<PendingWalked>,
     pending_visits: Mutex<PendingVisits>,
     stats: Mutex<SinkStats>,
+    /// Set when the node stops; a check beside it then ends instead of holding the stop up.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl RocksSnapshotStateNodeSinkLimits {
@@ -167,11 +176,23 @@ impl RocksSnapshotStateNodeSinkLimits {
         }
         Ok(Self {
             maximum_batch_bytes,
+            write_bytes_per_second: None,
         })
     }
 
     pub const fn maximum_batch_bytes(self) -> usize {
         self.maximum_batch_bytes
+    }
+
+    /// Writes to the disk at most `bytes_per_second` in flushes and compactions, for a check that
+    /// runs beside a node's own writing.
+    pub const fn writing_at_most(mut self, bytes_per_second: u64) -> Self {
+        self.write_bytes_per_second = Some(bytes_per_second);
+        self
+    }
+
+    pub const fn write_bytes_per_second(self) -> Option<u64> {
+        self.write_bytes_per_second
     }
 }
 
@@ -203,7 +224,11 @@ impl RocksSnapshotStateNodeSink {
         let path = path.as_ref();
         require_new_destination(path)?;
         let native_path = super::database_path::existing(path)?;
-        let db = DB::open_cf_descriptors(&database_options(), native_path.as_ref(), descriptors())?;
+        let mut options = database_options();
+        if let Some(rate) = limits.write_bytes_per_second {
+            options.set_ratelimiter(i64::try_from(rate).unwrap_or(i64::MAX), 100_000, 10);
+        }
+        let db = DB::open_cf_descriptors(&options, native_path.as_ref(), descriptors())?;
         Ok(Self {
             path: path.to_path_buf(),
             read_failures: read_failures::ReadFailures::default(),
@@ -215,7 +240,24 @@ impl RocksSnapshotStateNodeSink {
             pending_walked: Mutex::new(PendingWalked::default()),
             pending_visits: Mutex::new(PendingVisits::default()),
             stats: Mutex::new(SinkStats::default()),
+            stop: None,
         })
+    }
+
+    /// Ends every later write and read with [`RocksSnapshotStateNodeSinkError::Stopped`] once
+    /// `stop` is set, as a node sets it when it stops: the runtime waits for its blocking work.
+    pub fn stopping_with(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    pub(super) fn going_on(&self) -> Result<(), RocksSnapshotStateNodeSinkError> {
+        match &self.stop {
+            Some(stop) if stop.load(Ordering::Acquire) => {
+                Err(RocksSnapshotStateNodeSinkError::Stopped)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn path(&self) -> &Path {

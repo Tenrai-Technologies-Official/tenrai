@@ -200,12 +200,17 @@ fn authorize_raw_work_counted(
         }
         checked.push(transaction);
     }
-    // Transactions checked here first; their paths load before the cut runs them.
+    // Transactions checked here first; their paths load before the cut runs them, as does the
+    // path of the status record the cut that registers this block writes.
+    let state = snapshot.evidence_state.state();
     snapshot.warm_ahead.request(
         &snapshot.chain,
-        snapshot.evidence_state.state(),
+        state,
         super::warm_paths::touched_by(checked),
     );
+    snapshot
+        .warm_ahead
+        .request_blocks(&snapshot.chain, state, vec![header.block_id()]);
     Ok(())
 }
 

@@ -18,8 +18,10 @@ pub(super) use transfers::{
 
 use crate::chain::bootstrap::ChainStore;
 use registry::{BootstrapPackageRegistryError, VerifiedBootstrapPackage, load_verified_packages};
-pub(crate) use registry::{PackageTrust, check_scratch};
-use std::path::Path;
+pub(crate) use registry::{
+    CheckLimits, PackageCheck, PackageTrust, check_scratch, check_waiting_package,
+};
+use std::path::{Path, PathBuf};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -30,7 +32,7 @@ use std::{
 };
 use tenrai_traidag::{
     CertifiedSnapshotBridgeError, CertifiedSnapshotBridgeLimits, FinalizedHead, GenesisDescriptor,
-    RuleSchedule, SnapshotSemanticLimits, TrustedFinalizedCheckpoint,
+    RuleSchedule, TrustedFinalizedCheckpoint,
 };
 use tenrai_traidag_storage::{
     BootstrapBundlePackage, BootstrapBundlePackageError, BootstrapBundlePackageLimits,
@@ -52,6 +54,8 @@ pub(crate) struct BootstrapPackageResponder {
     /// The local store: every bridge it holds is offered and served as it is asked for.
     stored_bridges: Option<ChainStore>,
     metadata_deferred: bool,
+    /// Packages from elsewhere that are not served before their check, newest first.
+    waiting: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -122,6 +126,7 @@ impl BootstrapPackageResponder {
             bridge_bytes: 0,
             stored_bridges: None,
             metadata_deferred: false,
+            waiting: Vec::new(),
         }
     }
 
@@ -186,57 +191,78 @@ impl BootstrapPackageResponder {
         genesis: GenesisDescriptor,
         checkpoint: TrustedFinalizedCheckpoint,
         package_limits: BootstrapBundlePackageLimits,
-        semantic_limits: SnapshotSemanticLimits,
+        semantic_limits: tenrai_traidag::SnapshotSemanticLimits,
     ) -> Result<Self, BootstrapPackageResponderError> {
-        Self::load_with_verified_snapshot_bridges(
-            root,
-            rules,
-            genesis,
-            PackageTrust {
-                heads: &[checkpoint],
-                committees: &[],
-            },
-            package_limits,
-            semantic_limits,
-            std::iter::empty(),
-            &[],
-        )
+        let root = root.as_ref();
+        let trust = PackageTrust {
+            heads: &[checkpoint],
+            committees: &[],
+        };
+        let load = || {
+            Self::load_with_verified_snapshot_bridges(
+                root,
+                rules,
+                genesis,
+                trust,
+                package_limits,
+                std::iter::empty(),
+                &[],
+            )
+        };
+        let loaded = load()?;
+        if loaded.waiting.is_empty() {
+            return Ok(loaded);
+        }
+        for path in &loaded.waiting {
+            check_waiting_package(
+                root,
+                path,
+                rules,
+                genesis,
+                trust,
+                CheckLimits {
+                    package: package_limits,
+                    semantic: semantic_limits,
+                },
+                &std::sync::Arc::default(),
+            )?;
+        }
+        load()
     }
 
-    /// Loads the packages in `root` whose heads `trust` names, each checked with its committees.
-    /// Bridges use the standard limits, which clients check them against.
-    #[allow(clippy::too_many_arguments)]
+    /// Loads the packages in `root` that this node wrote or checked for heads `trust` names; the
+    /// others wait for [`check_waiting_package`]. Bridges use the standard limits, which clients
+    /// check them against.
     pub(crate) fn load_with_verified_snapshot_bridges<I>(
         root: impl AsRef<Path>,
         rules: RuleSchedule,
         genesis: GenesisDescriptor,
         trust: PackageTrust<'_>,
         package_limits: BootstrapBundlePackageLimits,
-        semantic_limits: SnapshotSemanticLimits,
         bridges: I,
         protected_heights: &[u64],
     ) -> Result<Self, BootstrapPackageResponderError>
     where
         I: IntoIterator<Item = VerifiedStoredSnapshotBridge>,
     {
-        let (packages, metadata_deferred) = load_verified_packages(
+        let loaded = load_verified_packages(
             root,
             rules,
             genesis,
             trust,
             package_limits,
-            semantic_limits,
             protected_heights,
         )?;
         let mut responder = Self {
             network: None,
-            packages: Vec::with_capacity(packages.len()),
+            packages: Vec::with_capacity(loaded.verified.len()),
             bridges: Vec::new(),
             bridge_bytes: 0,
             stored_bridges: None,
-            metadata_deferred,
+            metadata_deferred: loaded.metadata_deferred,
+            waiting: loaded.waiting,
         };
-        for package in packages {
+        for package in loaded.verified {
             responder.insert_preverified_package(package, genesis)?;
         }
         for bridge in bridges {
@@ -258,7 +284,7 @@ impl BootstrapPackageResponder {
         genesis: GenesisDescriptor,
         checkpoint: TrustedFinalizedCheckpoint,
         package_limits: BootstrapBundlePackageLimits,
-        semantic_limits: SnapshotSemanticLimits,
+        semantic_limits: tenrai_traidag::SnapshotSemanticLimits,
     ) -> Result<(), BootstrapPackageResponderError> {
         let package = BootstrapBundlePackage::load(root, genesis, rules, package_limits)?;
         let verified = package.verify(checkpoint, &[], semantic_limits)?;
@@ -349,7 +375,6 @@ impl BootstrapPackageResponder {
     }
 
     /// Exact finalized targets advertised by this responder.
-    #[cfg(test)]
     pub(crate) fn targets(&self) -> impl Iterator<Item = FinalizedHead> + '_ {
         self.packages.iter().map(|package| package.target)
     }
@@ -370,6 +395,11 @@ impl BootstrapPackageResponder {
 
     pub(crate) const fn metadata_deferred(&self) -> bool {
         self.metadata_deferred
+    }
+
+    /// Packages from elsewhere that wait for their check, newest first.
+    pub(crate) fn waiting_packages(&self) -> &[PathBuf] {
+        &self.waiting
     }
 
     pub(crate) fn retaining_packages(

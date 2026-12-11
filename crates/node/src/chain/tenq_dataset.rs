@@ -5,6 +5,7 @@ use super::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,6 +16,8 @@ use tenrai_traidag::{
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
+
+mod saved;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -169,6 +172,17 @@ async fn refresh(
         .map(|live| live_misses_dataset(live, settings))
         .transpose()?;
     let live_short = live_short.unwrap_or(false);
+    // Skip persistence during replay.
+    let saved = match live {
+        Some(_) => None,
+        None => saved::directory(
+            engine
+                .read()
+                .map_err(|_| TenQDatasetServiceError::LockPoisoned)?
+                .chain()
+                .database_path(),
+        ),
+    };
     if live_short {
         let live_sets = live_datasets(live)?;
         let mut engine = engine
@@ -247,6 +261,13 @@ async fn refresh(
             // The live node keeps room for a fresh cache and dataset of its planned profiles.
             let reserve = live_build_reserve(live, settings)?;
             let holds_cache = cached.contains(&key);
+            if let Some(directory) = &saved
+                && fits(key, Some(key) == ahead, reserve, free)
+                && let Some(cache) = load_saved(directory.clone(), key).await?
+            {
+                built.push(cache);
+                continue;
+            }
             if let Some(cache) = build(
                 key,
                 settings,
@@ -258,6 +279,15 @@ async fn refresh(
             )
             .await?
             {
+                if let (Some(directory), Some(dataset)) = (&saved, cache.dataset()) {
+                    let kept = {
+                        let engine = engine
+                            .read()
+                            .map_err(|_| TenQDatasetServiceError::LockPoisoned)?;
+                        required_keys(&engine, settings)?
+                    };
+                    keep_for_restart(directory.clone(), key, dataset, kept);
+                }
                 built.push(cache);
             }
         }
@@ -367,11 +397,7 @@ async fn build(
     short: &mut Short,
 ) -> Result<Option<TenQCache>, TenQDatasetServiceError> {
     let bytes = key.profile().dataset_bytes();
-    // prepare below allocates a new light cache even when the pool already holds one.
-    let needed = bytes
-        .saturating_add(key.profile().cache_bytes())
-        .saturating_add(if ahead { TENQ_SPARE_MEMORY_BYTES } else { 0 })
-        .saturating_add(reserve);
+    let needed = needed_bytes(key, ahead, reserve);
     if let Some(free) = free().filter(|free| *free < needed) {
         let reason = format!(
             "it needs {} MiB of free memory, {} MiB are free",
@@ -422,6 +448,86 @@ async fn build(
             Ok((!holds_cache).then_some(cache))
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// A build allocates a fresh light cache alongside the dataset.
+fn needed_bytes(key: TenQCacheKey, ahead: bool, reserve: u64) -> u64 {
+    key.profile()
+        .dataset_bytes()
+        .saturating_add(key.profile().cache_bytes())
+        .saturating_add(if ahead { TENQ_SPARE_MEMORY_BYTES } else { 0 })
+        .saturating_add(reserve)
+}
+
+fn fits(key: TenQCacheKey, ahead: bool, reserve: u64, free: FreeMemory) -> bool {
+    free().is_none_or(|free| free >= needed_bytes(key, ahead, reserve))
+}
+
+/// Loads a saved dataset and checks samples against a fresh light cache.
+async fn load_saved(
+    directory: PathBuf,
+    key: TenQCacheKey,
+) -> Result<Option<TenQCache>, TenQDatasetServiceError> {
+    let started = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        tenrai_platform::step_back_this_thread();
+        let mut cache = TenQCache::prepare_for_epoch(key.chain_id(), key.profile(), key.epoch())?;
+        let Some(dataset) = saved::load(&directory, key, cache.dataset_words()?) else {
+            return Ok(None);
+        };
+        match cache.attach_dataset(dataset) {
+            Ok(()) => {
+                tracing::info!(
+                    "TenQ dataset for epoch {} loaded from {} after {} s",
+                    key.epoch(),
+                    directory.display(),
+                    started.elapsed().as_secs()
+                );
+                Ok(Some(cache))
+            }
+            Err(TenQError::DatasetMismatch) => {
+                tracing::warn!(
+                    "the TenQ dataset saved for epoch {} does not match its cache; building it",
+                    key.epoch()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|_| TenQDatasetServiceError::WorkerStopped)?
+    .map_err(TenQDatasetServiceError::from)
+}
+
+/// Saves the dataset on a low-priority thread.
+fn keep_for_restart(
+    directory: PathBuf,
+    key: TenQCacheKey,
+    dataset: Arc<Vec<u32>>,
+    kept: BTreeSet<TenQCacheKey>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("tenq-dataset-save".into())
+        .spawn(move || {
+            tenrai_platform::step_back_this_thread();
+            tenrai_platform::yield_disk_this_thread();
+            match saved::save(&directory, key, &dataset, &kept) {
+                Ok(()) => tracing::info!(
+                    "TenQ dataset for epoch {} saved in {} for restarts",
+                    key.epoch(),
+                    directory.display()
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "the TenQ dataset for epoch {} was not saved for restarts",
+                    key.epoch()
+                ),
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "no thread to save the TenQ dataset for restarts");
     }
 }
 

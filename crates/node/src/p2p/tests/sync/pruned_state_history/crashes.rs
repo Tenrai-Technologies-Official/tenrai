@@ -314,7 +314,7 @@ fn a_crash_at_any_step_of_a_restore_leaves_the_old_state_or_the_whole_new_one() 
     drop(node);
     let chain = open(&path, &fixture);
     let head = chain.finalized_head().unwrap();
-    let package = export_snapshot_package(&chain, head, &packages)
+    let package = export_snapshot_package(&chain, head, &packages, &|| false)
         .unwrap()
         .unwrap();
     drop(chain);
@@ -429,7 +429,7 @@ fn a_crash_while_a_held_state_is_replaced_leaves_it_or_the_whole_new_one() {
     drop(node);
     let chain = open(&path, &fixture);
     let head = chain.finalized_head().unwrap();
-    let package = export_snapshot_package(&chain, head, &packages)
+    let package = export_snapshot_package(&chain, head, &packages, &|| false)
         .unwrap()
         .unwrap();
     drop(chain);

@@ -167,7 +167,11 @@ pub fn gpu_apis() -> String {
         .args(["--list-devices", "--no-color"])
         .output()
         .unwrap();
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("GPU"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn kill(pid: u32) {

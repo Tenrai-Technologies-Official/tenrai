@@ -4,14 +4,17 @@ impl SnapshotStateNodeSink for RocksSnapshotStateNodeSink {
     type Error = RocksSnapshotStateNodeSinkError;
 
     fn insert_state_node(&mut self, id: Hash384, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.going_on()?;
         self.insert(id, bytes)
     }
 
     fn insert_walked_node(&mut self, id: Hash384, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.going_on()?;
         self.insert_walked(id, bytes)
     }
 
     fn insert_record_row(&mut self, index: u64, row: &[u8]) -> Result<(), Self::Error> {
+        self.going_on()?;
         self.insert_record(index, row)
     }
 
@@ -21,6 +24,7 @@ impl SnapshotStateNodeSink for RocksSnapshotStateNodeSink {
         key: Hash384,
         value: &[u8],
     ) -> Result<(), Self::Error> {
+        self.going_on()?;
         self.insert_anchor_row(index, key, value)
     }
 
@@ -30,6 +34,7 @@ impl SnapshotStateNodeSink for RocksSnapshotStateNodeSink {
         key: Hash384,
         row: &[u8],
     ) -> Result<(), Self::Error> {
+        self.going_on()?;
         self.insert_private_row(namespace, key, row)
     }
 
@@ -68,6 +73,7 @@ impl AnchorNodeStore for RocksSnapshotStateNodeSink {
         height: u64,
         update: &StateUpdate,
     ) -> Result<(), Self::WriteError> {
+        self.going_on()?;
         self.note_local_result(self.write_rebuilt(height, update))
     }
 }
@@ -93,6 +99,8 @@ impl RocksSnapshotStateNodeSink {
 
 impl NodeReader for RocksSnapshotStateNodeSink {
     fn read_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, MapError> {
+        self.going_on()
+            .map_err(|error| MapError::Reader(error.to_string()))?;
         self.note_local_result(self.read(id))
             .map_err(|error| MapError::Reader(error.to_string()))
     }
@@ -100,6 +108,8 @@ impl NodeReader for RocksSnapshotStateNodeSink {
 
 impl OrderedIndexNodeReader for RocksSnapshotStateNodeSink {
     fn read_ordered_index_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, OrderedIndexError> {
+        self.going_on()
+            .map_err(|error| OrderedIndexError::Reader(error.to_string()))?;
         self.note_local_result(self.read(id))
             .map_err(|error| OrderedIndexError::Reader(error.to_string()))
     }

@@ -29,6 +29,9 @@ use tenrai_traidag_storage::{
 #[path = "server_provider.rs"]
 mod provider;
 
+#[path = "server_waiting.rs"]
+mod waiting;
+
 struct Fixture {
     rules: RuleSchedule,
     genesis: GenesisState,

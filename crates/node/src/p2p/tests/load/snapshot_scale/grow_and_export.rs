@@ -319,7 +319,7 @@ pub(super) fn scale_export() {
     let chain = ChainStore::open(&path, &fixture.manifest).unwrap();
     let head = chain.finalized_head().unwrap();
     let packages = packages_dir(&dir);
-    let written = export_snapshot_package(&chain, head, &packages)
+    let written = export_snapshot_package(&chain, head, &packages, &|| false)
         .unwrap()
         .expect("the package of a new head");
     let export_seconds = started.elapsed().as_secs_f64();

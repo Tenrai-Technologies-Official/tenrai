@@ -259,6 +259,14 @@ pub(super) enum Work {
     LoadBootstrapResponder {
         root: PathBuf,
     },
+    CheckSnapshotPackage {
+        root: PathBuf,
+        path: PathBuf,
+    },
+    ReleaseExportCheckpoint {
+        height: u64,
+        yields: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 pub(super) enum WorkCompletion {
@@ -332,6 +340,15 @@ pub(super) enum WorkCompletion {
     },
     BootstrapResponderLoaded {
         result: std::io::Result<Arc<BootstrapPackageResponder>>,
+    },
+    SnapshotPackageChecked {
+        path: PathBuf,
+        result: std::io::Result<crate::p2p::bootstrap_server::PackageCheck>,
+    },
+    /// `true` once nothing of the checkpoint is left.
+    ExportCheckpointReleased {
+        height: u64,
+        result: std::io::Result<bool>,
     },
 }
 
@@ -606,13 +623,25 @@ pub(super) fn start_work<P>(
                     .chain_store()
                     .map_err(|error| error.to_string())
                     .and_then(|chain| {
-                        export_snapshot_package(&chain, head, &root)
-                            .map_err(|error| error.to_string())
+                        export_snapshot_package(&chain, head, &root, &|| {
+                            node.pauses_optional_background_work()
+                        })
+                        .map_err(|error| error.to_string())
                     }),
             },
             Work::LoadBootstrapResponder { root } => WorkCompletion::BootstrapResponderLoaded {
                 result: super::load_bootstrap_responder(&node, &root),
             },
+            Work::CheckSnapshotPackage { root, path } => WorkCompletion::SnapshotPackageChecked {
+                result: super::check_snapshot_package(&node, &root, &path),
+                path,
+            },
+            Work::ReleaseExportCheckpoint { height, yields } => {
+                WorkCompletion::ExportCheckpointReleased {
+                    height,
+                    result: super::release_export_checkpoint(&node, height, &yields),
+                }
+            }
         };
         if let WorkCompletion::Response { ready, .. } = &mut completion {
             *ready = Instant::now();

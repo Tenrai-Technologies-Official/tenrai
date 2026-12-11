@@ -347,7 +347,10 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
             }
             return Ok(id);
         }
-        if let Some(existing) = self.reader.read_ordered_index_node(id)? {
+        // A stored node has stored children, so a branch over a node staged here is new.
+        let over_staged = matches!(&node, Node::Branch(branch)
+            if self.nodes.contains_key(&branch.left) || self.nodes.contains_key(&branch.right));
+        if !over_staged && let Some(existing) = self.reader.read_ordered_index_node(id)? {
             if existing != bytes {
                 return Err(OrderedIndexError::NodeConflict);
             }

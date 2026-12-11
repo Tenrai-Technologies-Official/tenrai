@@ -1,6 +1,6 @@
 use super::*;
 use crate::chain::engine::tests::{
-    TEST_MINER_TAG, advance_with_receipt, directory, prepare_signer,
+    TEST_MINER_TAG, advance_with_receipt, directory, mine, prepare_signer,
 };
 use crate::chain::engine::warm_paths::{touched_by, warm_spent_outputs};
 use crate::chain::engine::{CutEngine, CutEngineError};
@@ -177,6 +177,13 @@ fn loading_ahead_leaves_the_store_free_for_a_template() {
     let requests = node.warm_ahead.requests();
     requests.wait_idle();
     let chain = node.chain().clone();
+    // The expiry job takes the install lock while it deletes what the cut made due.
+    assert!(
+        chain
+            .store()
+            .settle_state_expiry_for_measurement(std::time::Duration::from_secs(60))
+            .unwrap()
+    );
     let held = chain
         .store()
         .try_finalized_state(chain.genesis(), chain.rules());
@@ -193,5 +200,83 @@ fn loading_ahead_leaves_the_store_free_for_a_template() {
             "the load ahead takes no install lock"
         );
     }
+    requests.wait_idle();
+}
+
+/// Checks a block without transactions as the network hands it over; the pool does not take it.
+fn check_empty_block(node: &mut CutEngine) {
+    let anchor = node.work_anchor().unwrap();
+    let registration_height = anchor.finalized_height() + 1;
+    let rules = node
+        .chain()
+        .rules()
+        .at(registration_height)
+        .execution_rules();
+    let body = WorkBody::new(
+        ParentSet::new(Vec::new()).unwrap(),
+        Vec::new(),
+        rules.work_body(),
+    )
+    .unwrap();
+    for nonce in 0..4_096_u32 {
+        let mut nonce_bytes = [0_u8; 32];
+        nonce_bytes[..4].copy_from_slice(&nonce.to_be_bytes());
+        let header = WorkHeader::new(
+            rules.chain_id(),
+            anchor.work_ref(),
+            body.parents_root(),
+            body.payload_root(),
+            u32::try_from(body.encode().len()).unwrap(),
+            rules.work_mass().payload_mass(&body).unwrap(),
+            RewardLock::key_mldsa65([0x5b; 40]).unwrap(),
+            nonce_bytes,
+            tag_extranonce(TEST_MINER_TAG, [0x34; 32]).unwrap(),
+        )
+        .unwrap();
+        match node.verify_and_authorize_raw(registration_height, header, body.clone()) {
+            Ok(_) => return,
+            Err(CutEngineError::Pool(WorkPoolError::Registration(_))) => {}
+            Err(error) => panic!("the block was refused: {error}"),
+        }
+    }
+    panic!("no nonce met the development target within the probe budget");
+}
+
+#[test]
+fn a_cut_warm_up_asks_to_load_the_rewards_of_the_anchors_after_the_next_ahead() {
+    use crate::chain::engine::warm_paths::{LATER_ANCHORS, later_rewards};
+    let (mut node, _fixture) = funded_node("warm-ahead-later-rewards");
+    let registration_height = node.work_anchor().unwrap().finalized_height() + 1;
+    mine(&mut node, registration_height);
+    advance_with_receipt(&mut node);
+    let later = (0..400)
+        .find_map(|_| {
+            let chain = node.chain().clone();
+            let view = chain
+                .store()
+                .finalized_state(chain.genesis(), chain.rules())
+                .unwrap();
+            let later = later_rewards(chain.rules(), &view, &view.state_nodes(), LATER_ANCHORS);
+            if later.is_empty() {
+                advance_with_receipt(&mut node);
+                return None;
+            }
+            Some(later)
+        })
+        .expect("the registered block's anchor comes within the anchors after the next");
+
+    let requests = node.warm_ahead.requests();
+    let asked = requests.requested();
+    node.next_cut_paths().unwrap().warm();
+    assert_eq!(requests.requested() - asked, later.len());
+}
+
+#[test]
+fn a_block_asks_to_load_the_path_of_the_status_record_its_registration_writes() {
+    let (mut node, _fixture) = funded_node("warm-ahead-block-status");
+    let requests = node.warm_ahead.requests();
+    let asked = requests.requested_blocks();
+    check_empty_block(&mut node);
+    assert_eq!(requests.requested_blocks() - asked, 1);
     requests.wait_idle();
 }

@@ -309,7 +309,6 @@ pub(in crate::p2p) fn load_bootstrap_responder(
             committees: &committees,
         },
         crate::chain::snapshot_limits::bootstrap_package_limits().map_err(io_other)?,
-        crate::chain::snapshot_limits::snapshot_semantic_limits().map_err(io_other)?,
         served.into_newest_bridges(),
         &chain
             .store()
@@ -347,6 +346,103 @@ pub(in crate::p2p) fn load_bootstrap_responder(
         "the newest snapshot package this node serves"
     );
     Ok(Arc::new(responder))
+}
+
+/// Checks the waiting package `path` in full on a thread that yields the processor and the disk
+/// to the node's own work, and releases it for serving only once it is the state of its head.
+/// Space a checkpoint release frees a second: a disk that discards freed blocks at once keeps
+/// serving the node, and the checkpoint of a large store still goes within the hour.
+const CHECKPOINT_RELEASE_BYTES_PER_SECOND: u64 = 64 << 20;
+
+/// Lets go of the export checkpoint of `height` on a thread of its own at low priority; `true`
+/// once nothing of it is left.
+pub(in crate::p2p) fn release_export_checkpoint(
+    node: &NodeHost,
+    height: u64,
+    yields: &std::sync::atomic::AtomicBool,
+) -> io::Result<bool> {
+    let chain = node.chain_store().map_err(host_error)?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("checkpoint release".to_owned())
+            .spawn_scoped(scope, || {
+                tenrai_platform::step_back_this_thread();
+                tenrai_platform::yield_disk_this_thread();
+                chain.store().release_export_checkpoint(
+                    height,
+                    CHECKPOINT_RELEASE_BYTES_PER_SECOND,
+                    yields,
+                )
+            })?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .map_err(io_other)
+    })
+}
+
+pub(in crate::p2p) fn check_snapshot_package(
+    node: &NodeHost,
+    package_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> io::Result<crate::p2p::bootstrap_server::PackageCheck> {
+    use crate::p2p::bootstrap_server::{PackageCheck, check_waiting_package};
+    let chain = node.chain_store().map_err(host_error)?;
+    let Some(hub) = node.snapshot_bridges() else {
+        return Ok(PackageCheck::Later);
+    };
+    let served = load_served_snapshot_bridges(&chain, hub.genesis_anchor()).map_err(io_other)?;
+    let (heads, committees) = (served.targets(), served.committees().to_vec());
+    // The node's stop ends the check at its next write or read, as it ends an export.
+    let stop = chain.store().whole_state_walk_stop();
+    let package_limits =
+        crate::chain::snapshot_limits::bootstrap_package_limits().map_err(io_other)?;
+    let semantic_limits =
+        crate::chain::snapshot_limits::snapshot_semantic_limits().map_err(io_other)?;
+    let checked = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("package check".to_owned())
+            .spawn_scoped(scope, || {
+                tenrai_platform::step_back_this_thread();
+                tenrai_platform::yield_disk_this_thread();
+                check_waiting_package(
+                    package_dir,
+                    path,
+                    chain.rules(),
+                    chain.genesis(),
+                    PackageTrust {
+                        heads: &heads,
+                        committees: &committees,
+                    },
+                    crate::p2p::bootstrap_server::CheckLimits {
+                        package: package_limits,
+                        semantic: semantic_limits,
+                    },
+                    &stop,
+                )
+            })?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .map_err(io_other)
+    })?;
+    if let PackageCheck::Checked { height } = &checked {
+        // As after an export: the directory stays while its install is recorded.
+        let _packages = chain
+            .store()
+            .retention_package_lifecycle()
+            .map_err(io_other)?;
+        let package = tenrai_traidag_storage::BootstrapBundlePackage::open(
+            path,
+            chain.genesis(),
+            chain.rules(),
+            package_limits,
+        )
+        .map_err(io_other)?;
+        chain
+            .store()
+            .record_retention_package_install(*height, package.manifest_commitment())
+            .map_err(io_other)?;
+    }
+    Ok(checked)
 }
 
 pub(super) fn require_retained_snapshot_target(

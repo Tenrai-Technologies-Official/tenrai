@@ -48,8 +48,13 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 const LOOK_AT_LEAST_EVERY: Duration = Duration::from_secs(30 * 60);
 
+/// The longest wait for a periodic look, reached while each trim is soon allocated again.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+const LOOK_AT_MOST_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+static LOOK_EVERY_SECONDS: AtomicU64 = AtomicU64::new(0);
 static LAST_HEAP: Mutex<Option<(Instant, GlibcMemory)>> = Mutex::new(None);
 
 /// Trims so far and the time they took.
@@ -60,17 +65,61 @@ pub(crate) fn trims() -> (u64, Duration) {
     )
 }
 
+/// The current wait between periodic looks at the heap; `None` while nothing trims.
+pub(crate) fn look_interval() -> Option<Duration> {
+    match LOOK_EVERY_SECONDS.load(Ordering::Relaxed) {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn needs_trim(kept_free_bytes: u64, above: u64) -> bool {
     kept_free_bytes > above
 }
 
-/// Whether to read glibc's accounting now. It locks every arena while it walks their free
-/// chunks, which takes seconds on a large, fragmented heap, so it waits for the RSS to grow by
-/// the threshold or for the periodic look.
+/// glibc locks every arena during a heap walk. Back off while the node reuses trimmed memory.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn time_to_look(anonymous_rss: u64, baseline: u64, above: u64, since_look: Duration) -> bool {
-    anonymous_rss.saturating_sub(baseline) > above || since_look >= LOOK_AT_LEAST_EVERY
+struct TrimSchedule {
+    above: u64,
+    /// The largest anonymous RSS at a look.
+    peak: Option<u64>,
+    look_every: Duration,
+    /// The RSS before and after the last trim, until the node allocates most of it again.
+    trimmed: Option<(u64, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+impl TrimSchedule {
+    fn new(above: u64) -> Self {
+        Self {
+            above,
+            peak: None,
+            look_every: LOOK_AT_LEAST_EVERY,
+            trimmed: None,
+        }
+    }
+
+    fn due(&mut self, anonymous_rss: u64, since_look: Duration) -> bool {
+        let peak = *self.peak.get_or_insert(anonymous_rss);
+        if let Some((before, after)) = self.trimmed
+            && anonymous_rss >= before - (before - after) / 4
+        {
+            self.trimmed = None;
+            self.look_every = self.look_every.saturating_mul(2).min(LOOK_AT_MOST_EVERY);
+        }
+        if anonymous_rss.saturating_sub(peak) > self.above {
+            self.look_every = LOOK_AT_LEAST_EVERY;
+            return true;
+        }
+        since_look >= self.look_every
+    }
+
+    /// Records a look at the given RSS and, after a trim, the RSS the trim left.
+    fn looked(&mut self, anonymous_rss: u64, after_trim: Option<u64>) {
+        self.peak = Some(self.peak.unwrap_or(0).max(anonymous_rss));
+        self.trimmed = after_trim.map(|after| (anonymous_rss, after.min(anonymous_rss)));
+    }
 }
 
 /// Freed heap that still holds resident pages. glibc keeps counting a trimmed chunk as free, so its
@@ -134,27 +183,43 @@ pub(crate) fn start_trimming(above: Option<u64>) {
             .name("heap-trim".into())
             .spawn(move || {
                 let anonymous_rss = || sample().anonymous_rss_bytes;
-                let mut baseline = None;
+                let mut schedule = TrimSchedule::new(above);
                 let mut looked = Instant::now();
+                LOOK_EVERY_SECONDS.store(schedule.look_every.as_secs(), Ordering::Relaxed);
                 loop {
                     std::thread::sleep(CHECK_EVERY);
                     let Some(rss) = anonymous_rss() else {
                         return;
                     };
-                    let base = *baseline.get_or_insert(rss);
-                    if !time_to_look(rss, base, above, looked.elapsed()) {
+                    let waited = schedule.look_every;
+                    let due = schedule.due(rss, looked.elapsed());
+                    if schedule.look_every != waited {
+                        LOOK_EVERY_SECONDS.store(schedule.look_every.as_secs(), Ordering::Relaxed);
+                        tracing::debug!(
+                            minutes = schedule.look_every.as_secs() / 60,
+                            "periodic heap look interval changed"
+                        );
+                    }
+                    if !due {
                         continue;
                     }
                     looked = Instant::now();
                     let Some(heap) = glibc::sample() else {
                         return;
                     };
+                    let look_took = looked.elapsed();
                     *LAST_HEAP.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some((looked, heap));
                     // Anonymous RSS also includes memory outside the allocator.
                     let kept = resident_free(rss, heap.allocated_bytes).min(heap.arena_free_bytes);
                     if !needs_trim(kept, above) {
-                        baseline = Some(rss);
+                        schedule.looked(rss, None);
+                        tracing::debug!(
+                            kept,
+                            rss,
+                            look_millis = look_took.as_millis(),
+                            "the heap keeps too little to trim"
+                        );
                         continue;
                     }
                     let began = Instant::now();
@@ -168,11 +233,12 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                         Ordering::Relaxed,
                     );
                     let rss_after = anonymous_rss().unwrap_or(rss);
-                    baseline = Some(rss_after);
+                    schedule.looked(rss, Some(rss_after));
                     tracing::debug!(
                         kept,
                         rss_before = rss,
                         rss_after,
+                        look_millis = look_took.as_millis(),
                         millis = took.as_millis(),
                         "free heap given back to the system"
                     );
