@@ -155,9 +155,11 @@ impl MlDsa65PublicKey {
         let verification_key = ml_dsa_65::MLDSA65VerificationKey::new(self.0);
         let signature = ml_dsa_65::MLDSA65Signature::new(signature.0);
 
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let started = std::time::Instant::now();
         let verified = ml_dsa_65::portable::verify(&verification_key, message, context, &signature);
         VERIFIED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         VERIFIED_NANOS.fetch_add(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
