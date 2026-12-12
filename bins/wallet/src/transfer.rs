@@ -38,6 +38,8 @@ use tenrai_wallet::{
 use tenrai_wire::TxOutput;
 
 const MAX_RECIPIENT_CHARS: usize = 320;
+/// Runs of at least this many transactions log how long planning, proving, signing and sending took.
+pub(crate) const TIMED_STEPS: usize = 8;
 const MAX_RECIPIENT_SPEC_CHARS: usize = MAX_RECIPIENT_CHARS + 50 + MAX_TRANSPARENT_PAYLOAD_BYTES;
 
 #[derive(Clone)]

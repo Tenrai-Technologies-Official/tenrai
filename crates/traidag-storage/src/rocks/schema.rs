@@ -264,8 +264,8 @@ pub(super) fn options(create: bool, path: &Path) -> Options {
     options
 }
 
-/// Reuse WAL files after reopening to reduce allocation and metadata writes.
-pub(super) const REUSED_LOG_FILES: usize = 2;
+/// Reuse WAL files to reduce filesystem metadata writes.
+pub(super) const REUSED_LOG_FILES: usize = 8;
 
 // Off unless TENRAI_ROCKS_UNBUFFERED_BACKGROUND asks for it, and only where the file system takes
 // such writes.
@@ -316,6 +316,8 @@ const BACKGROUND_WRITE_BYTES_PER_SECOND: i64 = 256 * 1024 * 1024;
 /// Column families written with every cut keep a third memtable, so one still being flushed does
 /// not stop the next writes.
 const BUSY_WRITE_BUFFERS: i32 = 3;
+/// Keep short-lived state nodes in level 0 longer so pruning can reclaim them there.
+const STATE_NODE_WRITE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const BACKGROUND_JOBS: i32 = 4;
 /// Most column families take a few entries per cut, so a compaction merges tiny files into a large
 /// one; waiting for more of them rewrites the large one half as often.
@@ -406,6 +408,7 @@ fn busy_column_options() -> Options {
 /// lookups because decoded nodes already have a dedicated cache.
 fn state_node_options() -> Options {
     let mut options = busy_column_options();
+    options.set_write_buffer_size(STATE_NODE_WRITE_BUFFER_BYTES);
     options.set_enable_blob_files(true);
     options.set_min_blob_size(64);
     options.set_blob_compression_type(DBCompressionType::None);

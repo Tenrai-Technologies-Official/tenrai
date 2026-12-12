@@ -1,11 +1,18 @@
-use super::{Account, AccountError, Holding};
+use super::{Account, AccountError, Holding, RoomWait};
 use crate::{
     Coin, Service,
     address_outputs::{self, AddressOutputsError},
 };
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tenrai_client_api::{AddressChange, MAX_ADDRESS_BATCH, OutPointDto, UtxoRecord};
 use tenrai_wire::OutPoint;
+
+/// A refresh this long logs how its time split.
+const SLOW_REFRESH: Duration = Duration::from_secs(1);
 
 /// Only a guard: callers take the spent outputs after every refresh.
 const MAX_SPENT_SEEN: usize = 65_536;
@@ -38,8 +45,22 @@ impl Account {
 
     /// Brings every address up to the index; only what cannot catch up is read again.
     pub async fn refresh(&mut self, service: &Service) -> Result<(), AccountError> {
+        if self.room.waiting() {
+            return Err(AccountError::InventoryDisk);
+        }
         let addresses = self.addresses();
-        self.reload(service, &addresses).await
+        let refreshed = self.reload(service, &addresses).await;
+        match &refreshed {
+            Ok(()) => self.room = RoomWait::default(),
+            Err(error) if error.out_of_room() => self.room.failed(),
+            Err(_) => {}
+        }
+        refreshed
+    }
+
+    /// True while a cache that ran out of room waits before its next write.
+    pub fn waiting_for_room(&self) -> bool {
+        self.room.waiting()
     }
 
     /// Applies what changed since each address was read; one never read or off the index balance is read again.
@@ -49,6 +70,9 @@ impl Account {
         service: &Service,
         addresses: &[String],
     ) -> Result<(), AccountError> {
+        let started = Instant::now();
+        let mut fetching = Duration::ZERO;
+        let mut changed = 0_usize;
         self.begin_cache_update().await?;
         self.resume_reads(service, addresses).await?;
         let mut again = BTreeSet::new();
@@ -64,13 +88,19 @@ impl Account {
             }
         }
         for group in current.chunks(MAX_ADDRESS_BATCH) {
+            if crate::stop::stopping() {
+                return Err(AddressOutputsError::Stopped.into());
+            }
             let after = group
                 .iter()
                 .filter_map(|address| self.synced.get(address))
                 .min()
                 .copied()
                 .unwrap_or_default();
+            let asked = Instant::now();
             let answer = service.changes(group, after).await?;
+            fetching += asked.elapsed();
+            changed += answer.changes.len();
             let expected = group.iter().map(String::as_str).collect::<BTreeSet<_>>();
             let mut seen = BTreeSet::new();
             // A paused or slower index is no wrong answer; say so instead of blaming the network.
@@ -90,6 +120,10 @@ impl Account {
                 return Err(AccountError::UtxoNetwork);
             }
             for change in &answer.changes {
+                // A stop between changes leaves the open chunk to go back to its last commit.
+                if crate::stop::stopping() {
+                    return Err(AddressOutputsError::Stopped.into());
+                }
                 if !expected.contains(change.address.as_str())
                     || change.finalized_height <= after
                     || change.finalized_height > answer.indexed_height
@@ -102,7 +136,7 @@ impl Account {
                 {
                     return Err(AccountError::UtxoNetwork);
                 }
-                if !again.contains(&change.address) && !self.apply(change) {
+                if !again.contains(&change.address) && !self.apply(change)? {
                     tracing::warn!(
                         "{}: the changes up to height {} do not match the index; reading it again",
                         change.address,
@@ -136,8 +170,19 @@ impl Account {
             self.cache_tick().await?;
         }
         if again.is_empty() {
+            let applied = started.elapsed();
             self.finish_snapshot(service).await?;
+            let checked = started.elapsed();
             self.finish_cache_update().await?;
+            if started.elapsed() >= SLOW_REFRESH {
+                tracing::info!(
+                    "{changed} address changes: read in {} ms, applied in {} ms, snapshot checked in {} ms, cache sealed in {} ms",
+                    fetching.as_millis(),
+                    applied.saturating_sub(fetching).as_millis(),
+                    checked.saturating_sub(applied).as_millis(),
+                    started.elapsed().saturating_sub(checked).as_millis()
+                );
+            }
             self.ready = true;
             return Ok(());
         }
@@ -187,26 +232,27 @@ impl Account {
     }
 
     /// False when the change leaves the address with another balance than the index reports.
-    pub(super) fn apply(&mut self, change: &AddressChange) -> bool {
+    /// A cache that cannot store the change fails the update; reading the address again would not help.
+    pub(super) fn apply(&mut self, change: &AddressChange) -> Result<bool, AccountError> {
         let Some(&at) = self.synced.get(&change.address) else {
-            return true;
+            return Ok(true);
         };
         if change.finalized_height <= at {
-            return true;
+            return Ok(true);
         }
         for record in &change.received {
-            if self.hold(&change.address, record).is_err() {
-                return false;
+            if let Err(error) = self.hold(&change.address, record) {
+                return unstored(error);
             }
         }
         for outpoint in &change.spent {
-            if self.release(&change.address, outpoint).is_err() {
-                return false;
+            if let Err(error) = self.release(&change.address, outpoint) {
+                return unstored(error);
             }
         }
         self.synced
             .insert(change.address.clone(), change.finalized_height);
-        self.address_total(&change.address) == (change.balance.atoms(), change.utxos)
+        Ok(self.address_total(&change.address) == (change.balance.atoms(), change.utxos))
     }
 
     async fn catch_up(
@@ -445,21 +491,38 @@ fn outpoint(outpoint: &OutPointDto) -> OutPoint {
     }
 }
 
+fn unstored(error: AccountError) -> Result<bool, AccountError> {
+    match error {
+        AccountError::Inventory(_)
+        | AccountError::InventoryIo(_)
+        | AccountError::InventoryCodec(_)
+        | AccountError::InventoryDisk
+        | AccountError::InventoryIncomplete
+        | AccountError::InventoryCapacity(_)
+        | AccountError::InventoryBudget
+        | AccountError::InventoryMemory => Err(error),
+        _ => Ok(false),
+    }
+}
+
+fn cache_error(error: AccountError) -> AddressOutputsError {
+    if error.out_of_room() {
+        AddressOutputsError::CacheFull(error.to_string())
+    } else {
+        AddressOutputsError::Cache(error.to_string())
+    }
+}
+
 pub(in crate::account) struct AddressSink<'a> {
     pub(in crate::account) account: &'a mut Account,
     pub(in crate::account) address: &'a str,
 }
 impl address_outputs::OutputSink for AddressSink<'_> {
     fn reset(&mut self) -> Result<(), AddressOutputsError> {
-        self.account.synced.remove(self.address);
-        self.account
-            .holdings
-            .remove_address(self.address)
-            .map_err(|error| AddressOutputsError::Cache(error.to_string()))?;
-        self.account
-            .totals
-            .insert(self.address.to_owned(), (0, 0))
-            .map_err(|error| AddressOutputsError::Cache(error.to_string()))
+        // One statement over every row of an address has no journal bound; `reset_walk` pages it.
+        Err(AddressOutputsError::Cache(
+            "an address walk restarts only through its paged reset".into(),
+        ))
     }
     fn progress(&self) -> Option<address_outputs::ReadProgress> {
         self.account.read_progress(self.address)
@@ -468,7 +531,7 @@ impl address_outputs::OutputSink for AddressSink<'_> {
         self.account
             .reset_address(self.address)
             .await
-            .map_err(|e| AddressOutputsError::Cache(e.to_string()))
+            .map_err(cache_error)
     }
     async fn checkpoint(
         &mut self,
@@ -478,7 +541,7 @@ impl address_outputs::OutputSink for AddressSink<'_> {
         self.account
             .save_progress(self.address, phase, head)
             .await
-            .map_err(|e| AddressOutputsError::Cache(e.to_string()))
+            .map_err(cache_error)
     }
     async fn maintain(
         &mut self,
@@ -489,17 +552,15 @@ impl address_outputs::OutputSink for AddressSink<'_> {
         self.account
             .maintain_snapshot(source, target, budget)
             .await
-            .map_err(|error| AddressOutputsError::Cache(error.to_string()))
+            .map_err(cache_error)
     }
     fn put(&mut self, row: &UtxoRecord) -> Result<(), AddressOutputsError> {
-        self.account
-            .hold(self.address, row)
-            .map_err(|error| AddressOutputsError::Cache(error.to_string()))
+        self.account.hold(self.address, row).map_err(cache_error)
     }
     fn remove(&mut self, point: &OutPointDto) -> Result<(), AddressOutputsError> {
         self.account
             .release(self.address, point)
-            .map_err(|error| AddressOutputsError::Cache(error.to_string()))
+            .map_err(cache_error)
     }
 }
 

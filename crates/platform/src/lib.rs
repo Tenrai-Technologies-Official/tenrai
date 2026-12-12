@@ -110,6 +110,27 @@ pub fn available_disk_bytes(_: &Path) -> io::Result<u64> {
     ))
 }
 
+/// Returns the size of the path's volume.
+#[cfg(unix)]
+pub fn total_disk_bytes(path: &Path) -> io::Result<u64> {
+    unix_disk_space::total_disk_bytes(path)
+}
+
+/// Returns the size of the path's volume.
+#[cfg(windows)]
+pub fn total_disk_bytes(path: &Path) -> io::Result<u64> {
+    windows_disk_space::total_disk_bytes(path)
+}
+
+/// Returns the size of the path's volume.
+#[cfg(not(any(unix, windows)))]
+pub fn total_disk_bytes(_: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "volume size queries are not implemented for this platform",
+    ))
+}
+
 /// Returns the bytes of memory available without swapping, within the cgroup limits on Linux.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn available_memory_bytes() -> io::Result<u64> {

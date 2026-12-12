@@ -33,7 +33,9 @@ pub(crate) fn wal_lengths(path: &Path) -> BTreeMap<String, u64> {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         if name.ends_with(".log") {
-            lengths.insert(name, entry.metadata().unwrap().len());
+            // Windows directory entries can report stale sizes for open logs.
+            let file = std::fs::File::open(entry.path()).unwrap();
+            lengths.insert(name, file.metadata().unwrap().len());
         }
     }
     lengths

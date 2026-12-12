@@ -205,3 +205,362 @@ async fn equal_value_and_count_do_not_hide_a_changed_outpoint_or_row_order() {
     assert_ne!(before.digest, after.digest);
     assert_eq!(inventory.verify_hash_rows(|_| Ok(())).await.unwrap(), after);
 }
+
+/// Polls `future` at most `times` times, then drops it the way a stop does.
+async fn polled<F: std::future::Future>(future: F, times: usize) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    for _ in 0..times {
+        let step =
+            std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context)))
+                .await;
+        if let std::task::Poll::Ready(output) = step {
+            return Some(output);
+        }
+    }
+    None
+}
+
+/// A sealed cache of `count` rows in the row-content layout of earlier releases.
+async fn row_content(base: &Base, count: u32) -> Inventory {
+    checkpoint::ROW_CONTENT_FOR_TEST.with(|old| old.set(true));
+    let inventory = seeded(base, count).await;
+    checkpoint::ROW_CONTENT_FOR_TEST.with(|old| old.set(false));
+    assert_eq!(version(&inventory), ROW_CONTENT);
+    inventory
+}
+
+fn version(inventory: &Inventory) -> i64 {
+    inventory
+        .lock()
+        .unwrap()
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn present(inventory: &Inventory, kind: &str, name: &str) -> bool {
+    inventory
+        .lock()
+        .unwrap()
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type=?1 AND name=?2",
+            [kind, name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+/// The bucket and point of every row in `coin_rows`, or of every row of the store up to `through`.
+fn keys(inventory: &Inventory, table: bool, through: (u16, [u8; 52])) -> Vec<(u16, Vec<u8>)> {
+    let state = inventory.lock().unwrap();
+    let pair = |row: &rusqlite::Row<'_>| Ok((row.get::<_, u16>(0)?, row.get::<_, Vec<u8>>(1)?));
+    if table {
+        let mut query = state
+            .connection
+            .prepare("SELECT prefix,point FROM coin_rows ORDER BY prefix,point")
+            .unwrap();
+        let rows = query.query_map([], pair).unwrap();
+        rows.map(Result::unwrap).collect()
+    } else {
+        let mut query = state
+            .connection
+            .prepare("SELECT bucket,point FROM holdings WHERE (bucket,point)<=(?1,?2) ORDER BY bucket,point")
+            .unwrap();
+        let rows = query
+            .query_map(params![through.0, through.1.as_slice()], pair)
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+}
+
+/// The point of the first row a query names.
+fn first_point(inventory: &Inventory, sql: &str) -> OutPoint {
+    let state = inventory.lock().unwrap();
+    let bytes: Vec<u8> = state
+        .connection
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap();
+    codec::point(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a_row_hash_cache_notices_every_difference_between_its_rows_and_its_row_hash_table() {
+    for mutation in 0..6 {
+        let base = Base::new();
+        let inventory = seeded(&base, 1024).await;
+        assert_eq!(version(&inventory), ROW_HASHES);
+        assert!(!present(&inventory, "index", "holdings_bucket"));
+        inventory.verify_hash_rows(|_| Ok(())).await.unwrap();
+        {
+            let state = inventory.lock().unwrap();
+            let first = "(SELECT point FROM coin_rows LIMIT 1)";
+            match mutation {
+                0 => {
+                    state
+                        .connection
+                        .execute(
+                            &format!("UPDATE coin_rows SET hash=zeroblob(48) WHERE point={first}"),
+                            [],
+                        )
+                        .unwrap();
+                }
+                1 => {
+                    state
+                        .connection
+                        .execute(
+                            &format!("UPDATE coin_rows SET amount=?1 WHERE point={first}"),
+                            [999u128.to_be_bytes().as_slice()],
+                        )
+                        .unwrap();
+                }
+                2 => {
+                    state
+                        .connection
+                        .execute(&format!("DELETE FROM coin_rows WHERE point={first}"), [])
+                        .unwrap();
+                }
+                3 => {
+                    let extra = row(70_000, 100);
+                    let prefix = bucket_for(&state, extra.coin.outpoint).unwrap();
+                    put_row(&state.connection, prefix, &extra).unwrap();
+                }
+                4 => {
+                    state
+                        .connection
+                        .execute(
+                            &format!(
+                                "UPDATE coin_rows SET prefix=(prefix+1)%65536 WHERE point={first}"
+                            ),
+                            [],
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    state.connection.execute("UPDATE holdings SET address='someone-else' WHERE point=(SELECT point FROM holdings LIMIT 1)",[]).unwrap();
+                }
+            }
+        }
+        assert!(
+            inventory.verify_hash_rows(|_| Ok(())).await.is_err(),
+            "mutation{mutation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_row_content_cache_copies_its_row_hashes_in_steps_that_resume_and_keep_changed_rows() {
+    let base = Base::new();
+    let old = row_content(&base, 2_000).await;
+    let sealed = old.verify_hash_rows(|_| Ok(())).await.unwrap();
+    drop(old);
+    ROW_HASH_CHUNK_FOR_TEST.with(|chunk| chunk.set(300));
+    let inventory = base.inventory();
+    inventory.verify_hash_rows(|_| Ok(())).await.unwrap();
+    assert!(
+        polled(inventory.build_row_hashes(), 2).await.is_none(),
+        "a stop came after two steps"
+    );
+    let through = match inventory.lock().unwrap().rows {
+        RowHashes::Through(Some(through)) => through,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(keys(&inventory, true, through).len(), 600);
+    // An update in the old layout changes rows on both sides of the copied range.
+    inventory.begin_checkpoint().unwrap();
+    let below = first_point(
+        &inventory,
+        "SELECT point FROM coin_rows ORDER BY prefix,point LIMIT 1",
+    );
+    let above = {
+        let state = inventory.lock().unwrap();
+        let bytes: Vec<u8> = state
+            .connection
+            .query_row(
+                "SELECT point FROM holdings WHERE (bucket,point)>(?1,?2) ORDER BY bucket,point LIMIT 1",
+                params![through.0, through.1.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        codec::point(&bytes).unwrap()
+    };
+    inventory.remove(below).unwrap();
+    inventory.remove(above).unwrap();
+    for number in 5_000..5_100 {
+        inventory.insert(&row(number, 300)).unwrap();
+    }
+    let changed = inventory.flush_hash_index().await.unwrap().0;
+    inventory
+        .commit_checkpoint(b"changed while copying")
+        .unwrap();
+    assert_eq!(changed.count, 2_098);
+    assert_eq!(
+        keys(&inventory, true, through),
+        keys(&inventory, false, through),
+        "the table holds exactly the rows up to where the copy ended"
+    );
+    drop(inventory);
+    let inventory = base.inventory();
+    assert_eq!(
+        inventory.verify_hash_rows(|_| Ok(())).await.unwrap(),
+        changed
+    );
+    assert!(inventory.build_row_hashes().await.unwrap());
+    assert_eq!(inventory.check_row_hashes().await.unwrap(), Some(true));
+    assert_eq!(
+        version(&inventory),
+        ROW_CONTENT,
+        "nothing switched before an update"
+    );
+    assert_eq!(inventory.root_commitment().unwrap(), changed);
+    inventory.begin_checkpoint().unwrap();
+    assert!(matches!(
+        inventory.activate_row_hashes().unwrap(),
+        Switch::Switched
+    ));
+    inventory.remove(row(5_000, 300).coin.outpoint).unwrap();
+    let (switched, _) = inventory.flush_hash_index().await.unwrap();
+    inventory.commit_checkpoint(b"switched").unwrap();
+    assert_eq!(
+        (switched.count, switched.atoms),
+        (changed.count - 1, changed.atoms - 300)
+    );
+    assert_ne!(sealed.digest, switched.digest);
+    assert_eq!(version(&inventory), ROW_HASHES);
+    assert!(!present(&inventory, "index", "holdings_bucket"));
+    drop(inventory);
+    let reopened = base.inventory();
+    assert_eq!(
+        reopened.verify_hash_rows(|_| Ok(())).await.unwrap(),
+        switched
+    );
+    assert!(!reopened.build_row_hashes().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_row_hash_table_that_differs_from_the_rows_is_dropped_and_built_again() {
+    for mutation in 0..4 {
+        let base = Base::new();
+        drop(row_content(&base, 1_000).await);
+        let inventory = base.inventory();
+        let sealed = inventory.verify_hash_rows(|_| Ok(())).await.unwrap();
+        assert!(inventory.build_row_hashes().await.unwrap());
+        {
+            let state = inventory.lock().unwrap();
+            let first = "(SELECT point FROM coin_rows LIMIT 1)";
+            match mutation {
+                0 => {
+                    state
+                        .connection
+                        .execute(
+                            &format!("UPDATE coin_rows SET hash=zeroblob(48) WHERE point={first}"),
+                            [],
+                        )
+                        .unwrap();
+                }
+                1 => {
+                    state
+                        .connection
+                        .execute(
+                            &format!("UPDATE coin_rows SET amount=?1 WHERE point={first}"),
+                            [7u128.to_be_bytes().as_slice()],
+                        )
+                        .unwrap();
+                }
+                2 => {
+                    state
+                        .connection
+                        .execute(&format!("DELETE FROM coin_rows WHERE point={first}"), [])
+                        .unwrap();
+                }
+                _ => {
+                    let extra = row(70_000, 100);
+                    let prefix = bucket_for(&state, extra.coin.outpoint).unwrap();
+                    put_row(&state.connection, prefix, &extra).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            inventory.check_row_hashes().await.unwrap(),
+            Some(false),
+            "mutation{mutation}"
+        );
+        assert!(!present(&inventory, "table", "coin_rows"));
+        inventory.begin_checkpoint().unwrap();
+        assert!(matches!(
+            inventory.activate_row_hashes().unwrap(),
+            Switch::Nothing
+        ));
+        inventory.commit_checkpoint(b"kept").unwrap();
+        drop(inventory);
+        let inventory = base.inventory();
+        assert_eq!(
+            inventory.verify_hash_rows(|_| Ok(())).await.unwrap(),
+            sealed
+        );
+        assert!(inventory.build_row_hashes().await.unwrap());
+        assert_eq!(inventory.check_row_hashes().await.unwrap(), Some(true));
+    }
+}
+
+#[tokio::test]
+async fn a_switch_counts_only_once_its_update_commits_and_is_ready_again_after_a_rollback() {
+    let base = Base::new();
+    drop(row_content(&base, 1_000).await);
+    let inventory = base.inventory();
+    let sealed = inventory.verify_hash_rows(|_| Ok(())).await.unwrap();
+    assert!(inventory.build_row_hashes().await.unwrap());
+    assert_eq!(inventory.check_row_hashes().await.unwrap(), Some(true));
+    inventory.begin_checkpoint().unwrap();
+    assert!(matches!(
+        inventory.activate_row_hashes().unwrap(),
+        Switch::Switched
+    ));
+    assert_eq!(version(&inventory), ROW_HASHES);
+    // The update ends without its seal: the next one finds the old layout and switches again.
+    assert!(inventory.begin_checkpoint().unwrap());
+    assert_eq!(version(&inventory), ROW_CONTENT);
+    assert!(present(&inventory, "index", "holdings_bucket"));
+    assert_eq!(inventory.root_commitment().unwrap(), sealed);
+    assert!(matches!(
+        inventory.activate_row_hashes().unwrap(),
+        Switch::Switched
+    ));
+    inventory.insert(&row(9_000, 50)).unwrap();
+    let (switched, _) = inventory.flush_hash_index().await.unwrap();
+    inventory.commit_checkpoint(b"switched").unwrap();
+    drop(inventory);
+    // A cache that never committed its switch still opens in the old layout.
+    let reopened = base.inventory();
+    assert_eq!(
+        reopened.verify_hash_rows(|_| Ok(())).await.unwrap(),
+        switched
+    );
+    assert_eq!(version(&reopened), ROW_HASHES);
+}
+
+#[tokio::test]
+async fn a_switch_that_fails_is_undone_and_the_update_goes_on_with_the_old_commitments() {
+    let base = Base::new();
+    drop(row_content(&base, 1_000).await);
+    let inventory = base.inventory();
+    let sealed = inventory.verify_hash_rows(|_| Ok(())).await.unwrap();
+    assert!(inventory.build_row_hashes().await.unwrap());
+    assert_eq!(inventory.check_row_hashes().await.unwrap(), Some(true));
+    inventory.begin_checkpoint().unwrap();
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(true));
+    let kept = inventory.activate_row_hashes();
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(false));
+    assert!(matches!(kept.unwrap(), Switch::Kept(_)));
+    assert_eq!(version(&inventory), ROW_CONTENT);
+    assert!(present(&inventory, "index", "holdings_bucket"));
+    assert_eq!(inventory.root_commitment().unwrap(), sealed);
+    inventory.insert(&row(9_000, 50)).unwrap();
+    let (kept, _) = inventory.flush_hash_index().await.unwrap();
+    inventory.commit_checkpoint(b"kept").unwrap();
+    drop(inventory);
+    let reopened = base.inventory();
+    assert_eq!(reopened.verify_hash_rows(|_| Ok(())).await.unwrap(), kept);
+    assert_eq!(version(&reopened), ROW_CONTENT);
+}

@@ -30,7 +30,9 @@ fn newly_created_private_file_validates() {
 #[cfg(any(unix, windows))]
 #[test]
 fn free_space_is_queryable_for_the_temp_directory() {
-    let _ = available_disk_bytes(&std::env::temp_dir()).unwrap();
+    let free = available_disk_bytes(&std::env::temp_dir()).unwrap();
+    let total = total_disk_bytes(&std::env::temp_dir()).unwrap();
+    assert!(total > 0 && free <= total, "free={free} total={total}");
 }
 
 #[cfg(any(

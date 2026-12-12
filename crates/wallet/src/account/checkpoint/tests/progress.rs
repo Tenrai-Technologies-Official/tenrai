@@ -2,7 +2,7 @@
 use super::*;
 use crate::account::coins::AddressSink;
 use crate::address_outputs::{
-    BaseProgress, EventPosition, OutputSource, ReadProgress, TailProgress,
+    AddressOutputsError, BaseProgress, EventPosition, OutputSource, ReadProgress, TailProgress,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tenrai_client_api::{
@@ -176,6 +176,145 @@ async fn a_crash_rolls_back_only_the_last_chunk_and_resumes_after_the_sealed_out
     assert!(f.attach(&mut final_cache).await);
     assert_eq!(final_cache.totals.total(), 700);
     assert!(!final_cache.ready);
+}
+#[tokio::test]
+async fn a_stopped_walk_or_reset_keeps_the_last_chunk_for_the_next_open() {
+    let f = Fixture::new();
+    let mut first = f.fresh(0);
+    f.attach(&mut first).await;
+    first.begin_cache_update().await.unwrap();
+    let address = receive(&f, &first);
+    for marker in 1..=70 {
+        checkpoint_base(&mut first, &address, marker).await;
+    }
+    let source = Suffix {
+        first: 71,
+        last: 80,
+        anchor: 5,
+        base: AtomicUsize::new(0),
+        events: AtomicUsize::new(0),
+    };
+    let lock = first.owned[&address].lock;
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(true));
+    let walked = {
+        let mut sink = AddressSink {
+            account: &mut first,
+            address: &address,
+        };
+        let mut budget = 1000;
+        crate::address_outputs::read_into(
+            &source,
+            &address,
+            lock,
+            Network::Mainnet,
+            &mut sink,
+            &mut budget,
+        )
+        .await
+    };
+    let reset = first.reset_address(&address).await;
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(false));
+    assert!(
+        matches!(walked, Err(AddressOutputsError::Stopped)),
+        "{walked:?}"
+    );
+    assert_eq!(
+        source.base.load(Ordering::SeqCst),
+        0,
+        "no page after the stop"
+    );
+    let reset = reset.expect_err("the stop ended the reset");
+    assert!(
+        matches!(
+            &reset,
+            AccountError::Inventory(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::OperationInterrupted
+        ),
+        "{reset}"
+    );
+    assert!(!invalid_cache(&reset), "a stop never condemns the cache");
+    assert!(!invalid_cache(&AddressOutputsError::Stopped.into()));
+    assert_eq!(
+        first.holdings.len().unwrap(),
+        70,
+        "the reset deleted nothing"
+    );
+    drop(first);
+    let mut resumed = f.fresh(0);
+    assert!(f.attach(&mut resumed).await);
+    assert_eq!(resumed.replaced_because(), None);
+    assert_eq!(resumed.holdings.len().unwrap(), 64);
+    let ReadProgress::Base(base) = resumed.read_progress(&address).unwrap() else {
+        panic!("base position")
+    };
+    assert_eq!(base.last, Some(record(64, 10, 5).outpoint));
+}
+#[tokio::test]
+async fn a_stop_ends_a_seal_and_a_cache_check_without_condemning_the_cache() {
+    let f = Fixture::new();
+    let mut account = f.fresh(0);
+    f.attach(&mut account).await;
+    account.begin_cache_update().await.unwrap();
+    let address = receive(&f, &account);
+    for marker in 1..=10 {
+        account.hold(&address, &record(marker, 10, 5)).unwrap();
+    }
+    for name in account.addresses() {
+        account.synced.insert(name, 5);
+    }
+    account.indexed_height = 5;
+    account.finish_cache_update().await.unwrap();
+    account.ready = true;
+    account.begin_cache_update().await.unwrap();
+    account.hold(&address, &record(11, 10, 6)).unwrap();
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(true));
+    let sealed = account.holdings.flush_hash_index().await;
+    let rebuilt = account.holdings.rebuild_hash_index().await;
+    let checked = account.holdings.verify_hash_rows(|_| Ok(())).await;
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(false));
+    for stopped in [sealed.map(|_| ()), rebuilt.map(|_| ()), checked.map(|_| ())] {
+        let stopped = stopped.expect_err("the stop ended the pass");
+        assert!(
+            matches!(
+                &stopped,
+                AccountError::Inventory(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::OperationInterrupted
+            ),
+            "{stopped}"
+        );
+        assert!(!invalid_cache(&stopped), "a stop never condemns the cache");
+    }
+    drop(account);
+    let mut resumed = f.fresh(0);
+    assert!(f.attach(&mut resumed).await, "the last seal still verifies");
+    assert_eq!(resumed.replaced_because(), None);
+    assert_eq!(resumed.holdings.len().unwrap(), 10);
+}
+#[tokio::test]
+async fn a_chunk_commits_early_once_its_rollback_journal_passes_the_limit() {
+    let f = Fixture::new();
+    let mut account = f.fresh(0);
+    f.attach(&mut account).await;
+    account.begin_cache_update().await.unwrap();
+    let address = receive(&f, &account);
+    checkpoint_base(&mut account, &address, 1).await;
+    assert!(account.holdings.saved_checkpoint_bytes().unwrap().is_none());
+    assert_eq!(account.checkpoint.as_ref().unwrap().pages, 1);
+    assert!(account.holdings.journal_bytes().unwrap() > 0);
+    inventory::JOURNAL_FOR_TEST.with(|journal| journal.set(Some((1, 1 << 30, 1 << 30))));
+    checkpoint_base(&mut account, &address, 2).await;
+    inventory::JOURNAL_FOR_TEST.with(|journal| journal.set(None));
+    assert!(account.holdings.saved_checkpoint_bytes().unwrap().is_some());
+    assert_eq!(account.checkpoint.as_ref().unwrap().pages, 0);
+    checkpoint_base(&mut account, &address, 3).await;
+    drop(account);
+    let mut resumed = f.fresh(0);
+    assert!(f.attach(&mut resumed).await);
+    assert_eq!(resumed.holdings.len().unwrap(), 2);
+    let ReadProgress::Base(base) = resumed.read_progress(&address).unwrap() else {
+        panic!("base position")
+    };
+    assert_eq!(base.last, Some(record(2, 10, 5).outpoint));
 }
 #[tokio::test]
 async fn mixed_base_history_and_reset_work_share_the_same_sixty_four_page_limit() {

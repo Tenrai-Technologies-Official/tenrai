@@ -202,19 +202,33 @@ impl Harness {
         owner: &str,
         record: tenrai_traidag::UtxoRecord,
     ) {
+        self.coin_snapshots(addresses, owner, &[record]);
+    }
+    pub fn coin_snapshots(
+        &self,
+        addresses: &[String],
+        owner: &str,
+        records: &[tenrai_traidag::UtxoRecord],
+    ) {
         let height = self.server.current.lock().unwrap().head.height();
+        let total = records.iter().map(|record| record.amount()).sum::<u128>();
+        let utxos = records.iter().map(|record| serde_json::json!({
+            "outpoint":{"transaction_id":record.outpoint().transaction_id.to_hex(),"output_index":record.outpoint().output_index},
+            "amount":record.amount().to_string(),"created_finalized_height":record.created_finalized_height(),"source":"regular"}))
+            .collect::<Vec<_>>();
         let mut replies = self.server.replies.lock().unwrap();
         replies.insert(
             "/v1/address/balances".into(),
             serde_json::json!({"api_version":1,"indexed_height":height,
             "balances":addresses.iter().map(|address|serde_json::json!({"address":address,
-                "balance":if address==owner{record.amount().to_string()}else{"0".into()},
-                "utxos":u64::from(address==owner)})).collect::<Vec<_>>()}),
+                "balance":if address==owner{total.to_string()}else{"0".into()},
+                "utxos":if address==owner{records.len()}else{0}})).collect::<Vec<_>>()}),
         );
-        replies.insert("/v1/address/utxos".into(),serde_json::json!({"api_version":1,"indexed_height":height,
-            "addresses":[{"address":owner,"truncated":false,"utxos":[{
-                "outpoint":{"transaction_id":record.outpoint().transaction_id.to_hex(),"output_index":record.outpoint().output_index},
-                "amount":record.amount().to_string(),"created_finalized_height":record.created_finalized_height(),"source":"regular"}]}]}));
+        replies.insert(
+            "/v1/address/utxos".into(),
+            serde_json::json!({"api_version":1,"indexed_height":height,
+            "addresses":[{"address":owner,"truncated":false,"utxos":utxos}]}),
+        );
     }
     pub fn cuts(&self) -> usize {
         self.server.cuts.load(Ordering::SeqCst)
@@ -303,7 +317,7 @@ impl Harness {
             registration_trust: Some(self.source.trust),
             public_state: PublicState::default(),
             public_spend_floor: 0,
-            settled_spends: BTreeSet::new(),
+            settled_spends: SettledSpends::default(),
         };
         session.reload_private_pending()?;
         session.reload_public_pending()?;

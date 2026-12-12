@@ -80,6 +80,19 @@ pub enum AccountError {
     TooManyStakePositionPages,
 }
 
+impl AccountError {
+    /// The coin cache reached its byte budget or the disk reserve.
+    pub fn out_of_room(&self) -> bool {
+        match self {
+            Self::InventoryDisk | Self::AddressOutputs(AddressOutputsError::CacheFull(_)) => true,
+            Self::Inventory(rusqlite::Error::SqliteFailure(error, _)) => {
+                error.code == rusqlite::ErrorCode::DiskFull
+            }
+            _ => false,
+        }
+    }
+}
+
 // Preserve service errors so callers can identify an invalid response signature.
 impl From<AddressOutputsError> for AccountError {
     fn from(error: AddressOutputsError) -> Self {
@@ -146,6 +159,33 @@ pub struct Account {
     indexed_height: u64,
     /// Outputs that left the account since the last `take_spent`.
     spent: Vec<OutPoint>,
+    room: RoomWait,
+}
+
+const ROOM_WAIT_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+const ROOM_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A cache that ran out of room is not written again until its wait ends.
+#[derive(Debug, Default)]
+struct RoomWait {
+    until: Option<std::time::Instant>,
+    delay: std::time::Duration,
+}
+
+impl RoomWait {
+    fn waiting(&self) -> bool {
+        self.until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    fn failed(&mut self) {
+        self.delay = if self.delay.is_zero() {
+            ROOM_WAIT_FIRST
+        } else {
+            self.delay.saturating_mul(2).min(ROOM_WAIT_LONGEST)
+        };
+        self.until = Some(std::time::Instant::now() + self.delay);
+    }
 }
 
 /// Retained account history and its first available cut.
@@ -179,6 +219,7 @@ impl Account {
             names: BTreeMap::new(),
             indexed_height: 0,
             spent: Vec::new(),
+            room: RoomWait::default(),
         };
         for branch in [AddressBranch::Receive, AddressBranch::Change] {
             let mut last = None;

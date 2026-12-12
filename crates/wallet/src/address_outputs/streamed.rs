@@ -64,6 +64,9 @@ pub(crate) async fn read_into(
     };
     let mut pages = 0;
     while base.more {
+        if crate::stop::stopping() {
+            return Err(AddressOutputsError::Stopped);
+        }
         let point = base.last.ok_or(AddressOutputsError::Order)?;
         let after = format!(
             "{}{:08x}",
@@ -149,6 +152,9 @@ pub(crate) async fn advance_into(
         },
     };
     while tail.more {
+        if crate::stop::stopping() {
+            return Err(AddressOutputsError::Stopped);
+        }
         let page = match source
             .events_range(
                 address,

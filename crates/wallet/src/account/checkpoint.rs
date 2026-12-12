@@ -8,6 +8,35 @@ use tenrai_primitives::sha384_domain_hash;
 use tenrai_traidag::TrustedGenesisFinalityBundle;
 
 const DOMAIN: &str = "TRAI/NATIVE/ADVISORY-COIN-CHECKPOINT/1";
+#[cfg(test)]
+thread_local! {
+    /// Tests that exercise fills set their own threshold; every other test keeps the plain path.
+    pub(in crate::account) static FILL_FROM_ROWS_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(u64::MAX) };
+    /// The fewest unsealed changes before a seal inside a fill.
+    pub(in crate::account) static FILL_SEAL_LEAST_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(64) };
+}
+
+/// Minimum size before an address walk can switch to a bulk fill.
+#[cfg(not(test))]
+fn fill_from_rows() -> u64 {
+    100_000
+}
+
+#[cfg(test)]
+fn fill_from_rows() -> u64 {
+    FILL_FROM_ROWS_FOR_TEST.with(std::cell::Cell::get)
+}
+
+/// Maximum unsealed changes during a bulk fill.
+fn fill_seal_after(rows: u64) -> u64 {
+    #[cfg(test)]
+    let least = FILL_SEAL_LEAST_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let least = 1_000_000;
+    (rows / 8).max(least)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +56,10 @@ pub(super) struct Retained {
     pages: u32,
     /// The account as of this process's last commit of the store.
     committed: Option<Box<Committed>>,
+    /// Why this process last replaced the cache, if it did.
+    replaced: Option<String>,
+    /// Outputs the store held when the current update began; only a read that grows it a lot fills.
+    begun_with: u64,
 }
 
 /// Account state that can be restored after a storage rollback.
@@ -148,111 +181,218 @@ impl Account {
             phases: BTreeMap::new(),
             pages: 0,
             committed: None,
+            replaced: None,
+            begun_with: 0,
         });
         let restored = match self.restore_cache(Some(wallet)).await {
-            Ok(()) => true,
-            Err(error) if invalid_cache(&error) => {
+            Ok(()) => {
+                self.prepare_row_hashes().await;
+                true
+            }
+            Err(unusable) if invalid_cache(&unusable.error) => {
                 // This namespace is expendable; the operational journal is never touched.
-                self.holdings.discard_checkpoint().await?;
-                self.totals.clear();
-                self.synced.clear();
-                self.names.clear();
-                self.crowded.clear();
+                if !self.holdings.is_new()? {
+                    self.names.clear();
+                    self.replace_unusable_cache(&unusable)?;
+                }
                 false
             }
-            Err(error) => return Err(error),
+            Err(unusable) => return Err(unusable.into_error("reading the retained coin cache")),
         };
         self.ready = false;
         Ok(restored)
     }
 
-    async fn restore_cache(&mut self, wallet: Option<&Wallet>) -> Result<(), AccountError> {
+    /// Prepares row hashes for migration. An interrupted migration keeps the existing commitments.
+    async fn prepare_row_hashes(&self) {
+        let started = std::time::Instant::now();
+        match self.holdings.build_row_hashes().await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(
+                    "building the row-hash table of account {} ended after {} s and goes on at the next start: {error}",
+                    self.account,
+                    started.elapsed().as_secs()
+                );
+                return;
+            }
+        }
+        let built = started.elapsed();
+        match self.holdings.check_row_hashes().await {
+            Ok(Some(true)) => tracing::info!(
+                "the row-hash table of account {} matches every outpoint, amount and row of its cache (built in {} s, compared in {} s); the next update switches the cache to row hashes",
+                self.account,
+                built.as_secs(),
+                (started.elapsed() - built).as_secs()
+            ),
+            Ok(Some(false)) => tracing::warn!(
+                "the row-hash table of account {} does not match the rows of its cache; it was dropped and the next start builds it again",
+                self.account
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                "comparing the row-hash table of account {} with its rows failed and is done again at the next start: {error}",
+                self.account
+            ),
+        }
+    }
+
+    async fn restore_cache(&mut self, wallet: Option<&Wallet>) -> Result<(), Unusable> {
+        // A fill resumes from its last seal; what it changed since is undone and read again.
+        let undone = self
+            .holdings
+            .undo_fill()
+            .await
+            .because("undoing the unsealed part of a fill")?;
+        if undone > 0 {
+            tracing::info!(
+                "undid {undone} unsealed changes of an interrupted fill of account {}",
+                self.account
+            );
+        }
         let retained = self
             .checkpoint
             .as_ref()
-            .ok_or(AccountError::InventoryIncomplete)?;
+            .ok_or_else(|| Unusable::incomplete("no retained cache is attached"))?;
         let sealed = self
             .holdings
-            .saved_checkpoint_bytes()?
-            .ok_or(AccountError::InventoryIncomplete)?;
-        let raw = retained
-            .key
-            .open(&sealed)
-            .map_err(|_| AccountError::InventoryIncomplete)?;
-        let completed: Completed =
-            serde_json::from_slice(&raw).map_err(|_| AccountError::InventoryIncomplete)?;
-        if completed.domain != DOMAIN
-            || completed.scope != retained.scope
-            || completed.addresses.len() > MAX_TRACKED_ADDRESSES
-            || completed.addresses.is_empty()
-            || completed.phases.len() > MAX_TRACKED_ADDRESSES
-            || completed.complete && !completed.phases.is_empty()
-        {
-            return Err(AccountError::InventoryIncomplete);
+            .saved_checkpoint_bytes()
+            .because("reading the sealed checkpoint")?
+            .ok_or_else(|| Unusable::incomplete("the cache holds no sealed checkpoint"))?;
+        let raw = retained.key.open(&sealed).map_err(|_| {
+            Unusable::incomplete("the sealed checkpoint does not open with this wallet's cache key")
+        })?;
+        let completed: Completed = serde_json::from_slice(&raw)
+            .map_err(|_| Unusable::incomplete("the sealed checkpoint does not decode"))?;
+        if completed.domain != DOMAIN {
+            return Err(Unusable::incomplete(
+                "the sealed checkpoint has another format",
+            ));
         }
-        let expected_digest =
-            Hash384::from_hex(&completed.digest).map_err(|_| AccountError::InventoryIncomplete)?;
+        if completed.scope != retained.scope {
+            return Err(Unusable::incomplete(
+                "the sealed checkpoint belongs to another vault, wallet, chain or account",
+            ));
+        }
+        if completed.addresses.len() > MAX_TRACKED_ADDRESSES || completed.addresses.is_empty() {
+            return Err(Unusable::incomplete(
+                "the sealed checkpoint lists no addresses or too many",
+            ));
+        }
+        if completed.phases.len() > MAX_TRACKED_ADDRESSES {
+            return Err(Unusable::incomplete(
+                "the sealed checkpoint lists too many interrupted reads",
+            ));
+        }
+        if completed.complete && !completed.phases.is_empty() {
+            return Err(Unusable::incomplete(
+                "a complete checkpoint still lists interrupted reads",
+            ));
+        }
+        let expected_digest = Hash384::from_hex(&completed.digest)
+            .map_err(|_| Unusable::incomplete("the sealed root digest is malformed"))?;
         if expected_digest.to_hex() != completed.digest {
-            return Err(AccountError::InventoryIncomplete);
+            return Err(Unusable::incomplete(
+                "the sealed root digest is not canonical",
+            ));
         }
         let mut expected = BTreeMap::new();
         let mut previous = None;
         for row in &completed.addresses {
-            if completed.complete && row.head != Some(completed.indexed_height)
-                || row.head.is_some_and(|head| head > completed.indexed_height)
-                || row.address.len() > 128
-                || previous
-                    .as_ref()
-                    .is_some_and(|name: &String| name >= &row.address)
+            let address = &row.address;
+            if completed.complete && row.head != Some(completed.indexed_height) {
+                return Err(Unusable::incomplete(format!(
+                    "{address} was not read up to the checkpoint height {}",
+                    completed.indexed_height
+                )));
+            }
+            if row.head.is_some_and(|head| head > completed.indexed_height) {
+                return Err(Unusable::incomplete(format!(
+                    "{address} was read beyond the checkpoint height {}",
+                    completed.indexed_height
+                )));
+            }
+            if address.len() > 128 {
+                return Err(Unusable::incomplete(
+                    "an address in the sealed checkpoint is too long",
+                ));
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|name: &String| name >= address)
             {
-                return Err(AccountError::InventoryIncomplete);
+                return Err(Unusable::incomplete(
+                    "the addresses of the sealed checkpoint are out of order",
+                ));
             }
             let branch = match row.branch {
                 0 => AddressBranch::Receive,
                 1 => AddressBranch::Change,
-                _ => return Err(AccountError::InventoryIncomplete),
+                _ => {
+                    return Err(Unusable::incomplete(format!(
+                        "{address} has an unknown branch"
+                    )));
+                }
             };
             match wallet {
                 Some(wallet) => {
-                    let owned = self.at(wallet, branch, row.index)?;
-                    if owned.address != row.address {
-                        return Err(AccountError::InventoryIncomplete);
+                    let owned = self
+                        .at(wallet, branch, row.index)
+                        .because("deriving an address of the sealed checkpoint")?;
+                    if owned.address != *address {
+                        return Err(Unusable::incomplete(format!(
+                            "{address} does not derive from this wallet at its index"
+                        )));
                     }
-                    if !self.owned.contains_key(&row.address) {
-                        self.derive(wallet, branch, row.index)?;
+                    if !self.owned.contains_key(address) {
+                        self.derive(wallet, branch, row.index)
+                            .because("deriving an address of the sealed checkpoint")?;
                     }
                 }
                 None => {
-                    let owned = self
-                        .owned
-                        .get(&row.address)
-                        .ok_or(AccountError::InventoryIncomplete)?;
+                    let owned = self.owned.get(address).ok_or_else(|| {
+                        Unusable::incomplete(format!("{address} is not owned by this account"))
+                    })?;
                     if owned.path.branch() != branch || owned.path.index() != row.index {
-                        return Err(AccountError::InventoryIncomplete);
+                        return Err(Unusable::incomplete(format!(
+                            "{address} has another derivation path"
+                        )));
                     }
                 }
             }
-            let atoms = row
-                .atoms
-                .parse::<u128>()
-                .map_err(|_| AccountError::InventoryIncomplete)?;
+            let atoms = row.atoms.parse::<u128>().map_err(|_| {
+                Unusable::incomplete(format!("the balance of {address} is malformed"))
+            })?;
             if atoms.to_string() != row.atoms {
-                return Err(AccountError::InventoryIncomplete);
+                return Err(Unusable::incomplete(format!(
+                    "the balance of {address} is not canonical"
+                )));
             }
-            expected.insert(row.address.clone(), (atoms, row.count));
-            previous = Some(row.address.clone());
+            expected.insert(address.clone(), (atoms, row.count));
+            previous = Some(address.clone());
         }
         for (address, phase) in &completed.phases {
-            if !expected.contains_key(address) || phase.upper_height() > completed.indexed_height {
-                return Err(AccountError::InventoryIncomplete);
+            if !expected.contains_key(address) {
+                return Err(Unusable::incomplete(format!(
+                    "an interrupted read names {address}, which the checkpoint does not list"
+                )));
             }
-            phase
-                .validate()
-                .map_err(|_| AccountError::InventoryIncomplete)?;
+            if phase.upper_height() > completed.indexed_height {
+                return Err(Unusable::incomplete(format!(
+                    "the interrupted read of {address} reaches beyond the checkpoint height"
+                )));
+            }
+            phase.validate().map_err(|_| {
+                Unusable::incomplete(format!("the interrupted read of {address} is inconsistent"))
+            })?;
         }
         for row in &completed.addresses {
             if row.head.is_none() && row.count > 0 && !completed.phases.contains_key(&row.address) {
-                return Err(AccountError::InventoryIncomplete);
+                return Err(Unusable::incomplete(format!(
+                    "{} holds outputs but was neither read nor being read",
+                    row.address
+                )));
             }
         }
         for (branch, last) in [(0, completed.last_receive), (1, completed.last_change)] {
@@ -262,30 +402,44 @@ impl Account {
                     .iter()
                     .any(|row| row.branch == branch && row.index == last)
             }) {
-                return Err(AccountError::InventoryIncomplete);
+                return Err(Unusable::incomplete(
+                    "the last receive or change index is not among the addresses",
+                ));
             }
         }
         let mut totals = checked_totals::CheckedTotals::default();
-        let commitment = self
+        let mut stray = None;
+        let verified = self
             .holdings
             .verify_hash_rows(|holding| {
-                let owned = self
-                    .owned
-                    .get(holding.address.as_ref())
-                    .ok_or(AccountError::InventoryIncomplete)?;
-                if !expected.contains_key(holding.address.as_ref())
-                    || holding.coin.path != owned.path
-                    || holding.coin.lock != owned.lock
-                    || holding.created_height > completed.indexed_height
-                {
+                let address = holding.address.as_ref();
+                let Some(owned) = self.owned.get(address) else {
+                    stray = Some(format!(
+                        "a cached row belongs to {address}, which this account does not own"
+                    ));
+                    return Err(AccountError::InventoryIncomplete);
+                };
+                if !expected.contains_key(address) {
+                    stray = Some(format!(
+                        "a cached row belongs to {address}, which the checkpoint does not list"
+                    ));
                     return Err(AccountError::InventoryIncomplete);
                 }
-                let old = totals
-                    .get(holding.address.as_ref())
-                    .copied()
-                    .unwrap_or_default();
+                if holding.coin.path != owned.path || holding.coin.lock != owned.lock {
+                    stray = Some(format!(
+                        "a cached row of {address} has another path or lock"
+                    ));
+                    return Err(AccountError::InventoryIncomplete);
+                }
+                if holding.created_height > completed.indexed_height {
+                    stray = Some(format!(
+                        "a cached row of {address} was created after the checkpoint height"
+                    ));
+                    return Err(AccountError::InventoryIncomplete);
+                }
+                let old = totals.get(address).copied().unwrap_or_default();
                 totals.insert(
-                    holding.address.to_string(),
+                    address.to_string(),
                     (
                         old.0
                             .checked_add(holding.coin.amount)
@@ -294,19 +448,35 @@ impl Account {
                     ),
                 )
             })
-            .await?;
+            .await;
+        let commitment = verified.map_err(|error| match stray.take() {
+            Some(reason) => Unusable::new(reason, error),
+            None => Unusable::new(
+                format!("the cached rows do not match their bucket and group commitments: {error}"),
+                error,
+            ),
+        })?;
         let (digest, count) = (commitment.digest, commitment.count);
         if digest != expected_digest || count != completed.count {
-            return Err(AccountError::InventoryIncomplete);
+            return Err(Unusable::incomplete(format!(
+                "the cached rows ({count} outputs) do not match the sealed root over {} outputs",
+                completed.count
+            )));
         }
         for (address, value) in &expected {
             if totals.get(address).copied().unwrap_or_default() != *value {
-                return Err(AccountError::InventoryIncomplete);
+                return Err(Unusable::incomplete(format!(
+                    "the cached rows of {address} do not add up to its sealed balance"
+                )));
             }
-            totals.insert(address.clone(), *value)?;
+            totals
+                .insert(address.clone(), *value)
+                .because("checking the sealed balances")?;
         }
         if totals.outputs() != count {
-            return Err(AccountError::InventoryIncomplete);
+            return Err(Unusable::incomplete(
+                "the address balances do not add up to the sealed count",
+            ));
         }
         self.totals = totals;
         self.synced = completed
@@ -326,17 +496,53 @@ impl Account {
         self.indexed_height = completed.indexed_height;
         self.checkpoint
             .as_mut()
-            .ok_or(AccountError::InventoryIncomplete)?
+            .ok_or_else(|| Unusable::incomplete("no retained cache is attached"))?
             .phases = completed.phases;
         Ok(())
     }
 
+    /// Never deletes row by row: the cache file is replaced and every address is read again.
+    /// The account forgets the old cache first, so a failed replacement leaves no stale balance.
+    fn replace_unusable_cache(&mut self, unusable: &Unusable) -> Result<(), AccountError> {
+        tracing::warn!(
+            "the retained coin cache of account {} cannot be used: {}; it is replaced by an empty cache and every address is read again",
+            self.account,
+            unusable.reason
+        );
+        self.ready = false;
+        self.totals.clear();
+        self.synced.clear();
+        self.crowded.clear();
+        if let Some(retained) = self.checkpoint.as_mut() {
+            retained.phases.clear();
+            retained.committed = None;
+            retained.updating = false;
+            retained.pages = 0;
+            retained.replaced = Some(unusable.reason.clone());
+        }
+        self.holdings.replace_retained()
+    }
+
+    /// Why this process last replaced its retained cache.
+    #[cfg(test)]
+    pub(in crate::account) fn replaced_because(&self) -> Option<&str> {
+        self.checkpoint.as_ref()?.replaced.as_deref()
+    }
+
     pub(in crate::account) async fn begin_cache_update(&mut self) -> Result<(), AccountError> {
         self.ready = false;
-        let Some(retained) = self.checkpoint.as_ref() else {
+        if self.checkpoint.is_none() {
             return Ok(());
-        };
-        let updating = retained.updating;
+        }
+        if self.holdings.replacing()? {
+            self.replace_unusable_cache(&Unusable::incomplete(
+                "an earlier replacement of the cache did not finish",
+            ))?;
+        }
+        let updating = self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|retained| retained.updating);
         let interrupted = self.holdings.begin_checkpoint()?;
         if interrupted || updating {
             // Reuse memory only when the sealed checkpoint and stored root agree.
@@ -349,11 +555,12 @@ impl Account {
                 None => false,
             };
             if !taken_back {
-                self.restore_or_discard().await?;
+                self.restore_or_replace().await?;
             }
             self.spent.clear();
         }
         let committed = Box::new(self.committed());
+        let begun_with = self.holdings.len()?;
         let retained = self
             .checkpoint
             .as_mut()
@@ -361,26 +568,42 @@ impl Account {
         retained.updating = true;
         retained.pages = 0;
         retained.committed = Some(committed);
+        retained.begun_with = begun_with;
+        let started = std::time::Instant::now();
+        match self.holdings.activate_row_hashes()? {
+            inventory::Switch::Nothing => {}
+            inventory::Switch::Switched => tracing::info!(
+                "the coin cache of account {} switches to row hashes with this update ({} ms)",
+                self.account,
+                started.elapsed().as_millis()
+            ),
+            inventory::Switch::Kept(error) => tracing::warn!(
+                "the coin cache of account {} keeps its row-content commitments; switching to row hashes failed and is tried again after the next start: {error}",
+                self.account
+            ),
+        }
         Ok(())
     }
 
-    async fn restore_or_discard(&mut self) -> Result<(), AccountError> {
+    async fn restore_or_replace(&mut self) -> Result<(), AccountError> {
         match self.restore_cache(None).await {
             Ok(()) => Ok(()),
-            Err(error) if invalid_cache(&error) => {
-                self.holdings.discard_checkpoint().await?;
+            Err(unusable) if invalid_cache(&unusable.error) => {
+                if self.holdings.is_new()? {
+                    // Nothing was ever kept: the update goes on in its open transaction.
+                    self.totals.clear();
+                    self.synced.clear();
+                    self.crowded.clear();
+                    if let Some(retained) = self.checkpoint.as_mut() {
+                        retained.phases.clear();
+                    }
+                    return Ok(());
+                }
+                self.replace_unusable_cache(&unusable)?;
                 self.holdings.begin_checkpoint()?;
-                self.totals.clear();
-                self.synced.clear();
-                self.crowded.clear();
-                self.checkpoint
-                    .as_mut()
-                    .ok_or(AccountError::InventoryIncomplete)?
-                    .phases
-                    .clear();
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(unusable) => Err(unusable.into_error("reading the retained coin cache")),
         }
     }
 
@@ -498,6 +721,66 @@ impl Account {
         if complete && !retained.phases.is_empty() {
             return Err(AccountError::InventoryIncomplete);
         }
+        if self.holdings.filling()? {
+            if complete {
+                self.finish_fill().await?;
+            } else if self.holdings.unsealed_changes()? < fill_seal_after(self.holdings.len()?) {
+                // Between seals a fill commits its rows with their undo records and keeps the last seal.
+                self.holdings.commit_fill_chunk()?;
+                let committed = Box::new(self.committed());
+                let retained = self
+                    .checkpoint
+                    .as_mut()
+                    .ok_or(AccountError::InventoryIncomplete)?;
+                retained.updating = false;
+                retained.committed = Some(committed);
+                return Ok(());
+            } else {
+                self.holdings.seal_fill_point().await?;
+            }
+        }
+        self.seal(complete).await?;
+        let (walking, begun_with) = self.checkpoint.as_ref().map_or((false, 0), |retained| {
+            (!retained.phases.is_empty(), retained.begun_with)
+        });
+        let rows = self.holdings.len()?;
+        // Switch only at a sealed checkpoint and only after substantial growth in this update.
+        if !complete
+            && walking
+            && !self.holdings.filling()?
+            && rows.saturating_sub(begun_with) >= fill_from_rows().max(rows / 4)
+        {
+            self.holdings.enter_fill()?;
+            tracing::info!(
+                "the coin cache of account {} holds {} outputs and goes on as a fill; its ordered indexes are built once at the end",
+                self.account,
+                self.holdings.len()?
+            );
+        }
+        Ok(())
+    }
+
+    /// Seals the fill, then rebuilds each ordered index in its own transaction.
+    async fn finish_fill(&mut self) -> Result<(), AccountError> {
+        self.holdings.seal_fill_point().await?;
+        self.seal(false).await?;
+        self.holdings.build_ordered_indexes().await?;
+        self.holdings.end_fill()?;
+        self.holdings.begin_checkpoint()?;
+        let retained = self
+            .checkpoint
+            .as_mut()
+            .ok_or(AccountError::InventoryIncomplete)?;
+        retained.updating = true;
+        retained.pages = 0;
+        Ok(())
+    }
+
+    /// Seals the store as it stands in the open update and commits it.
+    async fn seal(&mut self, complete: bool) -> Result<(), AccountError> {
+        let Some(retained) = self.checkpoint.as_ref() else {
+            return Ok(());
+        };
         let (commitment, _work) = self.holdings.flush_hash_index().await?;
         let (digest, count) = (commitment.digest, commitment.count);
         if commitment.atoms != self.totals.total() || count != self.totals.outputs() {
@@ -563,6 +846,44 @@ impl Account {
     }
 }
 
+/// Why a retained cache was not restored; `invalid_cache` decides whether it is replaced.
+struct Unusable {
+    reason: String,
+    error: AccountError,
+}
+
+impl Unusable {
+    fn new(reason: impl Into<String>, error: AccountError) -> Self {
+        Self {
+            reason: reason.into(),
+            error,
+        }
+    }
+
+    fn incomplete(reason: impl Into<String>) -> Self {
+        Self::new(reason, AccountError::InventoryIncomplete)
+    }
+
+    /// A store failure keeps the cache; it is reported with its reason.
+    fn into_error(self, doing: &str) -> AccountError {
+        tracing::warn!("{doing} failed and the cache is kept: {}", self.reason);
+        self.error
+    }
+}
+
+trait Because<T> {
+    fn because(self, doing: &str) -> Result<T, Unusable>;
+}
+
+impl<T, E: Into<AccountError>> Because<T> for Result<T, E> {
+    fn because(self, doing: &str) -> Result<T, Unusable> {
+        self.map_err(|error| {
+            let error = error.into();
+            Unusable::new(format!("{doing}: {error}"), error)
+        })
+    }
+}
+
 fn invalid_cache(error: &AccountError) -> bool {
     match error {
         AccountError::InventoryIncomplete
@@ -572,6 +893,7 @@ fn invalid_cache(error: &AccountError) -> bool {
         AccountError::Inventory(rusqlite::Error::SqliteFailure(error, _)) => !matches!(
             error.code,
             rusqlite::ErrorCode::DiskFull
+                | rusqlite::ErrorCode::OperationInterrupted
                 | rusqlite::ErrorCode::SystemIoFailure
                 | rusqlite::ErrorCode::DatabaseBusy
                 | rusqlite::ErrorCode::DatabaseLocked

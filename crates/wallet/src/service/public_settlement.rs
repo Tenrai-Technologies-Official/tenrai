@@ -12,6 +12,8 @@ use tenrai_traidag::{
 
 const MAX_PROOF_BYTES: usize = 1 << 20;
 const PRESENCE_PAGE: usize = tenrai_client_api::MAX_UTXO_MEMBERSHIP_PROOFS;
+/// Maximum concurrent presence requests.
+const PRESENCE_PAGES_IN_FLIGHT: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublicClosureOutcome {
@@ -380,6 +382,168 @@ impl PublicSendVerifier {
         }
         Ok(closed_inputs(&wire, head, &coverage)?.map(|outcome| capability(sent, head, outcome)))
     }
+    /// Checks several sends at one certified head. Read the first outputs, then any remaining
+    /// outputs, then inputs of expired sends. An unavailable page fails the batch.
+    pub async fn closures_at_with_budget(
+        &self,
+        service: &Service,
+        sends: &[Sent],
+        verified: VerifiedPublicHead,
+        budget: &mut FinalityPollBudget,
+    ) -> Result<Vec<Result<Option<VerifiedPublicClosure>, ServiceError>>, ServiceError> {
+        let head = verified.head;
+        if self.halted
+            || self.verified != Some(head)
+            || head.chain_id() != self.chain
+            || service
+                .trust
+                .as_ref()
+                .is_none_or(|trust| trust.chain_id != self.chain)
+        {
+            return Err(refused(
+                "the batch head is not this verifier's exact certified root",
+            ));
+        }
+        let anchor = FinalizedCut {
+            height: head.height(),
+            cut_id: Hash384Hex::new(head.cut_id()),
+            state_root: Hash384Hex::new(head.state_root()),
+            validator_set_id: Hash384Hex::new(head.validator_set_id()),
+        };
+        let mut judged = Vec::with_capacity(sends.len());
+        let mut wires = Vec::with_capacity(sends.len());
+        for sent in sends {
+            match self.batch_wire(sent) {
+                Ok(wire) => {
+                    wires.push(Some(wire));
+                    judged.push(None);
+                }
+                Err(error) => {
+                    wires.push(None);
+                    judged.push(Some(Err(error)));
+                }
+            }
+        }
+        // Read output zero first and preserve output order when choosing a proof.
+        let mut asked = vec![0_usize; sends.len()];
+        loop {
+            let mut rounds = vec![0..0; sends.len()];
+            let mut wanted = std::collections::BTreeSet::new();
+            for (index, entry) in wires.iter().enumerate() {
+                let Some((wire, true)) = entry else {
+                    continue;
+                };
+                let total = wire.body().outputs().len();
+                if judged[index].is_some() || asked[index] >= total {
+                    continue;
+                }
+                let end = if asked[index] == 0 { 1 } else { total };
+                rounds[index] = asked[index]..end;
+                for output_index in asked[index]..end {
+                    wanted.insert(tenrai_wire::OutPoint {
+                        transaction_id: sends[index].transaction_id,
+                        output_index: u32::try_from(output_index).expect("bounded wire outputs"),
+                    });
+                }
+                asked[index] = end;
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            let found = presence_pages(service, anchor, &wanted, budget).await?;
+            for (index, entry) in wires.iter().enumerate() {
+                let Some((wire, _)) = entry else {
+                    continue;
+                };
+                for output_index in rounds[index].clone() {
+                    let point = tenrai_wire::OutPoint {
+                        transaction_id: sends[index].transaction_id,
+                        output_index: u32::try_from(output_index).expect("bounded wire outputs"),
+                    };
+                    let Some(Some(record)) = found.get(&point).cloned() else {
+                        continue;
+                    };
+                    let output = &wire.body().outputs()[output_index];
+                    judged[index] = Some(check_output(wire, point, output, record).map(|()| {
+                        Some(capability(
+                            &sends[index],
+                            head,
+                            PublicClosureOutcome::Finalized {
+                                height: record.created_finalized_height(),
+                            },
+                        ))
+                    }));
+                    break;
+                }
+            }
+        }
+        // Sends without a proven output stay open until expiry, then need input coverage.
+        let mut wanted = std::collections::BTreeSet::new();
+        for (index, entry) in wires.iter().enumerate() {
+            let Some((wire, _)) = entry else {
+                continue;
+            };
+            if judged[index].is_some() {
+                continue;
+            }
+            if head.height() <= wire.body().valid_until_height() {
+                judged[index] = Some(Ok(None));
+                continue;
+            }
+            let mut points = wire.body().inputs().to_vec();
+            points.sort_unstable();
+            if points.is_empty() || points.windows(2).any(|pair| pair[0] == pair[1]) {
+                judged[index] = Some(Err(refused(
+                    "the public artifact has no unique input coverage",
+                )));
+                continue;
+            }
+            wanted.extend(points);
+        }
+        let found = if wanted.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            presence_pages(service, anchor, &wanted, budget).await?
+        };
+        for (index, entry) in wires.iter().enumerate() {
+            let Some((wire, _)) = entry else {
+                continue;
+            };
+            if judged[index].is_some() {
+                continue;
+            }
+            let mut points = wire.body().inputs().to_vec();
+            points.sort_unstable();
+            let coverage = points
+                .into_iter()
+                .filter_map(|point| found.get(&point).map(|record| (point, *record)))
+                .collect::<Vec<_>>();
+            judged[index] =
+                Some(closed_inputs(wire, head, &coverage).map(|outcome| {
+                    outcome.map(|outcome| capability(&sends[index], head, outcome))
+                }));
+        }
+        Ok(judged
+            .into_iter()
+            .map(|result| result.unwrap_or(Ok(None)))
+            .collect())
+    }
+    /// A send's signed transaction, and whether its outputs identify it: a registration frame's
+    /// funding change does not.
+    fn batch_wire(
+        &self,
+        sent: &Sent,
+    ) -> Result<(tenrai_wire::WireTransaction, bool), ServiceError> {
+        let registration = sent.registration_frame().map_err(refused)?;
+        let wire = match &registration {
+            Some(frame) => frame.funding().clone(),
+            None => sent.public_transaction().map_err(refused)?,
+        };
+        if sent.chain_id != self.chain {
+            return Err(refused("public artifact belongs to another chain"));
+        }
+        Ok((wire, registration.is_none()))
+    }
 
     async fn authenticate_head(
         &mut self,
@@ -532,6 +696,56 @@ fn capability(
         head,
         outcome,
     }
+}
+/// The certified presence of each wanted outpoint at `anchor`, asked in sorted pages of at most eight.
+async fn presence_pages(
+    service: &Service,
+    anchor: FinalizedCut,
+    wanted: &std::collections::BTreeSet<tenrai_wire::OutPoint>,
+    budget: &mut FinalityPollBudget,
+) -> Result<std::collections::BTreeMap<tenrai_wire::OutPoint, Option<UtxoRecord>>, ServiceError> {
+    use futures_util::StreamExt;
+    let mut queued = wanted
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .chunks(PRESENCE_PAGE)
+        .map(<[tenrai_wire::OutPoint]>::to_vec)
+        .collect::<Vec<_>>()
+        .into_iter();
+    // All requests share the same deadline.
+    let budget = &*budget;
+    let mut waiting = futures_util::stream::FuturesOrdered::new();
+    let mut found = std::collections::BTreeMap::new();
+    loop {
+        while waiting.len() < PRESENCE_PAGES_IN_FLIGHT {
+            let Some(page) = queued.next() else {
+                break;
+            };
+            let requested = page
+                .iter()
+                .map(|point| OutPointDto {
+                    transaction_id: Hash384Hex::new(point.transaction_id),
+                    output_index: point.output_index,
+                })
+                .collect();
+            waiting.push_back(async move {
+                let records = budget
+                    .run(service.finalized_utxo_presence(&request(anchor, requested)))
+                    .await;
+                (page, records)
+            });
+        }
+        let Some((page, records)) = waiting.next().await else {
+            break;
+        };
+        let records = records?;
+        if records.len() != page.len() {
+            return Err(refused("the presence answer does not cover the asked page"));
+        }
+        found.extend(page.iter().copied().zip(records));
+    }
+    Ok(found)
 }
 fn request(anchor: FinalizedCut, outpoints: Vec<OutPointDto>) -> FinalizedUtxoProofRequest {
     FinalizedUtxoProofRequest {

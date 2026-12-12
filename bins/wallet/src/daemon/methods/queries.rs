@@ -380,8 +380,16 @@ pub(super) async fn spend(
     if let Some(done) = prior {
         return Ok(done);
     }
+    let planning = std::time::Instant::now();
     let rules = transfer::rules(&session).await?;
     let steps = build(&session, &rules).await?;
+    if steps.len() >= transfer::TIMED_STEPS {
+        tracing::info!(
+            "planned {} transactions in {} ms",
+            steps.len(),
+            planning.elapsed().as_millis()
+        );
+    }
     Ok(execute(state, &mut session, &operation, &rules, steps, dry_run).await?)
 }
 

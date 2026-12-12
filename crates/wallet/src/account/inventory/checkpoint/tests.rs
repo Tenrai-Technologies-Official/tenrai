@@ -187,3 +187,17 @@ fn physical_sqlite_page_exhaustion_leaves_no_completed_snapshot_after_a_failed_m
     let reopened = Inventory::retained_in(&base.0, SCOPE, cache_key()).unwrap();
     assert!(reopened.checkpoint_bytes().unwrap().is_none());
 }
+
+#[test]
+fn a_daemon_may_raise_the_page_cache_within_its_bounds_and_keeps_the_default_otherwise() {
+    assert_eq!(page_cache_kib_from(None), RETAINED_PAGE_CACHE_KIB);
+    assert_eq!(page_cache_kib_from(Some("1024")), 1024 * 1024);
+    assert_eq!(page_cache_kib_from(Some(" 8192 ")), 8192 * 1024);
+    for refused in ["255", "8193", "-1", "1 GiB", ""] {
+        assert_eq!(
+            page_cache_kib_from(Some(refused)),
+            RETAINED_PAGE_CACHE_KIB,
+            "{refused}"
+        );
+    }
+}

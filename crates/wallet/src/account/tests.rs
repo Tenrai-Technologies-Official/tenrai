@@ -143,6 +143,7 @@ fn blank(label: &str) -> (Wallet, Account) {
         names: BTreeMap::new(),
         indexed_height: 0,
         spent: Vec::new(),
+        room: Default::default(),
     };
     (wallet, account)
 }
@@ -214,7 +215,11 @@ fn a_change_moves_the_outputs_and_has_to_end_at_the_index_balance() {
     assert_eq!(account.address_total(&address), (300, 3));
 
     let received = vec![record(4, 50, 11), record(5, 7, 11)];
-    assert!(account.apply(&change(&address, 11, received, &[1, 2, 5], 150, 2)));
+    assert!(
+        account
+            .apply(&change(&address, 11, received, &[1, 2, 5], 150, 2))
+            .unwrap()
+    );
     assert_eq!(account.address_total(&address), (150, 2));
     assert_eq!(account.synced[&address], 11);
     let mut held = account
@@ -227,10 +232,18 @@ fn a_change_moves_the_outputs_and_has_to_end_at_the_index_balance() {
     held.sort_unstable();
     assert_eq!(held, [50, 100]);
 
-    assert!(account.apply(&change(&address, 11, vec![record(9, 1, 11)], &[], 1, 1)));
+    assert!(
+        account
+            .apply(&change(&address, 11, vec![record(9, 1, 11)], &[], 1, 1))
+            .unwrap()
+    );
     assert_eq!(account.address_total(&address), (150, 2));
 
-    assert!(!account.apply(&change(&address, 12, vec![record(6, 10, 12)], &[], 999, 3)));
+    assert!(
+        !account
+            .apply(&change(&address, 12, vec![record(6, 10, 12)], &[], 999, 3))
+            .unwrap()
+    );
 }
 
 #[test]
@@ -282,7 +295,11 @@ fn outputs_that_leave_the_account_are_reported_once() {
     for marker in 1..=2 {
         account.hold(&address, &record(marker, 100, 9)).unwrap();
     }
-    assert!(account.apply(&change(&address, 11, Vec::new(), &[1, 7], 100, 1)));
+    assert!(
+        account
+            .apply(&change(&address, 11, Vec::new(), &[1, 7], 100, 1))
+            .unwrap()
+    );
     let spent = OutPoint {
         transaction_id: hash(1),
         output_index: 0,
@@ -302,7 +319,11 @@ fn a_change_for_an_address_never_read_is_left_to_the_full_read() {
         .derive(&wallet, AddressBranch::Receive, 0)
         .unwrap()
         .address;
-    assert!(account.apply(&change(&address, 11, vec![record(4, 50, 11)], &[], 50, 1)));
+    assert!(
+        account
+            .apply(&change(&address, 11, vec![record(4, 50, 11)], &[], 50, 1))
+            .unwrap()
+    );
     assert_eq!(account.holding_page(None, 256, None).unwrap().rows.len(), 0);
     assert!(!account.synced.contains_key(&address));
 }
@@ -347,17 +368,56 @@ fn a_foreign_address_spend_cannot_remove_another_owned_coin_or_pass_that_address
     account.synced.insert(second.clone(), 10);
     account.hold(&second, &record(1, 100, 9)).unwrap();
     // The forged first-address balance remains zero: checking only that balance missed the attack.
-    assert!(!account.apply(&change(&first, 11, vec![], &[1], 0, 0)));
+    assert!(
+        !account
+            .apply(&change(&first, 11, vec![], &[1], 0, 0))
+            .unwrap()
+    );
     assert_eq!(account.address_total(&first), (0, 0));
     assert_eq!(account.address_total(&second), (100, 1));
     assert_eq!(account.total().unwrap(), 100);
     assert_eq!(account.outputs().unwrap(), 1);
     assert_eq!(account.synced[&first], 10);
     assert!(account.take_spent().is_empty());
-    assert!(account.apply(&change(&second, 11, vec![], &[1], 0, 0)));
+    assert!(
+        account
+            .apply(&change(&second, 11, vec![], &[1], 0, 0))
+            .unwrap()
+    );
     assert_eq!(account.total().unwrap(), 0);
     assert_eq!(account.take_spent().len(), 1);
 }
 
 #[path = "cohort_tests.rs"]
 mod cohort;
+
+#[test]
+fn a_cache_out_of_room_waits_longer_after_each_failure_up_to_fifteen_minutes() {
+    let mut wait = RoomWait::default();
+    assert!(!wait.waiting());
+    wait.failed();
+    assert!(wait.waiting());
+    assert_eq!(wait.delay, ROOM_WAIT_FIRST);
+    wait.failed();
+    assert_eq!(wait.delay, ROOM_WAIT_FIRST * 2);
+    for _ in 0..10 {
+        wait.failed();
+    }
+    assert_eq!(wait.delay, ROOM_WAIT_LONGEST);
+}
+
+#[test]
+fn only_budget_and_disk_full_errors_count_as_out_of_room() {
+    let full =
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None);
+    let busy =
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None);
+    assert!(AccountError::InventoryDisk.out_of_room());
+    assert!(AccountError::Inventory(full).out_of_room());
+    assert!(
+        AccountError::AddressOutputs(AddressOutputsError::CacheFull("full".into())).out_of_room()
+    );
+    assert!(!AccountError::Inventory(busy).out_of_room());
+    assert!(!AccountError::InventoryIncomplete.out_of_room());
+    assert!(!AccountError::AddressOutputs(AddressOutputsError::Cache("row".into())).out_of_room());
+}

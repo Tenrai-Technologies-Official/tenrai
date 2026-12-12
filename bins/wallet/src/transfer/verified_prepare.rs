@@ -37,9 +37,20 @@ pub(crate) async fn prepare_verified_steps(
     for (plan, _) in &steps {
         selected.extend_from_slice(&plan.inputs);
     }
+    let started = std::time::Instant::now();
     session.verify_public_coins(&selected).await?;
-    steps
+    let verified = started.elapsed();
+    let prepared = steps
         .into_iter()
         .map(|(plan, outgoing)| prepare(session, rules, &plan, outgoing))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if prepared.len() >= super::TIMED_STEPS {
+        tracing::info!(
+            "proved {count} inputs in {} ms and signed {} transactions in {} ms",
+            verified.as_millis(),
+            prepared.len(),
+            started.elapsed().saturating_sub(verified).as_millis()
+        );
+    }
+    Ok(prepared)
 }

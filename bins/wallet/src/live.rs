@@ -223,6 +223,9 @@ impl Live {
     }
 
     async fn refresh_without_socket(&mut self, session: &mut Session) -> Result<()> {
+        if session.account.waiting_for_room() {
+            return Ok(());
+        }
         // Advance the index and settle outgoing holds even on an empty response.
         // Resync refreshes only the affected addresses.
         let settled = session.refresh().await?;
@@ -272,7 +275,7 @@ impl Live {
                 if std::mem::take(&mut self.refused) {
                     return Ok(Exit::Refused);
                 }
-                if self.stale {
+                if self.stale && !session.account.waiting_for_room() {
                     self.stale = false;
                     let resynced = self.resync(&mut session, "recovered").await;
                     self.tolerate(resynced)?;
@@ -340,10 +343,12 @@ impl Live {
         if let Some(height) = cut {
             session.observe(height);
         }
-        if lagged {
+        // A cache out of room catches up in one resync after its wait.
+        if session.account.waiting_for_room() {
+            self.stale |= lagged || !dirty.is_empty();
+        } else if lagged {
             return self.resync(session, "lagged").await;
-        }
-        if !dirty.is_empty() {
+        } else if !dirty.is_empty() {
             let dirty = dirty.into_iter().collect::<Vec<_>>();
             self.catch_up(session, &dirty).await?;
         }

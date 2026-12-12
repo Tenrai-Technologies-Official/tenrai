@@ -69,6 +69,10 @@ impl OwnedCache {
     pub fn directory(&self) -> &Path {
         &self.session
     }
+
+    pub fn journal_path(&self) -> PathBuf {
+        self.session.join(format!("{DATABASE}-journal"))
+    }
 }
 
 impl Drop for OwnedCache {

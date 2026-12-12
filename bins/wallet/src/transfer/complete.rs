@@ -49,16 +49,33 @@ pub(crate) async fn reserve(
     prepared: &[Prepared],
     operation: &OperationLock,
 ) -> Result<()> {
-    check_reservable(session, prepared).await?;
+    let started = std::time::Instant::now();
+    let ready = check_reservable(session, prepared).await?;
+    let checked = started.elapsed();
     session.remember(
         prepared.iter().map(|step| step.sent.clone()).collect(),
         operation,
-    )
+    )?;
+    if prepared.len() >= super::TIMED_STEPS {
+        tracing::info!(
+            "found the node ready in {} ms, proved {} transactions again in {} ms and recorded them in {} ms",
+            ready.as_millis(),
+            prepared.len(),
+            checked.saturating_sub(ready).as_millis(),
+            started.elapsed().saturating_sub(checked).as_millis()
+        );
+    }
+    Ok(())
 }
 
-/// Node ready, signatures valid, request bound to its fingerprint, coins still the wallet's.
-async fn check_reservable(session: &mut Session, prepared: &[Prepared]) -> Result<()> {
+/// Confirms node readiness and verifies the prepared requests and selected inputs.
+async fn check_reservable(
+    session: &mut Session,
+    prepared: &[Prepared],
+) -> Result<std::time::Duration> {
+    let started = std::time::Instant::now();
     ready::before_sending(&session.service, session.sync_wait).await?;
+    let ready = started.elapsed();
     for step in prepared {
         step.signing.check()?;
         if let Some(request) = &step.request {
@@ -73,7 +90,7 @@ async fn check_reservable(session: &mut Session, prepared: &[Prepared]) -> Resul
         .flat_map(|step| step.selected.iter().copied())
         .collect::<Vec<_>>();
     session.verify_public_coins(&selected).await?;
-    Ok(())
+    Ok(ready)
 }
 
 /// Publish no executable bytes until all originals and claims are durably acknowledged.

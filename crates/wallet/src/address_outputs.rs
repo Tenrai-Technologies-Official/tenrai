@@ -40,6 +40,10 @@ pub enum AddressOutputsError {
     Budget,
     #[error("the local public coin cache rejected a row: {0}")]
     Cache(String),
+    #[error("the local public coin cache is out of room: {0}")]
+    CacheFull(String),
+    #[error("the wallet stops; the read goes on from its last commit at the next start")]
+    Stopped,
 }
 
 #[cfg(test)]

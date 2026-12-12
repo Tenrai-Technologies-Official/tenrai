@@ -6,7 +6,7 @@ mod bridges;
 mod fixture;
 mod http;
 mod registration;
-use fixture::{Proofs, input, output};
+use fixture::{Basis, Proofs, input, output};
 use http::{Reply, Server, replies};
 #[tokio::test]
 async fn exact_output_membership_under_genuine_quorum_settles_the_local_artifact() {

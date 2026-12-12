@@ -10,7 +10,17 @@ mod refunds;
 mod selected_inputs;
 mod work_rewards;
 pub(crate) use work_rewards::RewardEvidencePending;
-const PER_POLL: usize = 16;
+const PER_POLL: usize = 64;
+/// Initial checks before an open send starts backing off.
+const PROMPT_CHECKS: u32 = 8;
+const FIRST_WAIT: Duration = Duration::from_secs(3);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// When an open send is checked next.
+#[derive(Clone, Copy)]
+struct Check {
+    open: u32,
+    due: Instant,
+}
 #[derive(Clone)]
 pub(super) struct Intent {
     pub request: String,
@@ -24,7 +34,9 @@ pub(super) struct PublicState {
     pub intent: Option<Intent>,
     verifier: Option<PublicSendVerifier>,
     key: Option<(Hash384, u32)>,
-    after: Option<Hash384>,
+    checks: BTreeMap<Hash384, Check>,
+    /// Open sends whose reason to stay reserved was logged once.
+    warned: BTreeSet<Hash384>,
     registration: Option<(Hash384, RegistrationExecutionVerifier)>,
     /// The height of the anchor last kept beside the wallet file.
     kept_anchor: u64,
@@ -58,7 +70,8 @@ impl Session {
         let key = (self.chain_id(), self.account.account());
         if self.public_state.key != Some(key) {
             self.public_state.verifier = None;
-            self.public_state.after = None;
+            self.public_state.checks.clear();
+            self.public_state.warned.clear();
             self.public_state.registration = None;
             self.public_state.key = Some(key);
         }
@@ -155,20 +168,31 @@ impl Session {
             },
         };
         self.reload_outbox()?;
-        let mut ids = self
+        let now = Instant::now();
+        let ids = self
             .waiting()
             .map(|sent| sent.transaction_id)
+            .collect::<BTreeSet<_>>();
+        self.public_state.checks.retain(|id, _| ids.contains(id));
+        self.public_state.warned.retain(|id| ids.contains(id));
+        // The longest overdue first; a send never checked is due now.
+        let mut due = ids
+            .iter()
+            .map(|id| {
+                let at = self
+                    .public_state
+                    .checks
+                    .get(id)
+                    .map_or(now, |check| check.due);
+                (at, *id)
+            })
+            .filter(|(at, _)| *at <= now)
             .collect::<Vec<_>>();
-        ids.sort_unstable();
-        let split = self
-            .public_state
-            .after
-            .map_or(0, |after| ids.partition_point(|id| *id <= after));
-        ids.rotate_left(split);
-        ids.truncate(PER_POLL);
-        let waiting = ids
+        due.sort_unstable();
+        due.truncate(PER_POLL);
+        let waiting = due
             .into_iter()
-            .filter_map(|id| {
+            .filter_map(|(_, id)| {
                 self.waiting()
                     .find(|sent| sent.transaction_id == id)
                     .cloned()
@@ -200,7 +224,6 @@ impl Session {
         done: &mut Vec<(Sent, Settlement)>,
     ) -> Result<()> {
         let mut budget = FinalityPollBudget::default();
-        let mut head = None;
         // Coin enumeration can outlast point-proof retention.
         // Use the head as a locator and authenticate its quorum before settlement.
         let info = match tokio::time::timeout(budget.remaining(), self.service.info()).await {
@@ -218,53 +241,55 @@ impl Session {
                 .and_then(|verifier| verifier.verified_height())
                 .unwrap_or(0),
         );
+        // A durably closed send needs no certified head.
+        let mut open = Vec::with_capacity(waiting.len());
         for sent in waiting {
+            match self.public_closed(&sent)? {
+                Some(receipt) => done.push(self.finish_public_receipt(&sent, receipt)?),
+                None => open.push(sent),
+            }
+        }
+        if open.is_empty() || !self.public_verifier()? {
+            return Ok(());
+        }
+        let head = match self
+            .public_state
+            .verifier
+            .as_mut()
+            .expect("initialized verifier")
+            .head_with_budget(&self.service, target, &mut budget)
+            .await
+        {
+            Ok(Some(verified)) => verified,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                if let Some(conflict) = self
+                    .public_state
+                    .verifier
+                    .as_ref()
+                    .and_then(|verifier| verifier.conflict())
+                    .cloned()
+                {
+                    crate::private_pending::Journal::new(
+                        &self.vault_file,
+                        self.account.account(),
+                        conflict_key,
+                        self.private_journal_poison(),
+                    )?
+                    .record_public_conflict(&conflict)?;
+                    self.poison_public();
+                    return Err(error.into());
+                }
+                tracing::debug!("current public head remains unverified: {error}");
+                return Ok(());
+            }
+        };
+        let mut closures = vec![None; open.len()];
+        // Funding change identifies a body, never the complete paid-registration frame.
+        for (index, sent) in open.iter().enumerate() {
             if budget.expired() {
                 break;
             }
-            self.public_state.after = Some(sent.transaction_id);
-            if let Some(receipt) = self.public_closed(&sent)? {
-                done.push(self.finish_public_receipt(&sent, receipt)?);
-                continue;
-            }
-            if !self.public_verifier()? {
-                continue;
-            }
-            if head.is_none() {
-                match self
-                    .public_state
-                    .verifier
-                    .as_mut()
-                    .expect("initialized verifier")
-                    .head_with_budget(&self.service, target, &mut budget)
-                    .await
-                {
-                    Ok(Some(verified)) => head = Some(verified),
-                    Ok(None) => break,
-                    Err(error) => {
-                        if let Some(conflict) = self
-                            .public_state
-                            .verifier
-                            .as_ref()
-                            .and_then(|verifier| verifier.conflict())
-                            .cloned()
-                        {
-                            crate::private_pending::Journal::new(
-                                &self.vault_file,
-                                self.account.account(),
-                                conflict_key,
-                                self.private_journal_poison(),
-                            )?
-                            .record_public_conflict(&conflict)?;
-                            self.poison_public();
-                            return Err(error.into());
-                        }
-                        tracing::debug!("current public head remains unverified: {error}");
-                        break;
-                    }
-                }
-            }
-            // Funding change identifies a body, never the complete paid-registration frame.
             let mut closure = None;
             if sent.kind == PRIVATE_REGISTRATION_KIND {
                 if self.public_state.registration.is_none() {
@@ -288,7 +313,7 @@ impl Session {
                                 .as_mut()
                                 .expect("initialized verifier"),
                             &self.service,
-                            &sent,
+                            sent,
                             &mut budget,
                         )
                         .await
@@ -321,95 +346,163 @@ impl Session {
                     }
                 }
             }
-            if closure.is_none() {
-                match self
-                    .public_state
-                    .verifier
-                    .as_ref()
-                    .expect("verified initializer")
-                    .closure_at_with_budget(
-                        &self.service,
-                        &sent,
-                        head.expect("certified batch head"),
-                        &mut budget,
-                    )
-                    .await
-                {
-                    Ok(proof) => closure = proof,
-                    Err(error) => {
-                        tracing::debug!(
-                            "public send {} remains reserved: {error}",
-                            sent.transaction_id.to_hex()
-                        );
-                        // One unreachable service cannot multiply its timeout by the pending count.
-                        if error.is_transient() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
+            closures[index] = closure;
+        }
+        // Share presence pages at the same certified head.
+        let pending = (0..open.len())
+            .filter(|index| closures[*index].is_none())
+            .collect::<Vec<_>>();
+        let sends = pending
+            .iter()
+            .map(|index| open[*index].clone())
+            .collect::<Vec<_>>();
+        let verifier = self
+            .public_state
+            .verifier
+            .as_ref()
+            .expect("verified initializer");
+        let judged = match verifier
+            .closures_at_with_budget(&self.service, &sends, head, &mut budget)
+            .await
+        {
+            Ok(judged) => judged,
+            // Keep the timeout shared across pending sends.
+            Err(error) if error.is_transient() => {
+                tracing::debug!("public sends remain reserved: {error}");
+                return Ok(());
             }
-            let Some(closure) = closure else {
-                // Preparation may refresh a stale cache before checking the caller's fingerprint.
-                // Background polls can retry here. Explicit recovery submits its own POST.
-                if retry {
-                    self.retry_public(&sent, target, &budget).await;
+            // Check separately to isolate an unavailable send.
+            Err(_) => {
+                let mut judged = Vec::with_capacity(sends.len());
+                for sent in &sends {
+                    if budget.expired() {
+                        break;
+                    }
+                    judged.push(
+                        verifier
+                            .closure_at_with_budget(&self.service, sent, head, &mut budget)
+                            .await,
+                    );
                 }
+                judged
+            }
+        };
+        let mut reasons = Vec::new();
+        for (index, result) in pending.iter().zip(judged) {
+            match result {
+                Ok(proof) => closures[*index] = proof,
+                Err(error) => reasons.push((*index, error.to_string())),
+            }
+        }
+        for (index, reason) in reasons {
+            self.note_reserved(&open[index], &reason);
+        }
+        let mut unresolved = Vec::new();
+        for (sent, closure) in open.iter().zip(closures) {
+            let Some(closure) = closure else {
+                unresolved.push(sent.clone());
                 continue;
             };
             let receipt = match self.with_public_account_journal(sent.account, |journal| {
-                journal.close_public(&sent, &closure)
+                journal.close_public(sent, &closure)
             }) {
                 Ok(receipt) => receipt,
                 Err(error) if error.is::<UnknownPublicArchiveFull>() => {
-                    tracing::debug!(
-                        "public send {} stays reserved while the unknown archive is full",
-                        sent.transaction_id.to_hex()
+                    self.note_reserved(
+                        sent,
+                        "its unknown outcome cannot be archived while the archive is full",
                     );
+                    unresolved.push(sent.clone());
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            done.push(self.finish_public_receipt(&sent, receipt)?);
+            done.push(self.finish_public_receipt(sent, receipt)?);
+        }
+        self.checked(&unresolved);
+        // Preparation may refresh a stale cache before checking the caller's fingerprint.
+        // Background polls can retry here. Explicit recovery submits its own POST.
+        if retry {
+            self.retry_public(&unresolved, target, &budget).await;
         }
         Ok(())
     }
-    async fn retry_public(&mut self, sent: &Sent, target: u64, budget: &FinalityPollBudget) {
-        if sent.kind == crate::refund_watch::KIND
-            || budget.expired()
-            || self.wallet.gate().is_locked()
-        {
-            return;
+    /// Logs once per send why it stays reserved.
+    fn note_reserved(&mut self, sent: &Sent, reason: &str) {
+        if self.public_state.warned.insert(sent.transaction_id) {
+            tracing::warn!(
+                "public {} {} stays reserved: {reason}",
+                sent.kind,
+                sent.transaction_id.to_hex()
+            );
+        } else {
+            tracing::debug!(
+                "public send {} remains reserved: {reason}",
+                sent.transaction_id.to_hex()
+            );
         }
-        let unknown = BTreeSet::from([sent.transaction_id]);
+    }
+    /// Schedules the next check of sends that stayed open.
+    fn checked(&mut self, open: &[Sent]) {
         let now = Instant::now();
-        if due_resends(std::iter::once(sent), &unknown, target, &self.resent, now).is_empty() {
+        for sent in open {
+            let check = self
+                .public_state
+                .checks
+                .entry(sent.transaction_id)
+                .or_insert(Check { open: 0, due: now });
+            check.open = check.open.saturating_add(1);
+            check.due = now + wait_after(check.open);
+        }
+    }
+    async fn retry_public(&mut self, open: &[Sent], target: u64, budget: &FinalityPollBudget) {
+        if budget.expired() || self.wallet.gate().is_locked() {
             return;
         }
-        // The node's answer only spares a resend; it never releases a hold.
-        if let Ok(Ok(batch)) = tokio::time::timeout(
-            budget.remaining(),
-            self.service.statuses(&[sent.transaction_id]),
-        )
-        .await
-            && batch
-                .statuses
-                .iter()
-                .any(|status| status.transaction_id.hash() == sent.transaction_id)
-        {
+        let now = Instant::now();
+        let candidates = open
+            .iter()
+            .filter(|sent| sent.kind != crate::refund_watch::KIND)
+            .filter(|sent| {
+                let unknown = BTreeSet::from([sent.transaction_id]);
+                !due_resends(std::iter::once(*sent), &unknown, target, &self.resent, now).is_empty()
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
             return;
         }
+        let ids = candidates
+            .iter()
+            .map(|sent| sent.transaction_id)
+            .collect::<Vec<_>>();
+        // Advisory status can defer a resend. Releasing inputs requires certified closure.
+        let known =
+            match tokio::time::timeout(budget.remaining(), self.service.statuses(&ids)).await {
+                Ok(Ok(batch)) => batch
+                    .statuses
+                    .iter()
+                    .map(|status| status.transaction_id.hash())
+                    .collect::<BTreeSet<_>>(),
+                _ => BTreeSet::new(),
+            };
         // Original artifacts came from the authenticated active set. Retry never plans or signs.
-        self.resent.insert(sent.transaction_id, now);
-        match tokio::time::timeout(
-            budget.remaining(),
-            self.service.submit_signed_object_once(sent),
-        )
-        .await
-        {
-            Ok(Ok(id)) if id == sent.transaction_id => {}
-            result => {
-                tracing::debug!("original public retry remains uncertain and reserved: {result:?}")
+        for sent in candidates {
+            if known.contains(&sent.transaction_id) || budget.expired() {
+                continue;
+            }
+            self.resent.insert(sent.transaction_id, now);
+            match tokio::time::timeout(
+                budget.remaining(),
+                self.service.submit_signed_object_once(sent),
+            )
+            .await
+            {
+                Ok(Ok(id)) if id == sent.transaction_id => {}
+                result => {
+                    tracing::debug!(
+                        "original public retry remains uncertain and reserved: {result:?}"
+                    )
+                }
             }
         }
     }
@@ -468,5 +561,14 @@ impl Session {
     }
 }
 
+/// How long a send waits for its next check after it stayed open `open` times.
+fn wait_after(open: u32) -> Duration {
+    match open.checked_sub(PROMPT_CHECKS) {
+        None => Duration::ZERO,
+        Some(doublings) => FIRST_WAIT
+            .saturating_mul(1_u32.checked_shl(doublings.min(16)).unwrap_or(u32::MAX))
+            .min(LONGEST_WAIT),
+    }
+}
 #[cfg(test)]
 pub(crate) mod tests;

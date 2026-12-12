@@ -65,6 +65,7 @@ impl Fixture {
             names: BTreeMap::new(),
             indexed_height: 0,
             spent: Vec::new(),
+            room: Default::default(),
         };
         value
             .derive(&self.wallet, AddressBranch::Receive, 0)
@@ -75,6 +76,9 @@ impl Fixture {
         value
     }
     pub async fn attach(&self, account: &mut Account) -> bool {
+        self.try_attach(account).await.unwrap()
+    }
+    pub async fn try_attach(&self, account: &mut Account) -> Result<bool, AccountError> {
         let scope = self.scope(account.account);
         let inventory = inventory::Inventory::retained_in(
             &self.directory,
@@ -106,7 +110,6 @@ impl Fixture {
                 inventory,
             )
             .await
-            .unwrap()
     }
     pub async fn seed(&self, account: &mut Account) {
         account.begin_cache_update().await.unwrap();

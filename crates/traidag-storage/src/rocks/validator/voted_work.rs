@@ -96,7 +96,7 @@ pub enum VotedWorkError {
 
 #[cfg(feature = "test-support")]
 thread_local! {
-    static VOTED_WORK_SYNC_TEST_HOOK: std::cell::RefCell<Option<super::DurabilityTestHook>> =
+    static VOTED_WORK_RETIREMENT_TEST_HOOK: std::cell::RefCell<Option<super::DurabilityTestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -366,7 +366,7 @@ impl TraiDagStore {
     }
 
     /// Drops custody up to an installed height, atomically with its quota counters
-    /// and durable closed-height boundary. A racing old writer cannot recreate it.
+    /// and closed-height boundary. A racing old writer cannot recreate it.
     pub fn prune_voted_work(&self, height: u64) -> Result<(), VotedWorkError> {
         let _guard = self
             .availability_journal_lock
@@ -403,10 +403,11 @@ impl TraiDagStore {
             height.max(closed_through).to_be_bytes(),
         );
         #[cfg(feature = "test-support")]
-        if let Some(before) = VOTED_WORK_SYNC_TEST_HOOK.with(|hook| hook.take()) {
-            super::DURABILITY_TEST_HOOK.with(|hook| assert!(hook.replace(Some(before)).is_none()));
+        if let Some(before) = VOTED_WORK_RETIREMENT_TEST_HOOK.with(|hook| hook.take()) {
+            before()?;
         }
-        self.write_sync(batch)?;
+        // After a crash, the durable head tells startup which custody to retire.
+        self.write_unsynced(batch)?;
         if up_to <= height {
             let _ = self.voted_work_up_to.compare_exchange(
                 up_to,
@@ -420,10 +421,10 @@ impl TraiDagStore {
 
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub fn before_voted_work_sync_for_test(
+    pub fn before_voted_work_retirement_for_test(
         hook: impl FnOnce() -> Result<(), StoreError> + 'static,
     ) {
-        VOTED_WORK_SYNC_TEST_HOOK
+        VOTED_WORK_RETIREMENT_TEST_HOOK
             .with(|slot| assert!(slot.replace(Some(Box::new(hook))).is_none()));
     }
 

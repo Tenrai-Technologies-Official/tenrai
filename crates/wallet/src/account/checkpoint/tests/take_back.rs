@@ -41,17 +41,17 @@ async fn an_update_that_failed_after_writing_takes_the_last_commit_back_without_
     let f = Fixture::new();
     let (mut account, address) = seeded(&f).await;
     account.begin_cache_update().await.unwrap();
-    assert!(account.apply(&received_and_spent(&address)));
+    assert!(account.apply(&received_and_spent(&address)).unwrap());
     assert_eq!(account.totals.total(), 250);
     let streams = row_streams();
     account.begin_cache_update().await.unwrap();
     assert_eq!(row_streams(), streams);
     assert_eq!((account.totals.total(), account.totals.outputs()), (300, 2));
     assert_eq!(account.holdings.len().unwrap(), 2);
-    assert!(account.holding(old_outpoint()).unwrap().is_some());
+    assert!(account.holdings.get(old_outpoint()).unwrap().is_some());
     assert_eq!(account.indexed_height, 5);
     // The update applied again on top of the taken-back state commits it like the first time.
-    assert!(account.apply(&received_and_spent(&address)));
+    assert!(account.apply(&received_and_spent(&address)).unwrap());
     for address in account.addresses() {
         account.synced.insert(address, 6);
     }
@@ -69,7 +69,7 @@ async fn a_state_the_store_does_not_describe_falls_back_to_reading_every_row() {
     let f = Fixture::new();
     let (mut account, address) = seeded(&f).await;
     account.begin_cache_update().await.unwrap();
-    assert!(account.apply(&received_and_spent(&address)));
+    assert!(account.apply(&received_and_spent(&address)).unwrap());
     // A taken-back state that disagrees with the sealed checkpoint must not be trusted.
     account
         .checkpoint
@@ -85,7 +85,7 @@ async fn a_state_the_store_does_not_describe_falls_back_to_reading_every_row() {
     assert_eq!(row_streams(), streams + 1);
     assert_eq!((account.totals.total(), account.totals.outputs()), (300, 2));
     assert_eq!(account.synced.get(&address).copied(), Some(5));
-    assert!(account.holding(old_outpoint()).unwrap().is_some());
+    assert!(account.holdings.get(old_outpoint()).unwrap().is_some());
 }
 
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn a_failed_update_after_a_chunk_commit_takes_back_that_chunk() {
     let f = Fixture::new();
     let (mut account, address) = seeded(&f).await;
     account.begin_cache_update().await.unwrap();
-    assert!(account.apply(&received_and_spent(&address)));
+    assert!(account.apply(&received_and_spent(&address)).unwrap());
     account
         .save_progress(&address, None, Some(6))
         .await
@@ -111,6 +111,6 @@ async fn a_failed_update_after_a_chunk_commit_takes_back_that_chunk() {
         (account.totals.total(), account.totals.outputs()),
         committed
     );
-    assert!(account.holding(old_outpoint()).unwrap().is_none());
+    assert!(account.holdings.get(old_outpoint()).unwrap().is_none());
     assert_eq!(account.synced.get(&address).copied(), Some(6));
 }

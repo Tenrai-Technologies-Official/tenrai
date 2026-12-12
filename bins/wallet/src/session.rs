@@ -34,11 +34,15 @@ mod public_budget;
 mod public_requests;
 pub(crate) mod public_settlement;
 mod registration;
+mod settled;
 pub(crate) use pending::*;
 pub(crate) use public_settlement::RewardEvidencePending;
+pub(crate) use settled::SettledSpends;
 
 const LOCK_WAIT: Duration = Duration::from_secs(15);
 const LOCK_POLL: Duration = Duration::from_millis(100);
+/// Refreshing the account or settling pending sends this long logs how long it took.
+const SLOW_STEP: Duration = Duration::from_secs(1);
 
 pub(crate) struct Session {
     pub(crate) wallet: crate::signing::SigningWallet,
@@ -64,23 +68,19 @@ pub(crate) struct Session {
     registration_trust: Option<tenrai_traidag::TrustedGenesisFinalityBundle>,
     public_state: public_settlement::PublicState,
     public_spend_floor: u64,
-    /// Inputs of this wallet's sends that settled final before the account saw them spent.
-    settled_spends: BTreeSet<OutPoint>,
+    settled_spends: SettledSpends,
 }
-
-/// More own inputs than this waiting for the account to see them spent are forgotten.
-const MAX_SETTLED_SPENDS: usize = 65_536;
 
 /// Outputs that left the account without a send of this wallet: neither reserved by one on its way nor
 /// spent by one that settled final before the account saw it; each of those is taken off `settled`.
 fn foreign_spends(
     spent: Vec<OutPoint>,
     reserved: &BTreeSet<OutPoint>,
-    settled: &mut BTreeSet<OutPoint>,
+    settled: &mut SettledSpends,
 ) -> Vec<OutPoint> {
     spent
         .into_iter()
-        .filter(|outpoint| !reserved.contains(outpoint) && !settled.remove(outpoint))
+        .filter(|outpoint| !reserved.contains(outpoint) && !settled.take(outpoint))
         .collect()
 }
 
@@ -247,6 +247,8 @@ impl Session {
             .await?;
         let outbox_path = Outbox::path(vault_file);
         let outbox = Outbox::default();
+        let settled_spends =
+            SettledSpends::open(vault_file, account.account(), info.chain_id.hash());
         let mut session = Self {
             wallet: crate::signing::SigningWallet::new(wallet),
             service,
@@ -268,7 +270,7 @@ impl Session {
             registration_trust: Some(trusted),
             public_state: public_settlement::PublicState::default(),
             public_spend_floor: 0,
-            settled_spends: BTreeSet::new(),
+            settled_spends,
         };
         session.reload_private_pending()?;
         session.public_archive_identity()?;
@@ -347,7 +349,16 @@ impl Session {
     }
 
     async fn refresh_with(&mut self, operation: Option<&OperationLock>) -> Result<Settled> {
+        let started = Instant::now();
         self.account.refresh(&self.service).await?;
+        let took = started.elapsed();
+        if took >= SLOW_STEP {
+            tracing::info!(
+                "refreshed the account to height {} in {} ms",
+                self.account.indexed_height(),
+                took.as_millis()
+            );
+        }
         self.check_spends();
         self.observe(self.account.indexed_height());
         self.settle_with(operation).await
@@ -361,6 +372,7 @@ impl Session {
         }
         let reserved = self.reserved();
         let foreign = foreign_spends(spent, &reserved, &mut self.settled_spends);
+        self.settled_spends.save();
         if foreign.is_empty() {
             return;
         }
@@ -392,17 +404,18 @@ impl Session {
         if waiting.is_empty() {
             return Ok(Settled::default());
         }
+        let started = Instant::now();
         let done = self.settle_public(operation).await?;
         // A finality proof can arrive before the account index sees the spend.
         // Keep the inputs tagged as this wallet's outgoing payment until then.
-        if self.settled_spends.len() > MAX_SETTLED_SPENDS {
-            self.settled_spends.clear();
-        }
-        self.settled_spends.extend(
-            done.iter()
-                .filter(|(_, outcome)| *outcome == Settlement::Finalized)
-                .flat_map(|(sent, _)| sent.spends.iter().copied()),
-        );
+        let unseen = done
+            .iter()
+            .filter(|(_, outcome)| *outcome == Settlement::Finalized)
+            .flat_map(|(sent, _)| sent.spends.iter().copied())
+            .filter(|point| !matches!(self.account.holding(*point), Ok(None)))
+            .collect::<Vec<_>>();
+        self.settled_spends.settle(unseen);
+        self.settled_spends.save();
         let statuses = match self.service.statuses(&waiting).await {
             Ok(batch) => batch.statuses,
             Err(error) => {
@@ -410,6 +423,15 @@ impl Session {
                 Vec::new()
             }
         };
+        let took = started.elapsed();
+        if took >= SLOW_STEP {
+            tracing::info!(
+                "checked {} pending sends and closed {} in {} ms",
+                waiting.len(),
+                done.len(),
+                took.as_millis()
+            );
+        }
         // Display status cannot release holds.
         Ok(Settled { statuses, done })
     }

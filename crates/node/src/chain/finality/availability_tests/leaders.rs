@@ -105,7 +105,7 @@ fn voted_work_lets_a_restarted_committee_finish_its_height() {
 }
 
 #[test]
-fn voted_work_sync_leaves_the_engine_free_and_failure_keeps_the_cut() {
+fn voted_work_retirement_leaves_the_engine_free_and_failure_keeps_the_cut() {
     use std::{cell::Cell, rc::Rc};
     use tenrai_traidag_storage::{StoreError, TraiDagStore, VotedWorkError};
 
@@ -132,10 +132,10 @@ fn voted_work_sync_leaves_the_engine_free_and_failure_keeps_the_cut() {
     store
         .record_voted_work(height + 1, [(&header, &body)])
         .unwrap();
-    let reached_sync = Rc::new(Cell::new(false));
-    let reached = Rc::clone(&reached_sync);
+    let reached_retirement = Rc::new(Cell::new(false));
+    let reached = Rc::clone(&reached_retirement);
     let during_cleanup = Arc::clone(&shared);
-    TraiDagStore::before_voted_work_sync_for_test(move || {
+    TraiDagStore::before_voted_work_retirement_for_test(move || {
         reached.set(true);
         assert!(during_cleanup.try_write().is_ok());
         let installed = chain.try_finalized_head().unwrap();
@@ -148,14 +148,14 @@ fn voted_work_sync_leaves_the_engine_free_and_failure_keeps_the_cut() {
                 .is_some()
         );
         Err(StoreError::Io(std::io::Error::other(
-            "voted work sync failed",
+            "voted work retirement failed",
         )))
     });
 
     let FinalityProgress::Finalized(head) = finality.drive().unwrap() else {
-        panic!("a failed custody sync must leave the certified cut finalized");
+        panic!("a failed custody retirement must leave the certified cut finalized");
     };
-    assert!(reached_sync.get());
+    assert!(reached_retirement.get());
     assert_eq!(head.height(), height);
     assert_eq!(finality.position().0, height + 1);
     assert!(

@@ -242,7 +242,7 @@ impl Fixture {
             registration_trust: Some(fixture_trust()),
             public_state: public_settlement::PublicState::default(),
             public_spend_floor: 0,
-            settled_spends: BTreeSet::new(),
+            settled_spends: SettledSpends::default(),
         };
         session.reload_private_pending().unwrap();
         session.reload_public_pending().unwrap();

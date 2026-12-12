@@ -43,6 +43,7 @@ pub(super) fn state(session: Session) -> State {
         private_prover: None,
         private_accept_unreviewed: false,
         private_scan: tokio::sync::Mutex::new(()),
+        status: crate::daemon::StatusCache::default(),
     }
 }
 pub(super) async fn enroll(

@@ -1,7 +1,12 @@
 use super::*;
+mod fill;
 mod fixture;
 mod http;
 mod progress;
+mod replace;
+mod room;
+mod row_hashes;
+mod scale;
 mod take_back;
 use fixture::{Fixture, record};
 
@@ -27,14 +32,18 @@ async fn completed_cache_reopens_all_rows_but_never_publishes_a_balance_before_r
         .unwrap()
         .address;
     let old = record(1, 100, 3).outpoint;
-    assert!(reopened.apply(&tenrai_client_api::AddressChange {
-        address: address.clone(),
-        finalized_height: 6,
-        received: vec![record(3, 50, 6)],
-        spent: vec![old],
-        balance: tenrai_client_api::AtomAmount::new(250),
-        utxos: 2
-    }));
+    assert!(
+        reopened
+            .apply(&tenrai_client_api::AddressChange {
+                address: address.clone(),
+                finalized_height: 6,
+                received: vec![record(3, 50, 6)],
+                spent: vec![old],
+                balance: tenrai_client_api::AtomAmount::new(250),
+                utxos: 2
+            })
+            .unwrap()
+    );
     for address in reopened.addresses() {
         reopened.synced.insert(address, 6);
     }

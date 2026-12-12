@@ -596,9 +596,9 @@ fn check_received_cut_voted_work_retirement(sync_owner: Option<u64>) {
         .record_voted_work(height + 1, [(&header, &body)])
         .unwrap();
     let shared = host.shared_engine();
-    let reached_sync = Rc::new(Cell::new(false));
-    let reached = Rc::clone(&reached_sync);
-    TraiDagStore::before_voted_work_sync_for_test(move || {
+    let reached_retirement = Rc::new(Cell::new(false));
+    let reached = Rc::clone(&reached_retirement);
+    TraiDagStore::before_voted_work_retirement_for_test(move || {
         reached.set(true);
         assert!(shared.try_write().is_ok());
         // Another worker may hold the install lock for a moment; retirement itself must not.
@@ -622,7 +622,7 @@ fn check_received_cut_voted_work_retirement(sync_owner: Option<u64>) {
                 .is_some()
         );
         Err(StoreError::Io(std::io::Error::other(
-            "voted work sync failed",
+            "voted work retirement failed",
         )))
     });
     let accept = match sync_owner {
@@ -630,7 +630,7 @@ fn check_received_cut_voted_work_retirement(sync_owner: Option<u64>) {
         None => host.submit_cut(announced),
     };
     assert_eq!(accept.unwrap(), Acceptance::Accepted);
-    assert!(reached_sync.get());
+    assert!(reached_retirement.get());
     assert_eq!(
         FinalizedHead::from_candidate(cuts.try_recv().unwrap().candidate),
         desired

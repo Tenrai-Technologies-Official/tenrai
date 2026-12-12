@@ -38,6 +38,42 @@ async fn fixture() -> (Harness, Session, Coin) {
     (harness, session, coin)
 }
 #[tokio::test]
+async fn inputs_on_several_pages_are_proved_together_and_one_spent_record_still_refuses_them() {
+    let points = (0..17_u32)
+        .map(|output_index| tenrai_wire::OutPoint {
+            transaction_id: tenrai_primitives::Hash384([0x5a; 48]),
+            output_index,
+        })
+        .collect::<Vec<_>>();
+    let records = |lock| {
+        points
+            .iter()
+            .map(|point| {
+                UtxoRecord::new(*point, 100_000_000, lock, 1, UtxoSource::Regular).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let harness = Harness::with_wallet(|wallet| Proofs::new(9, |_| records(wallet.lock()))).await;
+    let mut session = harness.session().await;
+    let lock = session.wallet.get().unwrap().lock();
+    let coins = points
+        .iter()
+        .map(|point| Coin {
+            outpoint: *point,
+            amount: 100_000_000,
+            lock,
+            path: tenrai_wallet::DerivationPath::DEFAULT,
+        })
+        .collect::<Vec<_>>();
+    let owner = tenrai_primitives::Address::new(lock).to_text(session.network());
+    harness.coin_snapshots(&session.account.addresses(), &owner, &records(lock));
+    session.account.refresh(&session.service).await.unwrap();
+    session.verify_public_coins(&coins).await.unwrap();
+    harness.poison_presence(|value| value["proofs"][0]["record"] = serde_json::Value::Null);
+    assert!(session.verify_public_coins(&coins).await.is_err());
+    assert_eq!(harness.posts(), 0);
+}
+#[tokio::test]
 async fn genuine_current_input_facts_are_required_before_exporting_a_new_authorization() {
     let (harness, mut session, coin) = fixture().await;
     session.verify_public_coins(&[coin]).await.unwrap();

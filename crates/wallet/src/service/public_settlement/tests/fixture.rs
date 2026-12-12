@@ -76,6 +76,10 @@ impl Basis {
         }
     }
     pub fn sent(&self) -> Sent {
+        self.sent_spending(4, 5, 8)
+    }
+    /// A payment of two outputs that spends `point(first)` and `point(second)` and is valid up to `valid_until`.
+    pub fn sent_spending(&self, first: u8, second: u8, valid_until: u64) -> Sent {
         let signer = MlDsa65KeygenSeed::from_bytes([41; 32]);
         let lock = SpendLock::for_mldsa65(signer.public_key().as_bytes());
         let profile = self.rules.at(2);
@@ -88,8 +92,8 @@ impl Basis {
             profile.params_hash(),
             TransactionType::Payment,
             2,
-            8,
-            vec![point(4), point(5)],
+            valid_until,
+            vec![point(first), point(second)],
             vec![
                 TxOutput {
                     amount: 90_000_000,
@@ -123,7 +127,7 @@ impl Basis {
             sent: 180_000_000,
             fee: 20_000_000,
             change: vec![],
-            valid_until: 8,
+            valid_until,
             created_at_millis: 1,
             wire: wire.canonical_bytes(),
         }
@@ -322,8 +326,13 @@ impl Proofs {
         } else {
             basis.sent()
         };
+        let records = make(&sent);
+        Self::of(basis, height, sent, records)
+    }
+    /// One certified state at `height` that holds `records`, beside the sends that the basis made.
+    pub fn of(basis: Basis, height: u64, sent: Sent, records: Vec<UtxoRecord>) -> Self {
         let (mut map, mut nodes) = (UtxoMap::empty(), UtxoMemoryNodeStore::default());
-        for record in make(&sent) {
+        for record in records {
             let delta = map.insert(&nodes, record).unwrap();
             map = map.apply_to_memory_store(&mut nodes, &delta).unwrap();
         }

@@ -56,7 +56,9 @@ impl Account {
             .pages
             .checked_add(1)
             .ok_or(AccountError::Arithmetic)?;
-        if retained.pages >= MAX_CHUNK_PAGES {
+        if retained.pages >= MAX_CHUNK_PAGES
+            || self.holdings.journal_bytes()? >= inventory::journal_limit()
+        {
             self.persist_checkpoint(false).await?;
             self.holdings.begin_checkpoint()?;
             let retained = self
@@ -88,6 +90,9 @@ impl Account {
         };
         self.synced.remove(address);
         loop {
+            if crate::stop::stopping() {
+                return Err(inventory::checkpoint::stop_error());
+            }
             let rows = self.holdings.page(after, inventory::PAGE, Some(address))?;
             if rows.is_empty() {
                 self.totals.insert(address.to_owned(), (0, 0))?;

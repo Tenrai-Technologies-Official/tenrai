@@ -13,6 +13,7 @@ mod outbox;
 mod refund_watch;
 mod service;
 mod spend;
+mod stop;
 mod text;
 mod vault;
 
@@ -57,6 +58,7 @@ pub use spend::{
     sign_private_enter, sign_private_registration_funding, sign_with_operation_signers, unbond,
     withdraw,
 };
+pub use stop::request_stop;
 pub use text::{is_safe_text, is_unsafe_char, payload_preview, payload_text, printable};
 pub use vault::{
     AddressBranch, CreatedWallet, DerivationPath, LockedWallet, MnemonicWords, SigningPurpose,

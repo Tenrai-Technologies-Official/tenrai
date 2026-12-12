@@ -38,6 +38,7 @@ fn account() -> Account {
         names: BTreeMap::new(),
         indexed_height: 5,
         spent: Vec::new(),
+        room: Default::default(),
     };
     let mut total = 0_u128;
     for index in 0..1025 {

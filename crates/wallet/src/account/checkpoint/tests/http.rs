@@ -17,7 +17,10 @@ use tenrai_auth::{
         ResponseSigner, body_digest,
     },
 };
-use tenrai_client_api::{AddressChanges, AddressChangesRequest, ApiVersion, Network};
+use tenrai_client_api::{
+    AddressChange, AddressChanges, AddressChangesRequest, ApiVersion, AtomAmount, Hash384Hex,
+    Network, OutPointDto, UtxoRecord, UtxoSource,
+};
 
 struct Server {
     url: String,
@@ -32,6 +35,10 @@ impl Server {
     }
     /// A node whose address index stands at `indexed`.
     fn answering(chain: Hash384, indexed: u64) -> Self {
+        Self::changing(chain, indexed, Vec::new())
+    }
+    /// A node that reports `changes` above height 5.
+    fn changing(chain: Hash384, indexed: u64, changes: Vec<AddressChange>) -> Self {
         let signer = ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([73; 32]));
         let trust = crate::Trust {
             identity: *signer.identity(),
@@ -54,7 +61,7 @@ impl Server {
                 match listener.accept() {
                     Ok((socket, _)) => {
                         called.fetch_add(1, Ordering::Release);
-                        reply(socket, &signer, chain, indexed);
+                        reply(socket, &signer, chain, indexed, changes);
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -91,7 +98,13 @@ impl Drop for Server {
         }
     }
 }
-fn reply(mut socket: TcpStream, signer: &ResponseSigner, chain: Hash384, indexed: u64) {
+fn reply(
+    mut socket: TcpStream,
+    signer: &ResponseSigner,
+    chain: Hash384,
+    indexed: u64,
+    changes: Vec<AddressChange>,
+) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -138,7 +151,7 @@ fn reply(mut socket: TcpStream, signer: &ResponseSigner, chain: Hash384, indexed
         api_version: ApiVersion::V1,
         after_height: 5,
         indexed_height: indexed,
-        changes: Vec::new(),
+        changes,
         resync: Vec::new(),
     })
     .unwrap();
@@ -198,6 +211,90 @@ fn unreachable(trust: &crate::Trust) -> Service {
 
 fn row_streams() -> usize {
     inventory::ROW_STREAMS.with(std::cell::Cell::get)
+}
+
+#[tokio::test]
+async fn sqlite_full_in_a_refresh_rolls_back_waits_and_resumes_without_a_rescan() {
+    let f = Fixture::new();
+    let mut account = f.fresh(0);
+    f.attach(&mut account).await;
+    f.seed(&mut account).await;
+    let address = account
+        .at(&f.wallet, AddressBranch::Receive, 0)
+        .unwrap()
+        .address;
+    let change = AddressChange {
+        address: address.clone(),
+        finalized_height: 6,
+        received: (0..250u32)
+            .map(|index| UtxoRecord {
+                outpoint: OutPointDto {
+                    transaction_id: Hash384Hex::new(Hash384([0xb7; 48])),
+                    output_index: index,
+                },
+                amount: AtomAmount::new(10),
+                source: UtxoSource::Regular,
+                created_finalized_height: 6,
+            })
+            .collect(),
+        spent: Vec::new(),
+        balance: AtomAmount::new(300 + 2500),
+        utxos: 252,
+    };
+    let chain = f.trust.rules().chain_id();
+    // The page ceiling stays at the file's size: the first page the change needs is SQLITE_FULL.
+    let pages = account.holdings.page_count().unwrap();
+    inventory::PAGES_FOR_TEST.with(|ceiling| ceiling.set(Some(pages)));
+    let full = Server::changing(chain, 6, vec![change.clone()]);
+    let error = account.refresh(&full.service()).await.unwrap_err();
+    assert!(error.out_of_room(), "{error}");
+    assert!(account.waiting_for_room());
+    let silent = unreachable(&full.trust);
+    drop(full);
+    let streams = row_streams();
+    assert!(matches!(
+        account.refresh(&silent).await,
+        Err(AccountError::InventoryDisk)
+    ));
+    inventory::PAGES_FOR_TEST.with(|ceiling| ceiling.set(None));
+    account.room.until = Some(std::time::Instant::now());
+    let server = Server::changing(chain, 6, vec![change]);
+    account.refresh(&server.service()).await.unwrap();
+    assert_eq!(row_streams(), streams, "taken back, not read row by row");
+    assert!(account.read_progress(&address).is_none(), "not reset");
+    assert_eq!(account.total().unwrap(), 2800);
+    assert_eq!(account.outputs().unwrap(), 252);
+    assert_eq!(server.calls.load(Ordering::Acquire), 1);
+    drop(server);
+    drop(account);
+    let mut reopened = f.fresh(0);
+    assert!(f.attach(&mut reopened).await);
+    assert_eq!(row_streams(), streams + 1, "the reopen checks every row");
+    assert_eq!(reopened.totals.total(), 2800);
+    assert_eq!(reopened.indexed_height(), 6);
+}
+
+#[tokio::test]
+async fn a_cache_out_of_room_waits_before_it_asks_the_node_or_writes_again() {
+    let f = Fixture::new();
+    let mut account = f.fresh(0);
+    f.attach(&mut account).await;
+    f.seed(&mut account).await;
+    let server = Server::new(f.trust.rules().chain_id());
+    account.room.failed();
+    assert!(account.waiting_for_room());
+    let streams = row_streams();
+    assert!(matches!(
+        account.refresh(&server.service()).await,
+        Err(AccountError::InventoryDisk)
+    ));
+    assert_eq!(server.calls.load(Ordering::Acquire), 0);
+    assert_eq!(row_streams(), streams);
+    account.room.until = Some(std::time::Instant::now());
+    account.refresh(&server.service()).await.unwrap();
+    assert_eq!(server.calls.load(Ordering::Acquire), 1);
+    assert!(!account.waiting_for_room());
+    assert_eq!(account.room.delay, std::time::Duration::ZERO);
 }
 
 #[tokio::test]

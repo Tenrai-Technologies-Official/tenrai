@@ -74,6 +74,26 @@ pub(crate) struct State {
     pub(crate) private_accept_unreviewed: bool,
     /// One read of the private notes at a time: they share one saved state.
     pub(crate) private_scan: Mutex<()>,
+    /// Cached status for polls while the session is busy.
+    pub(crate) status: StatusCache,
+}
+
+/// Status snapshot and its capture time.
+#[derive(Default)]
+pub(crate) struct StatusCache(std::sync::Mutex<Option<(std::time::Instant, Doc)>>);
+
+impl StatusCache {
+    /// The latest status with `live`, when it is no older than `age`.
+    pub(crate) fn recent(&self, age: Duration, live: bool) -> Option<Doc> {
+        let kept = self.0.lock().ok()?;
+        let (at, doc) = kept.as_ref()?;
+        (at.elapsed() <= age).then(|| doc.clone().put("live", live))
+    }
+    pub(crate) fn keep(&self, doc: &Doc) {
+        if let Ok(mut kept) = self.0.lock() {
+            *kept = Some((std::time::Instant::now(), doc.clone()));
+        }
+    }
 }
 
 impl State {
@@ -124,6 +144,12 @@ pub(crate) async fn run(mut arguments: DaemonArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| crate::home::beside(&online.vault.file, ".token"));
     let token = token(&token_path)?;
+    // Let SQLite cache queries stop during startup and background refresh.
+    tokio::spawn(async {
+        if tenrai_platform::stop_requested().await.is_ok() {
+            tenrai_wallet::request_stop();
+        }
+    });
     tracing::info!(
         "opening {} and scanning account {}",
         online.vault.file.display(),
@@ -137,7 +163,12 @@ pub(crate) async fn run(mut arguments: DaemonArgs) -> Result<()> {
             online.account,
             None,
         );
-        match started.await {
+        // Interrupt cache reads before waiting for shutdown.
+        let Some(started) = unless_stopped(started, tenrai_platform::stop_requested()).await else {
+            tracing::info!("stopping while the wallet opens");
+            return Ok(());
+        };
+        match started {
             Ok(session) => break session,
             Err(error) if connect::transient(&error) => {
                 tracing::warn!(
@@ -195,6 +226,7 @@ pub(crate) async fn run(mut arguments: DaemonArgs) -> Result<()> {
         private_prover: arguments.prover.clone(),
         private_accept_unreviewed: arguments.accept_unreviewed,
         private_scan: Mutex::new(()),
+        status: StatusCache::default(),
     });
     let (stop, stopping) = watch::channel(false);
     tokio::spawn({
@@ -243,6 +275,21 @@ async fn stopped(mut stopping: watch::Receiver<bool>) {
     let _ = stopping.wait_for(|stop| *stop).await;
 }
 
+/// Cancels work at an await point when shutdown starts.
+async fn unless_stopped<T, S>(
+    work: impl Future<Output = T>,
+    stop: impl Future<Output = S>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = stop => None,
+        done = work => Some(done),
+    }
+}
+
+#[cfg(test)]
+mod start_tests;
+
 fn token(path: &Path) -> Result<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -285,7 +332,9 @@ pub(crate) async fn execute(
     if dry_run {
         return transfer::export_signed(session, &prepared, operation).await;
     }
+    let started = std::time::Instant::now();
     transfer::reserve(session, &prepared, operation).await?;
+    let reserved = started.elapsed();
     let mut results = Vec::with_capacity(prepared.len());
     let mut submitted = Vec::new();
     for (index, step) in prepared.iter().enumerate() {
@@ -315,6 +364,14 @@ pub(crate) async fn execute(
         let document = step.review.clone().put("submitted", true);
         state.emit("sent", document.clone());
         results.push(document);
+    }
+    if prepared.len() >= transfer::TIMED_STEPS {
+        tracing::info!(
+            "reserved {} transactions in {} ms and sent them in {} ms",
+            prepared.len(),
+            reserved.as_millis(),
+            started.elapsed().saturating_sub(reserved).as_millis()
+        );
     }
     Ok(results)
 }

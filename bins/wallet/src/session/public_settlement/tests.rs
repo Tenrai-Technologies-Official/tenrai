@@ -566,3 +566,15 @@ async fn a_slow_inventory_cohort_does_not_pin_financial_closure_to_an_old_point_
 mod selected_inputs;
 
 mod quotes;
+
+#[test]
+fn open_sends_are_checked_at_once_first_then_ever_less_often_up_to_five_minutes() {
+    for open in 1..PROMPT_CHECKS {
+        assert_eq!(super::wait_after(open), Duration::ZERO);
+    }
+    assert_eq!(super::wait_after(PROMPT_CHECKS), FIRST_WAIT);
+    assert_eq!(super::wait_after(PROMPT_CHECKS + 1), FIRST_WAIT * 2);
+    assert_eq!(super::wait_after(PROMPT_CHECKS + 5), FIRST_WAIT * 32);
+    assert_eq!(super::wait_after(PROMPT_CHECKS + 7), LONGEST_WAIT);
+    assert_eq!(super::wait_after(u32::MAX), LONGEST_WAIT);
+}

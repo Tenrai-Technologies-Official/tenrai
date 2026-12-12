@@ -472,6 +472,67 @@ fn installed_height_cannot_reopen_custody_after_empty_or_populated_pruning_and_r
     remove_test_directory(path);
 }
 
+#[test]
+fn a_power_cut_keeps_or_loses_a_retirement_whole_and_the_restart_closes_its_height() {
+    use crate::rocks::test_support::{power_cut_copy, wal_lengths};
+
+    let path = test_directory("voted-work-power-cut");
+    let profile = super::epoch_snapshot_tests::profile();
+    let genesis = GenesisDescriptor::new(profile, hash(5), hash(6), hash(7)).unwrap();
+    let limits = profile.execution_rules().work_body();
+    let installed = work(profile, 90);
+    let open = work(profile, 91);
+    let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
+    store
+        .record_voted_work(7, [(&installed.0, &installed.1)])
+        .unwrap();
+    store.record_voted_work(8, [(&open.0, &open.1)]).unwrap();
+    store.sync_logged().unwrap();
+    let before = wal_lengths(&path);
+
+    store.prune_voted_work(7).unwrap();
+    assert!(!store.has_logged_records());
+    assert!(
+        store.unsynced_through.load(Ordering::Acquire)
+            > store.durable_through.load(Ordering::Acquire)
+    );
+    assert!(matches!(
+        store.record_voted_work(7, [(&installed.0, &installed.1)]),
+        Err(VotedWorkError::ClosedHeight)
+    ));
+    // The store is never closed; each copy loses the log from another byte of the batch on.
+    let after = wal_lengths(&path);
+    let newest = after.keys().max().unwrap().clone();
+    let (start, end) = (before.get(&newest).copied().unwrap_or(0), after[&newest]);
+    assert!(end > start);
+    for cut in [start, start + 1, start.midpoint(end), end - 1, end] {
+        let mut kept = after.clone();
+        kept.insert(newest.clone(), cut);
+        let copy = power_cut_copy(&path, &kept, "voted-work-power-cut-copy");
+        let recovered = TraiDagStore::open_with_genesis(&copy, genesis).unwrap();
+        let retired = recovered.voted_work(7, limits).unwrap().is_empty();
+        assert_eq!(retired, cut == end, "cut at byte {cut}");
+        assert_eq!(usage(&recovered, 7).is_none(), retired, "cut at byte {cut}");
+        recovered.keep_only_voted_work(8).unwrap();
+        assert!(recovered.voted_work(7, limits).unwrap().is_empty());
+        assert_eq!(recovered.voted_work(8, limits).unwrap(), vec![open.clone()]);
+        assert!(matches!(
+            recovered.record_voted_work(7, [(&installed.0, &installed.1)]),
+            Err(VotedWorkError::ClosedHeight)
+        ));
+        drop(recovered);
+        remove_test_directory(copy);
+    }
+
+    store.sync_unsynced().unwrap();
+    assert!(
+        store.durable_through.load(Ordering::Acquire)
+            >= store.unsynced_through.load(Ordering::Acquire)
+    );
+    drop(store);
+    remove_test_directory(path);
+}
+
 /// The private items of a voted cut share the work's custody: kept masked across a restart, apart
 /// from the work's readers and quota, and gone with the work once their height is installed.
 #[test]

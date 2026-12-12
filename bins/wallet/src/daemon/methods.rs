@@ -572,12 +572,25 @@ pub(crate) async fn call(state: &State, method: &str, value: Value) -> Result<Va
     Ok(serde_json::to_value(&document).unwrap_or_default())
 }
 
+/// Maximum age of a cached status response.
+const STATUS_WHILE_BUSY: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
-    let mut session = state.session.lock().await;
+    // Status can use a snapshot. Spending still checks limits under the session lock.
+    let mut session = match state.session.try_lock() {
+        Ok(session) => session,
+        Err(_) => match state
+            .status
+            .recent(STATUS_WHILE_BUSY, state.live.load(Ordering::Relaxed))
+        {
+            Some(status) => return Ok(status),
+            None => state.session.lock().await,
+        },
+    };
     let _operation = session.begin(false).await?;
     let archive_id = session.public_archive_identity()?;
     let sync = session.service.sync().await.ok();
-    Ok(Doc::new()
+    let status = Doc::new()
         .put("version", env!("CARGO_PKG_VERSION"))
         .put("network", session.info.network.as_str())
         .put("chain_id", session.info.chain_id.to_hex())
@@ -587,7 +600,6 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
             session.service.trust().map(|trust| trust.identity_hex()),
         )
         .put("account", session.account.account())
-        .put("live", state.live.load(Ordering::Relaxed))
         .put("finalized_height", session.tip())
         .put("node_synced", sync.as_ref().map(|sync| sync.synced))
         .put("node_behind_by", sync.as_ref().map(|sync| sync.behind_by))
@@ -618,7 +630,9 @@ async fn status(state: &State, _: Nothing) -> Result<Doc, Fault> {
         )
         .put("unconfirmed_incoming", session.incoming.len())
         .put("started_at_millis", state.started_at_millis)
-        .doc("auto", state.auto.describe()))
+        .doc("auto", state.auto.describe());
+    state.status.keep(&status);
+    Ok(status.put("live", state.live.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]

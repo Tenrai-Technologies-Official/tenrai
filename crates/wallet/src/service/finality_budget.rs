@@ -2,6 +2,7 @@
 //! bounded by that time and by the epoch ends that really lie ahead.
 use super::ServiceError;
 use std::{future::Future, time::Duration};
+#[derive(Clone)]
 pub struct FinalityPollBudget {
     deadline: tokio::time::Instant,
 }

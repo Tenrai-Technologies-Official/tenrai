@@ -41,6 +41,39 @@ async fn streamed_current_outputs_survive_world_latency_and_same_cut_receipt_spe
     assert!(chain.height > 20);
 }
 #[tokio::test]
+async fn a_stop_ends_a_walk_and_a_history_range_before_their_next_page() {
+    let fake = Fake::new(3000, 0, 0, 0);
+    let (mut sink, mut budget) = (Sink::default(), 1_000_000);
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(true));
+    let walked = super::super::read_into(
+        &fake,
+        &fake.address(),
+        fake.lock(),
+        Network::Development,
+        &mut sink,
+        &mut budget,
+    )
+    .await;
+    let first = sink.rows.len();
+    let ranged =
+        super::super::advance_into(&fake, &fake.address(), 0, 1, &mut sink, &mut budget).await;
+    crate::stop::STOP_FOR_TEST.with(|stop| stop.set(false));
+    assert!(
+        matches!(walked, Err(AddressOutputsError::Stopped)),
+        "{walked:?}"
+    );
+    assert!(
+        matches!(ranged, Err(AddressOutputsError::Stopped)),
+        "{ranged:?}"
+    );
+    assert!(
+        first > 0 && first <= usize::from(MAX_UTXO_PAGE_LIMIT),
+        "only the first page"
+    );
+    assert_eq!(sink.rows.len(), first, "nothing after the stop");
+    assert_eq!(sink.resets, 1);
+}
+#[tokio::test]
 async fn streamed_history_is_not_limited_to_the_old_sixty_four_page_vector() {
     let mut fake = Fake::new(3000, 0, 0, 0);
     fake.storm = 20_000;
