@@ -379,10 +379,15 @@ fn bridge_info(
 
 fn log_settings(config: &BridgeConfig) {
     let vardiff = &config.vardiff;
-    let max = vardiff
-        .max
-        .as_ref()
-        .map_or("the network difficulty".to_owned(), format_difficulty);
+    let max = match (&vardiff.max, vardiff.allow_above_network) {
+        (Some(limit), true) => format_difficulty(limit),
+        (Some(limit), false) => format!(
+            "the lower of {} and the network difficulty",
+            format_difficulty(limit)
+        ),
+        (None, false) => "the network difficulty".to_owned(),
+        (None, true) => "the maximum representable difficulty".to_owned(),
+    };
     tracing::info!(
         "share difficulty starts at {}, stays between {} and {max}, aiming at one share every {} s",
         format_difficulty(&vardiff.start),

@@ -30,6 +30,7 @@ use tokio_rustls::{
 use tokio_util::codec::Framed;
 
 const REPLY_DEADLINE: Duration = Duration::from_secs(90);
+const HIGH_FIXED_DIFFICULTY: &str = "d=18446744073709551616";
 
 async fn solo(label: &str, devices: &[&str], tag: &str) {
     let node = Node::start(label).await;
@@ -190,6 +191,35 @@ async fn hybrid_mining_through_the_bridge_reaches_a_cut() {
     node.registered_block(ADDRESS, "e2e hybrid").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_mining_finds_a_block_with_a_harder_share_target() {
+    let node = Node::start("bridge-v1-hard-share").await;
+    let listen = start_bridge(
+        &node,
+        "--listen",
+        &["--allow-share-difficulty-above-network"],
+    )
+    .await;
+    let pool = format!("stratum+tcp://{listen}");
+    let tag = "e2e v1 hard share";
+    let log = mine(&[
+        "--stratum",
+        &pool,
+        "-a",
+        ADDRESS,
+        "--tag",
+        tag,
+        "--cpu-only",
+        "-t",
+        "2",
+        "-p",
+        HIGH_FIXED_DIFFICULTY,
+    ])
+    .await;
+    assert!(log.contains("authorized on"), "{log}");
+    node.registered_block(ADDRESS, tag).await;
+}
+
 fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
     let (cert, key) = (dir.join("bridge.crt"), dir.join("bridge.key"));
     assert!(tenrai_transport::create_self_signed(&cert, &key, &["localhost".to_owned()],).unwrap());
@@ -243,7 +273,7 @@ async fn mining_through_a_tls_bridge_reaches_a_cut() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mining_through_a_v2_bridge_reaches_a_cut() {
+async fn v2_mining_finds_a_block_with_a_harder_share_target() {
     let node = Node::start("bridge-v2").await;
     let dir = scratch("v2");
     let (cert, key) = certificate(&dir);
@@ -252,6 +282,7 @@ async fn mining_through_a_v2_bridge_reaches_a_cut() {
         "--listen-v2-tls",
         &[
             "--no-v1",
+            "--allow-share-difficulty-above-network",
             "--tls-cert",
             cert.to_str().unwrap(),
             "--tls-key",
@@ -272,6 +303,8 @@ async fn mining_through_a_v2_bridge_reaches_a_cut() {
         "--cpu-only",
         "-t",
         "2",
+        "-p",
+        HIGH_FIXED_DIFFICULTY,
     ])
     .await;
     assert!(

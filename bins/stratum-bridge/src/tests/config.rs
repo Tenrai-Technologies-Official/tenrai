@@ -304,6 +304,7 @@ fn chain_pins_limits_and_difficulties_are_validated() {
         config(&[]).unwrap().vardiff.share_interval,
         Duration::from_secs(20)
     );
+    assert!(!config(&[]).unwrap().vardiff.allow_above_network);
     assert!(config(&["--max-difficulty", "100", "--start-difficulty", "1000"]).is_err());
     assert!(config(&["--verify-concurrency", "65"]).is_err());
     assert!(config(&["--candidate-concurrency", "33"]).is_err());
@@ -319,7 +320,13 @@ fn a_config_file_is_read_and_the_command_line_wins() {
         std::env::temp_dir().join(format!("tenrai-bridge-config-{}.json", std::process::id()));
     std::fs::write(
         &path,
-        r#"{"listen": "127.0.0.1:3400", "autoban": true, "ban-time": 60, "start-difficulty": "1024"}"#,
+        r#"{
+            "listen": "127.0.0.1:3400",
+            "autoban": true,
+            "ban-time": 60,
+            "start-difficulty": "1024",
+            "allow-share-difficulty-above-network": true
+        }"#,
     )
     .unwrap();
     let cli = parse_cli(
@@ -341,6 +348,7 @@ fn a_config_file_is_read_and_the_command_line_wins() {
     );
     assert_eq!(config.ban.unwrap().duration, Duration::from_secs(90));
     assert_eq!(config.vardiff.start, ShareDifficulty::from_u64(1_024));
+    assert!(config.vardiff.allow_above_network);
     let _ = std::fs::remove_file(path);
 }
 

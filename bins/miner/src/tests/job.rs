@@ -49,6 +49,7 @@ fn the_search_target_is_the_easier_of_share_and_block() {
         base.tenq,
     );
     assert_eq!(harder.target, [0x10; 32]);
+    assert_eq!(harder.share_target, [0x01; 32]);
     assert!(harder.is_block(&[0x10; 32]) && !harder.is_block(&[0x11; 32]));
 }
 

@@ -140,9 +140,11 @@ pub struct Cli {
     pub min_difficulty: ShareDifficulty,
     #[arg(
         long,
-        help = "Highest share difficulty [default: the network difficulty]"
+        help = "Maximum share difficulty before applying the network cap"
     )]
     pub max_difficulty: Option<ShareDifficulty>,
+    #[arg(long, help = "Allow a share target stricter than the block target")]
+    pub allow_share_difficulty_above_network: bool,
     #[arg(
         long,
         value_name = "SECONDS",

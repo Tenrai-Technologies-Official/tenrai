@@ -19,6 +19,7 @@ pub(crate) struct Job {
     pub serial: u64,
     pub preimage: [u8; POW_PREIMAGE_BYTES],
     pub target: [u8; 32],
+    pub share_target: [u8; 32],
     pub block_target: [u8; 32],
     pub single_block: bool,
     pub prefix: Vec<u8>,
@@ -126,11 +127,13 @@ impl Job {
         prefix: Vec<u8>,
         tenq: TenQContext,
     ) -> Self {
+        let share_target = share_target.unwrap_or(block_target);
         Self {
             id,
             serial: 0,
             preimage,
-            target: share_target.map_or(block_target, |share| share.max(block_target)),
+            target: share_target.max(block_target),
+            share_target,
             block_target,
             single_block: false,
             prefix,

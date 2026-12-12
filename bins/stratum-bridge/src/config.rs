@@ -344,6 +344,7 @@ fn vardiff(cli: &Cli) -> Result<VardiffSettings> {
         min: cli.min_difficulty.clone(),
         max: cli.max_difficulty.clone(),
         share_interval: Duration::from_secs(cli.share_interval),
+        allow_above_network: cli.allow_share_difficulty_above_network,
     })
 }
 

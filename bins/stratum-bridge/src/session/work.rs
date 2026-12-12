@@ -2,7 +2,7 @@ use super::Session;
 use crate::jobs::Job;
 use anyhow::{Result, anyhow};
 use std::time::Instant;
-use tenrai_mining::stratum::{ServerMessage, difficulty_of, target_for};
+use tenrai_mining::stratum::{ServerMessage, difficulty_of};
 use tenrai_primitives::{Hash384, params::mining::WORK_REFRESH};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -136,14 +136,13 @@ where
             return Ok(None);
         };
         let payout = miner.payout;
-        self.vardiff.set_ceiling(&difficulty_of(&work.target()));
         let tag = self.bridge.tag.as_deref().unwrap_or(&self.tag);
         let issue = self
             .jobs
             .next_issue()
             .ok_or_else(|| anyhow!("Stratum job sequence exhausted"))?;
         let job = work.for_miner(payout, tag, issue)?;
-        let share_target = target_for(self.vardiff.difficulty()).max(job.target());
+        let share_target = self.vardiff.target_for_job(job.target());
         let notice = job.notice(share_target);
         let job_id = job.id();
         if let Err(error) = self.jobs.insert(job, share_target) {
@@ -153,7 +152,7 @@ where
         if let Some(miner) = &self.miner {
             self.bridge.stats.difficulty(
                 &miner.login,
-                self.vardiff.difficulty(),
+                &difficulty_of(&share_target),
                 self.vardiff.is_fixed(),
             );
         }

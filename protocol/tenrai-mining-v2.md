@@ -61,7 +61,7 @@ must match the chain ID in the setup reply; Mainnet miners also enforce the comp
 | SetupConnection first, once; the answer carries the nonce prefix and a pool's address | `mining.subscribe` |
 | OpenChannel; one channel per connection | `mining.authorize` |
 | SetTarget and NewJob | `mining.set_target`, `mining.notify` |
-| SubmitShare with a sequence number that grows by one per share | `mining.submit` |
+| SubmitShare for a nonce meeting either job target, with an increasing sequence number | `mining.submit` |
 | SubmitShares.Success with `accepted = 1` acknowledges `last_sequence_number` alone. A value greater than 1 acknowledges the unanswered shares up to that number. A value of 0 acknowledges nothing. SubmitShares.Error rejects one. | `true` or an error |
 | Reconnect before the server stops; a miner follows it to the same host only | |
 

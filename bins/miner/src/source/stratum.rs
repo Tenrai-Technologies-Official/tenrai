@@ -838,11 +838,11 @@ impl Session<'_> {
             "job {} at height {}, share difficulty {}",
             short(&job.id),
             notice.registration_height - 1,
-            format_difficulty(&difficulty_of(&job.target))
+            format_difficulty(&difficulty_of(&job.share_target))
         );
         let epoch = job.tenq.epoch();
         let light = job.tenq.dataset().is_none();
-        let share_difficulty = difficulty_of(&job.target).as_f64();
+        let share_difficulty = difficulty_of(&job.share_target).as_f64();
         let network_difficulty = difficulty_of(&job.block_target).as_f64();
         job.single_block = notice.single_block;
         job.set_empty_burst(burst);

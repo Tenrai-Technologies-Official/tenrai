@@ -1048,6 +1048,32 @@ async fn a_notice_becomes_prefixed_work_and_a_find_becomes_a_submit() {
 }
 
 #[tokio::test]
+async fn a_stricter_share_target_is_reported_without_hiding_block_candidates() {
+    let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
+    let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);
+    let mut session = session(&shared, &pool, &mut tenq);
+    session.handle(subscribed()).await.unwrap();
+    let mut notice = notice();
+    let share_target = [0x01; 32];
+    notice.share_target = hex::encode(share_target);
+    session.handle(ServerMessage::Notify(notice)).await.unwrap();
+
+    let job = work.current().unwrap();
+    assert_eq!(job.target, job.block_target);
+    let candidate = job.solution(0, 0, 1, job.block_target);
+    assert!(job.block_target > job.share_target && candidate.block);
+    assert!(matches!(
+        session.submit(candidate),
+        Some(ClientMessage::Submit { .. })
+    ));
+    let snapshot = stats.measure(Duration::from_secs(5), true);
+    assert_eq!(
+        snapshot.connection.share_difficulty,
+        Some(difficulty_of(&share_target).as_f64())
+    );
+}
+
+#[tokio::test]
 async fn a_job_the_server_no_longer_renews_is_set_aside_until_new_work() {
     let (settings, work, stats) = (settings(), Work::default(), cpu_stats());
     let (shared, pool, mut tenq) = (shared(&settings, &work, &stats), pool(), None);

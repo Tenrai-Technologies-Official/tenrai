@@ -65,7 +65,8 @@ When running with a validator, insert `-f compose.validator.yaml` before
 | `--no-tenq-prefetch` | off | Builds the next epoch's dataset only when the epoch starts, and share checks wait for it. By default it is built 1024 cuts ahead when 2 GiB and 512 MiB are free |
 | `--start-difficulty <D>` | 1048576 | First share difficulty of a connection |
 | `--min-difficulty <D>` | 50 | Lowest share difficulty |
-| `--max-difficulty <D>` | network difficulty | Highest share difficulty |
+| `--max-difficulty <D>` | | Maximum share difficulty before applying the network cap |
+| `--allow-share-difficulty-above-network` | off | Let share difficulty exceed block difficulty on this bridge |
 | `--share-interval <S>` | 20 | Time between two shares of one worker that vardiff aims for |
 | `--verify-concurrency <N>` | CPU count | Concurrent TenQ share checks, `0` for automatic |
 | `--candidate-concurrency <N>` | CPU count | Concurrent block submissions to the node, `0` for automatic |
@@ -103,7 +104,7 @@ settings and append to lists.
 | --- | --- | --- |
 | `<address>.<worker>` | bridge password, or anything without one | vardiff |
 | `<address>` | as above | vardiff, worker `default` |
-| `<address>.<worker>` | `d=131072` or `<password>,d=131072` | fixed, capped at the network difficulty |
+| `<address>.<worker>` | `d=131072` or `<password>,d=131072` | fixed within the configured bounds |
 
 ```
 tenrai-miner -a '<address>' --stratum stratum+tcp://127.0.0.1:28720 -w rig1
@@ -112,6 +113,12 @@ tenrai-miner -a '<address>' --stratum stratum2+tls://bridge:28722 -w rig1
 ```
 
 Worker names keep letters, digits, `.`, `_` and `-`, at most 32; anything else becomes `_`.
+
+The bridge caps share difficulty at the network difficulty by default. Enable
+`--allow-share-difficulty-above-network` for miners that submit hits matching
+either target. Valid block candidates are relayed even when they miss the
+share target. Those candidates are excluded from share-rate statistics and
+VarDiff samples.
 
 Miners briefly retain their current jobs while the node is catching up or unreachable.
 The bridge issues new jobs when the node is ready. For a lone development node, use
@@ -126,7 +133,7 @@ The bridge issues new jobs when the node is ready. For a lone development node, 
 | Wrong password | Rejected (24), connection closed |
 | Login without an address of the bridge's network | Rejected (27) |
 | Tag over 20 characters or outside letters, digits, spaces and `. _ - / : + @ # ( ) !` | Rejected (28) |
-| Nonce without the connection's prefix, duplicate, above the share target | Invalid share |
+| Nonce without the connection's prefix, duplicate, or hash above both targets | Invalid share |
 | More than 8 unchecked shares at once | Rejected (25); time and valid shares refill the budget |
 | More than `--max-clients-per-ip` connects a minute | Refused before TLS |
 | WebSocket message over 16 KiB or binary, handshake over 10 s | Connection closed |

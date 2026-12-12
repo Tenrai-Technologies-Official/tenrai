@@ -42,7 +42,7 @@ authentication, not a PQ certificate.
 | `pool_address` | A pool's blocks pay this address and the pool credits the login address; a miner takes such work only when its user allows pool mining (`tenrai-miner --pool`) |
 | `password` | The bridge password; `d=<n>` or `<password>,d=<n>` asks for a fixed share difficulty |
 | `header` | The 312-byte work header in hex, nonce all zero |
-| `target`, `share_target` | 32-byte big-endian targets in hex; the share target is never harder than `target` |
+| `target`, `share_target` | Independent block and share targets, both 32-byte big-endian values in hex |
 | `registration_height` | Finalized height of the work's anchor plus one |
 | `network` | `mainnet`, `testnet`, `testnet100` or `development` |
 
@@ -73,6 +73,10 @@ authentication, not a PQ certificate.
 | Block | Value ≤ `target`; the bridge submits it to the node |
 | Difficulty | `D` stands for the target `floor(2^256 / D) - 1`; difficulty 1 accepts every hash |
 
+A miner submits a nonce if its value meets either of the job's targets. The
+server can accept it as a block even when it misses the share target. A bridge
+may issue a stricter share target when configured for miners that check both.
+
 ## Errors
 
 | Code | Meaning | Miner reaction |
@@ -80,7 +84,7 @@ authentication, not a PQ certificate.
 | 20 | Unsupported request | |
 | 21 | Stale job | Count as stale |
 | 22 | Duplicate share | |
-| 23 | Above the share target | |
+| 23 | Above both targets | |
 | 24 | Unauthorized; a wrong password also closes the connection | Session ends |
 | 25 | Rate limited | |
 | 26 | Malformed | |

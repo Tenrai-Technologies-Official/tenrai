@@ -8,6 +8,7 @@ fn settings() -> VardiffSettings {
         min: ShareDifficulty::from_u64(10),
         max: None,
         share_interval: Duration::from_secs(10),
+        allow_above_network: false,
     }
 }
 
@@ -92,6 +93,29 @@ fn a_fixed_difficulty_is_kept_below_the_network() {
 }
 
 #[test]
+fn an_opted_in_bridge_keeps_its_share_difficulty_when_the_block_target_changes() {
+    let start = Instant::now();
+    let mut vardiff = Vardiff::new(
+        VardiffSettings {
+            allow_above_network: true,
+            max: Some(ShareDifficulty::from_u64(2_000)),
+            ..settings()
+        },
+        start,
+    );
+    let easy_block = target_for(&ShareDifficulty::from_u64(100));
+    let hard_block = target_for(&ShareDifficulty::from_u64(10_000));
+    assert_eq!(
+        vardiff.target_for_job(easy_block),
+        target_for(&ShareDifficulty::from_u64(1_000))
+    );
+    vardiff.fix(&ShareDifficulty::from_u64(5_000));
+    let fixed = target_for(&ShareDifficulty::from_u64(2_000));
+    assert_eq!(vardiff.target_for_job(easy_block), fixed);
+    assert_eq!(vardiff.target_for_job(hard_block), fixed);
+}
+
+#[test]
 fn a_rate_on_target_keeps_the_difficulty() {
     let start = Instant::now();
     let mut vardiff = Vardiff::new(settings(), start);
@@ -126,6 +150,7 @@ fn simulate(hashrate: f64, seed: u64) -> (f64, f64) {
             min: ShareDifficulty::from_u64(50),
             max: None,
             share_interval: Duration::from_secs(20),
+            allow_above_network: false,
         },
         start,
     );

@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use tenrai_mining::stratum::ShareDifficulty;
+use tenrai_mining::stratum::{ShareDifficulty, difficulty_of, target_for};
 use tenrai_primitives::params::mining::{
     VARDIFF_CONFIDENCE, VARDIFF_HISTORY_SHARES, VARDIFF_MAX_STEP, VARDIFF_MIN_SHARES,
     VARDIFF_TOLERANCE_PERCENT,
@@ -11,6 +11,7 @@ pub struct VardiffSettings {
     pub min: ShareDifficulty,
     pub max: Option<ShareDifficulty>,
     pub share_interval: Duration,
+    pub allow_above_network: bool,
 }
 
 /// Per-worker share difficulty: the shares since the last change measure the hashrate, and the
@@ -61,15 +62,22 @@ impl Vardiff {
         self.fixed
     }
 
-    /// A miner-chosen difficulty; it still stops at the network difficulty.
+    /// Apply a fixed request within the session's limits.
     pub(crate) fn fix(&mut self, difficulty: &ShareDifficulty) {
         self.fixed = true;
         self.wanted = self.settings.clamp(difficulty);
         self.difficulty = self.wanted.clone().min(self.ceiling.clone());
     }
 
-    /// Shares never get harder than a block, so every block is also a share.
-    pub(crate) fn set_ceiling(&mut self, network: &ShareDifficulty) {
+    pub(crate) fn target_for_job(&mut self, block_target: [u8; 32]) -> [u8; 32] {
+        if self.settings.allow_above_network {
+            return target_for(self.difficulty());
+        }
+        self.set_ceiling(&difficulty_of(&block_target));
+        target_for(self.difficulty()).max(block_target)
+    }
+
+    fn set_ceiling(&mut self, network: &ShareDifficulty) {
         let limit = self
             .settings
             .max
@@ -79,8 +87,7 @@ impl Vardiff {
         self.difficulty = self.wanted.clone().min(self.ceiling.clone());
     }
 
-    /// Counts a submitted share at the difficulty it was mined for, checked or not, so a flood
-    /// raises the difficulty quickly.
+    /// Count a verified share at its assigned difficulty.
     pub(crate) fn record(
         &mut self,
         now: Instant,

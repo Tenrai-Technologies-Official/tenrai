@@ -24,7 +24,7 @@ use tokio::{
 const VERIFY_WAIT: Duration = Duration::from_secs(2);
 
 struct Accepted {
-    difficulty: ShareDifficulty,
+    share_difficulty: Option<ShareDifficulty>,
     block: Option<(Job, WorkHeader)>,
 }
 
@@ -79,9 +79,11 @@ where
                         }
                     }
                 }
-                self.bridge
-                    .stats
-                    .share(&login, self.protocol, Share::Valid(accepted.difficulty));
+                if let Some(difficulty) = accepted.share_difficulty {
+                    self.bridge
+                        .stats
+                        .share(&login, self.protocol, Share::Valid(difficulty));
+                }
                 self.send(ServerMessage::reply(id, Value::Bool(true)))
                     .await?;
                 if replace_work {
@@ -125,14 +127,15 @@ where
             Ok(claimed) => claimed,
             Err(reason) => return (Err(reason), false),
         };
-        let retargeted = self
-            .vardiff
-            .record(std::time::Instant::now(), &difficulty_of(&share_target))
-            .is_some();
+        let received = Instant::now();
         let verified = self.verify(job, share_target, nonce).await;
+        let mut retargeted = false;
         match &verified {
-            Ok(_) => {
+            Ok(accepted) => {
                 self.judge(true);
+                if let Some(difficulty) = &accepted.share_difficulty {
+                    retargeted = self.vardiff.record(received, difficulty).is_some();
+                }
             }
             Err(RejectReason::RateLimited | RejectReason::StaleJob) => {
                 self.jobs.release(job_id, nonce);
@@ -188,16 +191,17 @@ where
             }
         };
         self.bridge.verification_budget.checked(took);
-        if value > share_target {
+        let is_share = value <= share_target;
+        let is_block = value <= job.target();
+        if !is_share && !is_block {
             self.proven = false;
             return Err(RejectReason::LowDifficulty);
         }
         self.refund_budget(shared);
         self.proven = true;
-        let block = (value <= job.target()).then_some((job, header));
         Ok(Accepted {
-            difficulty: difficulty_of(&share_target),
-            block,
+            share_difficulty: is_share.then(|| difficulty_of(&share_target)),
+            block: is_block.then_some((job, header)),
         })
     }
 
