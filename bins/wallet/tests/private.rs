@@ -229,6 +229,7 @@ fn free_address() -> SocketAddr {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the production prover; three real proofs take about a minute"]
 async fn a_wallet_enters_sends_exits_and_a_restored_one_finds_its_notes() {
+    tenrai_transport::install_pinned_provider().unwrap();
     let scratch = Scratch::new("private");
     let public = free_address();
     let service = format!("http://{public}");

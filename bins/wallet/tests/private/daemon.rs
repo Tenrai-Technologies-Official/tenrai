@@ -51,20 +51,18 @@ pub(super) async fn what_a_lying_node_can_do(
         &["finality proof does not hold"],
     )
     .await;
+    liar.clear_seen();
     refused_with(
         Lie::NoFinalityProof,
         "no-proof.vault",
-        &["does not serve the proof"],
+        &["the service answered 404: this node holds no such thing"],
     )
     .await;
+    assert!(!liar.seen("/v1/finality/cuts/").is_empty());
     refused_with(
         Lie::HiddenNote,
         "hidden-note.vault",
-        &[
-            "another state than the anchor",
-            "out of order",
-            "did not serve",
-        ],
+        &["the node omitted a recovery note page"],
     )
     .await;
     refused_with(
@@ -80,13 +78,15 @@ pub(super) async fn what_a_lying_node_can_do(
     )
     .await;
 
-    // Reject the inconsistent proof even when the rows look valid.
+    // A cold restore checks the full key stream independently of update proofs.
     let wallet = restored("proof-only.vault");
     wallet
         .succeeds(&["import", "--mnemonic-file", phrase], false)
         .await;
+    liar.clear_seen();
     liar.lie(Lie::HiddenSpendInProofOnly);
     let (balance, _) = wallet.balance().await;
+    assert!(!liar.seen("/v1/private/nullifier-keys?").is_empty());
     assert_eq!(
         balance,
         format_trai_amount(0),
@@ -110,14 +110,16 @@ pub(super) async fn what_a_lying_node_can_do(
     liar.clear_seen();
     let (balance, _) = wallet.balance().await;
     assert_eq!(balance, format_trai_amount(0));
+    // Resume collection at the saved leaf, then replay the log to rebuild paths.
+    let pages = liar.seen("/v1/private/notes?");
+    assert_eq!(pages.len(), 2, "{pages:?}");
     assert!(
-        liar.seen("/v1/private/notes?from=0").is_empty(),
-        "it does not read the first notes again"
+        pages[0].starts_with("/v1/private/notes?from=2&"),
+        "{pages:?}"
     );
-    assert_eq!(
-        liar.seen("/v1/private/notes?from=2").len(),
-        1,
-        "it goes on from the leaf it reached"
+    assert!(
+        pages[1].starts_with("/v1/private/notes?from=0&"),
+        "{pages:?}"
     );
 
     // Reject a head below the wallet's verified floor, even with a valid proof.
@@ -166,21 +168,24 @@ pub(super) async fn what_happens_to_the_saved_state(wallet: &Wallet<'_>, liar: &
     let file = wallet.state_file();
 
     let sealed = std::fs::read(&file).unwrap();
+    assert!(sealed.len() > 24 + 16, "missing encrypted scan data");
     assert!(
-        sealed.starts_with(b"TRAISCAN"),
-        "the file names its format and shows nothing else"
+        !sealed.windows(8).any(|bytes| bytes == b"TRAISCAN"),
+        "the paged wallet must seal the inner scan header"
     );
 
     // Reuse the authenticated cached prefix.
     tokio::time::sleep(Duration::from_secs(3)).await;
     liar.clear_seen();
     assert_eq!(through_liar.balance().await, expected);
+    let updated = std::fs::read(&file).unwrap();
+    assert_ne!(&sealed[..24], &updated[..24], "reused scan nonce");
     assert!(
         liar.seen("/v1/private/notes?from=0").is_empty(),
         "the notes it knows are not read again"
     );
     assert!(
-        liar.seen("/v1/private/nullifiers?from_height=0").is_empty(),
+        liar.seen("/v1/private/nullifier-keys?").is_empty(),
         "nor the spends"
     );
 
@@ -199,7 +204,10 @@ pub(super) async fn what_happens_to_the_saved_state(wallet: &Wallet<'_>, liar: &
     let output = wallet.run(&["private", "balance"], true).await;
     assert!(output.status.success());
     let warned = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(warned.contains("not usable"), "{warned}");
+    assert!(
+        warned.contains("private scan metadata is unusable"),
+        "{warned}"
+    );
     assert_eq!(wallet.balance().await, expected);
 
     // Rebuild the cache if its file is missing.
@@ -248,7 +256,7 @@ pub(super) async fn the_daemon_uses_the_same_notes(
     let port = free_address().port();
     let token_file = scratch.file("daemon.token");
     let profile = scratch.file("profile");
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_tenrai-wallet"))
+    let child = Command::new(env!("CARGO_BIN_EXE_tenrai-wallet"))
         .args(["daemon", "--listen", &format!("127.0.0.1:{port}")])
         .args(["--token-file", &token_file.display().to_string()])
         .args([
@@ -272,37 +280,36 @@ pub(super) async fn the_daemon_uses_the_same_notes(
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let _daemon = registration::RunningDaemon(child);
     let http = reqwest::Client::new();
-    let rpc = |method: &'static str, params: Value| {
-        let call = http
-            .post(format!("http://127.0.0.1:{port}/v1/rpc"))
-            .bearer_auth(
-                std::fs::read_to_string(&token_file)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
-            )
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-            .send();
-        async move { call.await?.json::<Value>().await }
-    };
     let started = Instant::now();
-    let answer = loop {
-        if let Ok(reply) = rpc("private_balance", json!({})).await {
-            break reply;
+    loop {
+        if let Ok(health) = http
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            && health.status().is_success()
+        {
+            break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(60),
             "the daemon never answered"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let rpc = |method: &'static str, params: Value| {
+        let call = http
+            .post(format!("http://127.0.0.1:{port}/v1/rpc"))
+            .bearer_auth(token.trim())
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send();
+        async move { call.await?.json::<Value>().await }
     };
+    let answer = rpc("private_balance", json!({})).await.unwrap();
     let result = &answer["result"];
-    assert_eq!(
-        result["private_balance"].as_str().unwrap(),
-        expected.0,
-        "{answer}"
-    );
+    assert_eq!(result["private_balance"], expected.0, "{answer}");
     assert_eq!(result["notes"].as_array().unwrap().len(), expected.1.len());
 
     let status = rpc("private_status", json!({})).await.unwrap();
@@ -391,7 +398,4 @@ pub(super) async fn the_daemon_uses_the_same_notes(
         refused["error"].is_object(),
         "a spent note went out again: {refused}"
     );
-
-    let _ = daemon.kill();
-    let _ = daemon.wait();
 }

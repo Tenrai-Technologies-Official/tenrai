@@ -107,7 +107,8 @@ impl Scan {
         anchor: &Tsp2WalletAnchor,
         leaves: &[u64],
     ) -> Result<()> {
-        let mut window = Tsp2InventorySourceWindow::new(self.state.inventory(), anchor, leaves)?;
+        let mut window =
+            Tsp2InventorySourceWindow::checking(self.state.inventory(), anchor, leaves)?;
         while let Some(request) = window.next(account, &mut OsRng)? {
             match request {
                 Tsp2InventoryRequest::Read { id } => {
@@ -119,7 +120,13 @@ impl Scan {
             }
             tokio::task::yield_now().await;
         }
-        self.state.install_source_window(window.finish()?)?;
+        let notes = window.finish()?;
+        for leaf in leaves {
+            if notes.note(*leaf).is_none() {
+                bail!("this wallet holds no unspent note at leaf {leaf}");
+            }
+        }
+        self.state.install_source_window(notes)?;
         Ok(())
     }
 }

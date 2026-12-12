@@ -1,7 +1,7 @@
 use super::*;
 
-// ML-DSA signing and the debug build's argument parser need more than the 1 MiB main-thread
-// stack on Windows.
+// Unoptimized private commands need more stack on Windows than the runtime workers.
+const COMMAND_STACK_BYTES: usize = 32 * 1024 * 1024;
 const STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn main() -> ExitCode {
@@ -10,7 +10,7 @@ pub(super) fn main() -> ExitCode {
         .and_then(|_| {
             std::thread::Builder::new()
                 .name("tenrai-wallet".to_owned())
-                .stack_size(STACK_BYTES)
+                .stack_size(COMMAND_STACK_BYTES)
                 .spawn(start)
                 .map_err(anyhow::Error::from)
                 .and_then(|thread| {

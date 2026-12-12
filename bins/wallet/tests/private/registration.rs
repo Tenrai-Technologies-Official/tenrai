@@ -122,7 +122,7 @@ pub(super) async fn sponsored(sponsor: &Wallet<'_>, owner: &Wallet<'_>) -> Value
     registered
 }
 
-struct RunningDaemon(std::process::Child);
+pub(super) struct RunningDaemon(pub(super) std::process::Child);
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -203,6 +203,12 @@ pub(super) async fn sponsored_daemon(
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    let balance = rpc("private_balance", json!({})).await.unwrap();
+    assert_eq!(
+        balance["result"]["private_balance"],
+        format_trai_amount(0),
+        "{balance}"
+    );
     let refused = rpc(
         "private_register",
         json!({"owner_authorization":authorization_hex,"wait":true}),

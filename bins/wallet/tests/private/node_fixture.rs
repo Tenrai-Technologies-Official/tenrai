@@ -37,7 +37,7 @@ pub enum Lie {
     ChangedCapsule,
     /// It serves the first note page only as far as this leaf, and then nothing.
     NotesEndAt(u64),
-    /// It leaves one nullifier out of both ways to read them.
+    /// Omit a spend from every source.
     HiddenSpend,
     /// It leaves one nullifier out of the proven pages, but the rows are honest.
     HiddenSpendInProofOnly,
@@ -116,9 +116,8 @@ fn flip_field(document: &mut Value, field: &str, at: usize) {
     document[field] = json!(text);
 }
 
-/// The page of nullifiers rows without its first row.
-fn without_first_nullifier(document: &mut Value) {
-    if let Some(rows) = document["nullifiers"].as_array_mut()
+fn without_first_nullifier(document: &mut Value, field: &str) {
+    if let Some(rows) = document[field].as_array_mut()
         && !rows.is_empty()
     {
         rows.remove(0);
@@ -197,9 +196,14 @@ fn lied(
             rows.truncate((*leaf - from) as usize);
             Some(encoded(document))
         }
-        (Lie::HiddenSpend, "/v1/private/nullifiers") => {
+        (Lie::HiddenSpend, "/v1/private/nullifiers" | "/v1/private/nullifier-keys") => {
             let mut document = parsed(body);
-            without_first_nullifier(&mut document);
+            let field = if path.ends_with("-keys") {
+                "keys"
+            } else {
+                "nullifiers"
+            };
+            without_first_nullifier(&mut document, field);
             Some(encoded(document))
         }
         (Lie::HiddenSpend | Lie::HiddenSpendInProofOnly, "/v1/private/nullifier-updates") => {
