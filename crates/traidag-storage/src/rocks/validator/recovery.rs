@@ -1,5 +1,5 @@
 use super::{
-    META_CHAIN_ID, META_GENESIS_HASH, StoreError, TraiDagStore,
+    BackgroundWrites, META_CHAIN_ID, META_GENESIS_HASH, StoreError, TraiDagStore,
     availability_signer_safety::{
         AVAILABILITY_SIGNER_SAFETY_LAYOUT_META_KEY, VIEW_FLOOR_KEY_PREFIX,
     },
@@ -85,8 +85,12 @@ impl TraiDagStore {
     ) -> Result<(), StoreError> {
         let db = open_predecessor(predecessor)?;
         let masked_values = Self::load_masked_values(&db, mask_key)?;
-        let source =
-            Self::from_open_database(Arc::new(db), self.identity, Some(Arc::new(masked_values)));
+        let source = Self::from_open_database(
+            Arc::new(db),
+            self.identity,
+            Some(Arc::new(masked_values)),
+            BackgroundWrites::Buffered,
+        );
         source.assert_identity(self.identity)?;
         let head = self
             .finalized_head(genesis, rules)

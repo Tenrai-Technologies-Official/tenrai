@@ -26,7 +26,7 @@ fn copy_live_store() {
     );
     let source = DB::open_cf_for_read_only(&Options::default(), &from, &names, false).unwrap();
     let target = DB::open_cf_descriptors(
-        &schema::options(true, Path::new(&to)),
+        &schema::options(true, Path::new(&to)).0,
         &to,
         schema::descriptors(),
     )

@@ -84,6 +84,6 @@ pub use storage_mode::{StorageConfig, StorageConfigError, StorageMode, StorageSt
 pub use tenrai_auth::api_envelope::{ResponseEnvelope, ResponseSigner, node_identity};
 pub use tenrai_traidag::{EpochRules, Network as TraiDagNetwork};
 pub use tenrai_traidag_storage::{
-    ColumnMemory, ShallowPreload, StorageMemory, StoreCaches, StoreCachesError,
-    configure_store_caches,
+    BackgroundIo, BackgroundIoError, BackgroundWrites, ColumnMemory, ShallowPreload, StorageMemory,
+    StoreCaches, StoreCachesError, configure_background_io, configure_store_caches,
 };

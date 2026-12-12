@@ -1,10 +1,11 @@
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Whether files in `directory` can be written past the operating system's file cache, as a
-/// database does for its flushes and compactions so that the cache keeps what it reads. A probe
-/// file with the flag is created and removed again; any error, a missing directory included,
-/// means no, and the caller writes through the cache as before.
+#[repr(align(4096))]
+struct ProbeBuffer([u8; 4096]);
+
+/// Probe whether the file system accepts an aligned direct write.
 pub fn unbuffered_writes_in(directory: &Path) -> bool {
     static PROBES: AtomicU64 = AtomicU64::new(0);
     let probe = directory.join(format!(
@@ -12,11 +13,15 @@ pub fn unbuffered_writes_in(directory: &Path) -> bool {
         std::process::id(),
         PROBES.fetch_add(1, Ordering::Relaxed)
     ));
-    let opened = imp::open_unbuffered(&probe);
-    let supported = opened.is_ok();
-    drop(opened);
-    // A file system may create the file before it refuses the flag.
-    let _ = std::fs::remove_file(&probe);
+    if std::fs::create_dir(&probe).is_err() {
+        return false;
+    }
+    let file = probe.join("probe");
+    let supported = imp::open_unbuffered(&file)
+        .and_then(|mut file| file.write_all(&ProbeBuffer([0; 4096]).0))
+        .is_ok();
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir(&probe);
     supported
 }
 

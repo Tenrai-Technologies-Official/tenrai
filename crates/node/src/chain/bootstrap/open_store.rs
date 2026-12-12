@@ -316,6 +316,10 @@ impl ChainStore {
         &self.database_path
     }
 
+    pub fn background_writes(&self) -> crate::BackgroundWrites {
+        self.store.background_writes()
+    }
+
     pub(crate) const fn storage_config(&self) -> StorageConfig {
         self.storage_config
     }

@@ -63,6 +63,10 @@ pub use layout_measurement::StateNodeLayout;
 pub use path_measurement::{
     MeasuredCut, MeasuredCutSteps, MeasuredExpiry, MeasuredStep, PathMeasurementError,
 };
+mod background_io;
+pub use background_io::{
+    BackgroundIo, BackgroundIoError, BackgroundWrites, configure_background_io,
+};
 mod caches;
 mod cut_reads;
 pub use cut_reads::CutReading;

@@ -1,6 +1,8 @@
 use super::*;
 use tenrai_primitives::params::network::Ports;
 
+#[path = "config/direct_io.rs"]
+mod direct_io;
 #[path = "config/node_file.rs"]
 mod node_file;
 #[path = "config/p2p_options.rs"]

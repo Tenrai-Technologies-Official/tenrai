@@ -206,6 +206,7 @@ effective buffer and allow at least `524288` in `net.core.rmem_max`.
 | `--no-snapshot-packages` | off | Disables creating and serving snapshot packages. Available with full and archive storage |
 | `--peer-snapshot-bootstrap` | off | Recovers a fresh store from the compiled checkpoint and identity-pinned peers |
 | `--peer-snapshot-replace-existing` | off | Activates a verified snapshot in place of an existing store and retains the old data. Requires `--peer-snapshot-bootstrap` |
+| `--direct-io auto\|on\|off` | from `node.json`, else `auto` | Writes database flushes and compactions past the file cache; `auto` does so on Linux, see [direct IO](../../docs/operations/node-configuration.md#direct-io) |
 
 | Kind | Keeps |
 | --- | --- |

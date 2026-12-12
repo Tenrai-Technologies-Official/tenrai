@@ -384,7 +384,7 @@ fn rejects_genesis_overallocation_before_durable_state_write() {
 
     {
         let db = rocksdb::DB::open_cf_descriptors(
-            &schema::options(false, &path),
+            &schema::options(false, &path).0,
             &path,
             schema::descriptors(),
         )

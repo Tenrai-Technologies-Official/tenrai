@@ -76,6 +76,7 @@ impl From<LocalMaskedValueError> for StoreError {
 #[derive(Clone)]
 pub struct TraiDagStore {
     pub(super) db: Arc<DB>,
+    background_writes: BackgroundWrites,
     pub(super) identity: StoreIdentity,
     pub(super) masked_values: Option<Arc<LocalMaskedValues>>,
     pub(super) install_lock: Arc<Mutex<()>>,
@@ -177,6 +178,10 @@ impl TraiDagStore {
         &self.nodes
     }
 
+    pub fn background_writes(&self) -> BackgroundWrites {
+        self.background_writes
+    }
+
     /// Checks clear mask metadata without loading or creating a local mask key.
     pub fn local_value_mask_metadata_present(path: impl AsRef<Path>) -> Result<bool, StoreError> {
         let path = path.as_ref();
@@ -185,7 +190,7 @@ impl TraiDagStore {
         }
         let native_path = super::database_path::existing(path)?;
         let db = DB::open_cf_descriptors(
-            &schema::options(false, path),
+            &schema::options(false, path).0,
             native_path.as_ref(),
             schema::descriptors(),
         )?;
@@ -257,7 +262,7 @@ impl TraiDagStore {
         let path = path.as_ref();
         let exists = schema::validate_existing_layout(path)?;
         let native_path = super::database_path::for_open(path)?;
-        let mut options = schema::options(!exists, path);
+        let (mut options, background_writes) = schema::options(!exists, path);
         // Snapshot restore bypasses the WAL, which RocksDB disallows with log recycling.
         if exists {
             options.set_recycle_log_file_num(schema::REUSED_LOG_FILES);
@@ -272,7 +277,7 @@ impl TraiDagStore {
             Some(mask_key) => Some(Arc::new(Self::new_masked_values(mask_key)?)),
             None => None,
         };
-        let store = Self::from_open_database(db, identity, masked_values);
+        let store = Self::from_open_database(db, identity, masked_values, background_writes);
         if exists {
             store.assert_identity(identity)?;
             if store.masked_values.is_none() {
@@ -305,8 +310,9 @@ impl TraiDagStore {
         let path = path.as_ref();
         schema::validate_snapshot_staging_layout(path, SNAPSHOT_STATE_NODE_SINK_DIRECTORY)?;
         let native_path = super::database_path::existing(path)?;
+        let (options, background_writes) = schema::options(true, path);
         let db = Arc::new(DB::open_cf_descriptors(
-            &schema::options(true, path),
+            &options,
             native_path.as_ref(),
             schema::descriptors(),
         )?);
@@ -314,18 +320,25 @@ impl TraiDagStore {
             .map(Self::new_masked_values)
             .transpose()?
             .map(Arc::new);
-        Ok(Self::from_open_database(db, identity, masked_values))
+        Ok(Self::from_open_database(
+            db,
+            identity,
+            masked_values,
+            background_writes,
+        ))
     }
 
     pub(super) fn from_open_database(
         db: Arc<DB>,
         identity: StoreIdentity,
         masked_values: Option<Arc<LocalMaskedValues>>,
+        background_writes: BackgroundWrites,
     ) -> Self {
         let voted_work_up_to = Arc::new(AtomicU64::new(voted_work::newest_voted_height(&db)));
         let state_history = Arc::new(state_release::StateHistory::open(&db));
         Self {
             db,
+            background_writes,
             identity,
             masked_values,
             install_lock: Arc::new(Mutex::new(())),

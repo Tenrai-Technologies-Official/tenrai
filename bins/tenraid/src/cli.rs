@@ -321,6 +321,14 @@ pub(crate) struct RunArgs {
         help = "One-shot explicit recovery: replace the database in the main directory after verified activation; old data is retained and this requires --peer-snapshot-bootstrap"
     )]
     pub(crate) peer_snapshot_replace_existing: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        help_heading = "Storage",
+        help = "Direct I/O for RocksDB flushes and compactions: auto prefers it on Linux, on requests it on supported file systems, off disables it [default: node.json, else auto]"
+    )]
+    pub(crate) direct_io: Option<DirectIoChoice>,
 
     #[arg(
         long,
@@ -383,6 +391,33 @@ pub(crate) enum StorageChoice {
     Full,
     Archive,
     Pruned,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DirectIoChoice {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl DirectIoChoice {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) const fn background_io(self) -> tenrai_node::BackgroundIo {
+        match self {
+            Self::Auto => tenrai_node::BackgroundIo::Auto,
+            Self::On => tenrai_node::BackgroundIo::Direct,
+            Self::Off => tenrai_node::BackgroundIo::Buffered,
+        }
+    }
 }
 
 impl StorageChoice {

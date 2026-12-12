@@ -2,7 +2,7 @@
 //! files beside it, which a restart does not lose. The live store meanwhile lets go of old states
 //! and compacts at its own pace, as it does without an export.
 
-use super::{StoreError, TraiDagStore, schema};
+use super::{BackgroundWrites, StoreError, TraiDagStore, schema};
 use rocksdb::{DB, checkpoint::Checkpoint};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +41,7 @@ impl TraiDagStore {
     pub fn open_export_checkpoint(&self, height: u64) -> Result<Self, StoreError> {
         let path = self.export_checkpoint_path(height);
         let native_path = super::database_path::existing(&path)?;
-        let mut options = schema::options(false, &path);
+        let mut options = schema::read_only_options();
         options.set_max_open_files(schema::checkpoint_open_files());
         let db = DB::open_cf_descriptors_read_only(
             &options,
@@ -49,8 +49,12 @@ impl TraiDagStore {
             schema::descriptors(),
             false,
         )?;
-        let mut checkpoint =
-            Self::from_open_database(Arc::new(db), self.identity, self.masked_values.clone());
+        let mut checkpoint = Self::from_open_database(
+            Arc::new(db),
+            self.identity,
+            self.masked_values.clone(),
+            BackgroundWrites::Buffered,
+        );
         checkpoint.private_from = self.private_from;
         checkpoint.stopping = Arc::clone(&self.stopping);
         checkpoint.cuts_in_store = Arc::clone(&self.cuts_in_store);

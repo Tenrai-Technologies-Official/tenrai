@@ -1,4 +1,4 @@
-use crate::cli::{LogArgs, RunArgs, StorageChoice};
+use crate::cli::{DirectIoChoice, LogArgs, RunArgs, StorageChoice};
 use crate::peers::{P2pSettings, direct_routes, is_tcp, public_p2p_settings, require_quic};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -86,6 +86,8 @@ pub(crate) struct StorageSettings {
     pub(crate) disk_pressure: Option<DiskPressureSettings>,
     #[serde(default)]
     pub(crate) cache: Option<crate::cache_settings::CacheSettings>,
+    #[serde(default)]
+    pub(crate) direct_io: Option<DirectIoChoice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +185,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) validator_overlay: Option<ValidatorOverlayConfig>,
     pub(crate) storage: StorageConfig,
     pub(crate) caches: crate::cache_settings::StoreCacheChoice,
+    pub(crate) direct_io: DirectIoChoice,
     pub(crate) peer_snapshot_bootstrap: bool,
     pub(crate) peer_snapshot_replace_existing: bool,
     pub(crate) disk_pressure: Option<DiskPressureConfig>,
@@ -381,6 +384,7 @@ pub(crate) fn resolve(
         storage.cache.as_ref(),
         tenrai_platform::available_memory_bytes().ok(),
     )?;
+    let direct_io = args.direct_io.or(storage.direct_io).unwrap_or_default();
     let (storage, disk_pressure, peer_snapshot_bootstrap) = storage_settings(storage, args)?;
     // A pruned node can retire history only after publishing its own package.
     if storage.mode == StorageMode::Pruned && !writes_packages {
@@ -447,6 +451,7 @@ pub(crate) fn resolve(
         validator_overlay,
         storage,
         caches,
+        direct_io,
         peer_snapshot_bootstrap,
         peer_snapshot_replace_existing: args.peer_snapshot_replace_existing,
         disk_pressure,

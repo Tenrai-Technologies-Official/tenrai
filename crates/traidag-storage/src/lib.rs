@@ -151,6 +151,7 @@ pub use rocks::{
     validator_handoff_certificate_outbound_id, validator_handoff_vote_outbound_id,
     validator_proposal_outbound_id, validator_vote_outbound_id,
 };
+pub use rocks::{BackgroundIo, BackgroundIoError, BackgroundWrites, configure_background_io};
 #[cfg(feature = "measurement")]
 pub use rocks::{StepCost, StepProbe};
 

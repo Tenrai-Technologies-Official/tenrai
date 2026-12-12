@@ -1,5 +1,5 @@
 use crate::{
-    cli::{LogArgs, RunArgs, StorageChoice},
+    cli::{DirectIoChoice, LogArgs, RunArgs, StorageChoice},
     config,
     history_recovery::{
         HistoryRecoverySupervisor, has_matching_handoff_context, take_matching_handoff,
@@ -10,13 +10,13 @@ use crate::{
     validator_heartbeat::ValidatorHeartbeatService,
 };
 use anyhow::{Context, Result};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tenrai_auth::MlDsa65KeygenSeed;
 use tenrai_node::EngineLock;
 use tenrai_node::{
-    CommitteeSeat, CutEngine, DiskPressure, DiskPressureMonitor, FinalityConfig, NodeHost,
-    PeerSnapshotRuntimeOptions, PublicApi, ResponseSigner, TraiDagNetwork, attach_finality_service,
-    attach_validator_overlay, development_seats, finish_signing_handover,
+    BackgroundWrites, CommitteeSeat, CutEngine, DiskPressure, DiskPressureMonitor, FinalityConfig,
+    NodeHost, PeerSnapshotRuntimeOptions, PublicApi, ResponseSigner, TraiDagNetwork,
+    attach_finality_service, attach_validator_overlay, development_seats, finish_signing_handover,
     forget_stale_snapshot_download, load_heartbeat_fee_seed, load_or_create_mldsa_identity,
     load_validator_seed, note_signing_handover, prepare_tenq_light_caches,
     run_development_validator, run_history_check, run_public_swarm,
@@ -124,6 +124,8 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         },
         "store caches"
     );
+    tenrai_node::configure_background_io(runtime.direct_io.background_io())
+        .context("cannot set how the database writes flushes and compactions")?;
     if let Err(error) = tenrai_auth::remember_verified_signatures(VERIFIED_SIGNATURE_ENTRIES) {
         warn!("every signature is checked in full: {error}");
     }
@@ -263,6 +265,11 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         .map_err(|_| anyhow::anyhow!("node engine lock is poisoned"))?
         .chain()
         .clone();
+    log_background_writes(
+        runtime.direct_io,
+        store.database_path(),
+        store.background_writes(),
+    );
     let _trie_preload = runtime
         .caches
         .preload
@@ -629,6 +636,34 @@ fn mark_disk_pressure_unknown(monitor: &DiskPressureMonitor) -> DiskPressure {
     monitor.observe_probe_result(Err(std::io::Error::other(
         "disk-pressure monitor task stopped",
     )))
+}
+
+fn log_background_writes(choice: DirectIoChoice, store: &Path, writes: BackgroundWrites) {
+    let direct_io = choice.as_str();
+    match writes {
+        BackgroundWrites::Direct => {
+            info!(
+                direct_io,
+                "using direct I/O for RocksDB flushes and compactions"
+            );
+        }
+        BackgroundWrites::Buffered => {
+            info!(
+                direct_io,
+                "using buffered I/O for RocksDB flushes and compactions"
+            );
+        }
+        BackgroundWrites::Refused if choice == DirectIoChoice::On => warn!(
+            direct_io,
+            path = %store.display(),
+            "direct I/O unavailable, using buffered I/O for RocksDB flushes and compactions"
+        ),
+        BackgroundWrites::Refused => info!(
+            direct_io,
+            path = %store.display(),
+            "direct I/O unavailable, using buffered I/O for RocksDB flushes and compactions"
+        ),
+    }
 }
 
 fn log_disk_pressure(pressure: DiskPressure) {

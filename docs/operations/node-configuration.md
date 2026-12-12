@@ -306,6 +306,37 @@ minutes on a slow disk; `false` leaves the levels to the cuts, which read them
 over hours. The [node metrics](../../bins/tenraid/README.md#metrics) show the
 hit rate of the decoded state cache and its fill.
 
+## Direct IO
+
+RocksDB flushes memtables and compacts tables in the background, hundreds of
+megabytes at a time. Through the operating system's file cache these writes
+push out what the node reads and leave large amounts of dirty pages, whose
+writeback then delays the node's own synced writes: cut installs, signer state
+and the write-ahead log. Written past the cache (direct IO), each flush and
+compaction reaches the disk in its own steps under the node's write rate limit,
+and the cache keeps serving reads. Reads always use the cache.
+
+```json
+{
+  "storage": {
+    "direct_io": "auto"
+  }
+}
+```
+
+| Value | Flushes and compactions |
+| --- | --- |
+| `auto` (default) | Past the cache on Linux when the file system takes it; through the cache on Windows and macOS |
+| `on` | Past the cache wherever the file system takes it |
+| `off` | Through the cache |
+
+`--direct-io auto|on|off` overrides the file. The node probes direct writes on
+the active database's file system and logs the result. A file system
+that refuses it, such as tmpfs or an older ZFS, makes the node fall back to the
+cache: with `auto` it says so at info level, with `on` as a warning. The setting
+changes neither what the node writes nor when its writes are durable; it takes
+effect at the next start.
+
 ## Disks for validators
 
 Validators use durable writes for cuts and signer state. Use SSD storage

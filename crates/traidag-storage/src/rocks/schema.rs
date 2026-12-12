@@ -221,19 +221,26 @@ pub(super) fn checkpoint_open_files() -> i32 {
     )
 }
 
-pub(super) fn options(create: bool, path: &Path) -> Options {
+pub(super) fn options(create: bool, path: &Path) -> (Options, super::BackgroundWrites) {
+    let mut options = common_options(create);
+    let writes = super::background_io::background_writes(path);
+    if writes == super::BackgroundWrites::Direct {
+        options.set_use_direct_io_for_flush_and_compaction(true);
+        options.set_compaction_readahead_size(2 * 1024 * 1024);
+    }
+    (options, writes)
+}
+
+pub(super) fn read_only_options() -> Options {
+    common_options(false)
+}
+
+fn common_options(create: bool) -> Options {
     let mut options = Options::default();
     options.create_if_missing(create);
     options.create_missing_column_families(create);
     // Sync WAL contents and the metadata needed to read them.
     options.set_use_fsync(false);
-    // When tables outgrow the file cache, even reads just after compaction
-    // can go to disk. Use 2 MiB read-ahead steps for the requested
-    // storage profile.
-    if background_io_unbuffered(path) {
-        options.set_use_direct_io_for_flush_and_compaction(true);
-        options.set_compaction_readahead_size(2 * 1024 * 1024);
-    }
     // No atomic flush, the synced WAL already keeps column families consistent.
     options.set_max_open_files(open_files());
     // A full WAL flushes column families that still hold old entries.
@@ -266,21 +273,6 @@ pub(super) fn options(create: bool, path: &Path) -> Options {
 
 /// Reuse WAL files to reduce filesystem metadata writes.
 pub(super) const REUSED_LOG_FILES: usize = 8;
-
-// Off unless TENRAI_ROCKS_UNBUFFERED_BACKGROUND asks for it, and only where the file system takes
-// such writes.
-fn background_io_unbuffered(path: &Path) -> bool {
-    if crate::measurement("TENRAI_ROCKS_UNBUFFERED_BACKGROUND").is_none() {
-        return false;
-    }
-    // A fresh store's directory must stay empty until RocksDB makes it one.
-    let probed = if path.join("CURRENT").is_file() {
-        Some(path)
-    } else {
-        path.parent()
-    };
-    probed.is_some_and(tenrai_platform::unbuffered_writes_in)
-}
 
 pub(super) fn descriptors() -> Vec<ColumnFamilyDescriptor> {
     descriptors_for(COLUMN_FAMILY_NAMES)
