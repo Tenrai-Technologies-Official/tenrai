@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $validatorTest = 'p2p::validator_overlay::decentralized_finality_tests::four_independent_validators_finalize_over_tcp_and_recover_a_lost_quorum'
 $splitTest = 'p2p::validator_overlay::decentralized_finality_tests::three_validators_with_the_mainnet_split_wait_only_for_the_anchor'
 $conflictTest = 'p2p::validator_overlay::decentralized_finality_tests::conflicting_spends::three_tcp_validators_apply_conflicting_arrivals_and_replays_once'
-$outageTest = 'p2p::validator_overlay::decentralized_finality_tests::outages::four_independent_validators_retire_availability_slots_after_a_long_quorum_outage'
+$outageTest = 'p2p::validator_overlay::decentralized_finality_tests::outages::four_independent_validators_hold_their_first_view_through_a_long_quorum_outage'
 $poolTests = @(
     'tsp2::relation::tests::transfer_vector::class_cut::real_transfer_and_exit_proofs_share_one_pool_reservation_in_both_orders',
     'tsp2::relation::tests::transfer_vector::class_cut::real_historical_transfer_and_exit_proofs_fail_after_reopening_the_spent_root'

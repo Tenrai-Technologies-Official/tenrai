@@ -110,6 +110,8 @@ pub struct TraiDagStore {
     pub(super) cut_reads: Arc<AtomicUsize>,
     /// The turns long walks of a view take to read while a cut reads.
     pub(super) walk_turns: Arc<super::cut_reads::WalkTurns>,
+    /// Last slow write shared with background readers.
+    pub(super) slow_syncs: Arc<super::cut_reads::SlowSyncs>,
     /// Whether the node keeps the address index; reads of it are refused while it does not.
     pub(super) address_index: Arc<AtomicBool>,
     /// The last installed cuts, held for the address index.
@@ -122,6 +124,20 @@ pub struct TraiDagStore {
     pub(super) checked_queue: Arc<Mutex<Option<Arc<finalized_state::CheckedQueue>>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) package_view_hook: Arc<Mutex<Option<PackageViewHook>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) package_test: Arc<PackageTestSettings>,
+}
+
+/// Test overrides shared by the store and its checkpoints.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub(super) struct PackageTestSettings {
+    /// Segment size limit in bytes. Zero selects the default.
+    pub(super) segment_bytes: AtomicUsize,
+    /// Stop after this many complete output segments.
+    pub(super) stop_after: AtomicUsize,
+    /// Number of output segments reused by the last export.
+    pub(super) went_on_after: AtomicUsize,
 }
 
 /// Runs once while a package export holds its view, so a test can change the store meanwhile.
@@ -361,6 +377,7 @@ impl TraiDagStore {
             cuts_in_store: Arc::default(),
             cut_reads: Arc::default(),
             walk_turns: Arc::default(),
+            slow_syncs: Arc::default(),
             address_index: Arc::new(AtomicBool::new(true)),
             index_hold: Arc::default(),
             stopping: Arc::default(),
@@ -368,6 +385,8 @@ impl TraiDagStore {
             checked_queue: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             package_view_hook: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            package_test: Arc::default(),
         }
     }
 
@@ -423,6 +442,28 @@ impl TraiDagStore {
         if let Ok(mut slot) = self.package_view_hook.lock() {
             *slot = Some(hook);
         }
+    }
+
+    /// Limit segment size to exercise multi-segment exports in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cap_package_segments_for_test(&self, bytes: usize) {
+        self.package_test
+            .segment_bytes
+            .store(bytes, Ordering::Release);
+    }
+
+    /// Interrupt exports after the requested number of output segments.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stop_package_after_segments_for_test(&self, segments: usize) {
+        self.package_test
+            .stop_after
+            .store(segments, Ordering::Release);
+    }
+
+    /// Number of output segments reused by the last package export.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn package_went_on_after_for_test(&self) -> usize {
+        self.package_test.went_on_after.load(Ordering::Acquire)
     }
 
     #[cfg(any(test, feature = "test-support"))]

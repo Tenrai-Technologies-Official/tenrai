@@ -158,6 +158,7 @@ fn lease_with_capacity(
     limit: usize,
     now: Instant,
 ) -> TemplateLease {
+    pool.template_book().replace_held(held);
     pool.lease_template_at(
         TemplateRequest {
             parents: &ParentSet::new(Vec::new()).unwrap(),
@@ -165,7 +166,6 @@ fn lease_with_capacity(
             body_limits: body_limits(),
             mass_rules: mass_rules(),
             scheduling: scheduling(lease_capacity),
-            held_transactions: held,
             slot: None,
         },
         None,

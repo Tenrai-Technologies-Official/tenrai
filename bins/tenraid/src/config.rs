@@ -245,6 +245,7 @@ fn default_document(network: TraiDagNetwork, storage: StorageChoice) -> serde_js
             "stake_query_slots": rpc.stake_query_slots,
             "submit_slots": rpc.submit_slots,
             "mining_slots": rpc.mining_slots,
+            "mining_template_slots": rpc.mining_template_slots,
             "event_stream_slots": rpc.event_stream_slots,
             "event_replay_slots": rpc.event_replay_slots,
             "transaction_status_stream_slots": rpc.transaction_status_stream_slots,

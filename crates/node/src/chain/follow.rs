@@ -275,6 +275,8 @@ impl CutEngine {
         &self,
         header: &WorkHeader,
     ) -> Result<Option<(TenQCache, TenQAnchor)>, CutEngineError> {
+        // Reject foreign headers before waiting for a head read.
+        self.pool().require_chain(header)?;
         let head = self.chain().try_finalized_head()?;
         let height = head.height().checked_add(1).ok_or(FollowError::Height)?;
         self.pool().preflight_live_header(height, header)?;

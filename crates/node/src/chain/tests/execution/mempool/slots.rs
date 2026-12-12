@@ -6,6 +6,7 @@ fn seat(index: usize, members: usize) -> Option<TemplateSlot> {
 }
 
 fn lease_at(pool: &Mempool, slot: Option<TemplateSlot>, now: Instant) -> TemplateLease {
+    pool.template_book().replace_held(&BTreeMap::new());
     pool.lease_template_at(
         TemplateRequest {
             parents: &ParentSet::new(Vec::new()).unwrap(),
@@ -13,7 +14,6 @@ fn lease_at(pool: &Mempool, slot: Option<TemplateSlot>, now: Instant) -> Templat
             body_limits: body_limits(),
             mass_rules: mass_rules(),
             scheduling: scheduling(256),
-            held_transactions: &BTreeMap::new(),
             slot,
         },
         None,

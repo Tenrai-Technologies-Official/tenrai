@@ -38,6 +38,7 @@ pub(crate) struct ApiState {
     pub(crate) feed: Arc<Feed>,
     pub(crate) chain: ChainStore,
     pub(crate) uptime: Arc<std::sync::Mutex<super::uptime::UptimeWindow>>,
+    pub(crate) templates: crate::chain::mempool::TemplateBook,
 }
 
 impl ApiState {

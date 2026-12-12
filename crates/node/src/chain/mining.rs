@@ -1,10 +1,12 @@
 use super::{
     engine::CutEngine,
     mempool::{
-        TemplateLease, TemplateRequest, TemplateSlot, TemplateSlotContext, template_scheduling,
+        TemplateBase, TemplateBook, TemplateLease, TemplateSeat, TemplateSlot, TemplateSlotContext,
+        template_scheduling,
     },
 };
 use serde::{Deserialize, Serialize};
+use tenrai_primitives::lock::MLDSA65_PUBLIC_KEY_BYTES;
 use tenrai_primitives::{AuthProfile, Hash384, SpendLock, sha384_domain_hash};
 use tenrai_traidag::{
     FinalizedAnchorDescriptor, RewardLock, TENQ_ALGORITHM_ID, TENQ_SPEC_REVISION,
@@ -123,55 +125,97 @@ impl CutEngine {
             .map(PreparedWorkTemplate::encode)
     }
 
+    /// Refresh the base in case the committee seat changed.
     pub(crate) fn prepare_work_template(
         &self,
         payout: SpendLock,
         max_transactions: usize,
     ) -> Result<PreparedWorkTemplate, MiningError> {
-        payout.validate().map_err(|_| MiningError::PayoutLock)?;
-        if payout.auth_profile() == AuthProfile::NativeV1 {
-            return Err(MiningError::PayoutLock);
+        self.publish_template_base();
+        prepare_template(&self.mempool().template_book(), payout, max_transactions)
+            .map(|(template, _)| template)
+    }
+
+    /// Publish the new validator seat immediately.
+    pub fn set_template_member(&self, key: Option<[u8; MLDSA65_PUBLIC_KEY_BYTES]>) {
+        self.mempool().set_template_member(key);
+        self.publish_template_base();
+    }
+
+    /// Publish one engine view so miners can prepare work without the engine lock.
+    pub(crate) fn publish_template_base(&self) {
+        let book = self.mempool().template_book();
+        match self.template_base() {
+            Some(base) => {
+                book.publish(base);
+            }
+            None => book.withdraw(),
         }
-        let reward_lock =
-            RewardLock::from_bytes(*payout.as_bytes()).map_err(|_| MiningError::PayoutLock)?;
-        let anchor = self.work_anchor().ok_or(MiningError::NoAnchor)?;
+    }
+
+    /// No base is available without an open anchor.
+    pub(crate) fn template_base(&self) -> Option<TemplateBase> {
+        let anchor = self.work_anchor()?;
         // Work mined on an anchor follows the rules of the cut after it.
-        let profile = self
-            .chain()
-            .rules()
-            .at(anchor.finalized_height().saturating_add(1));
+        let height = anchor.finalized_height().saturating_add(1);
+        let profile = self.chain().rules().at(height);
         let rules = profile.execution_rules();
-        let limit = max_transactions.min(rules.work_body().max_transactions as usize);
-        let slot = if limit == 0 || self.mempool().is_empty() {
-            None
-        } else {
-            self.template_slot()?
+        let scheduling = match template_scheduling(profile.operating_work()) {
+            Ok(scheduling) => scheduling,
+            Err(error) => {
+                tracing::warn!(%error, "no work template base: its schedule does not fit");
+                return None;
+            }
         };
-        let parents = self.tips.parents(
-            anchor.finalized_height().saturating_add(1),
-            anchor.registration_window_heights(),
-        );
-        let scheduling = template_scheduling(profile.operating_work())?;
-        let lease = self.mempool().lease_template_for_anchor(
-            TemplateRequest {
-                parents: &parents,
-                limit,
-                body_limits: rules.work_body(),
-                mass_rules: rules.work_mass(),
-                scheduling,
-                held_transactions: self.pool().held_transaction_ids(),
-                slot,
-            },
-            anchor.work_ref(),
-        )?;
-        Ok(PreparedWorkTemplate {
+        let seat = match self.template_slot() {
+            Ok(slot) => TemplateSeat::Known(slot),
+            Err(error) => {
+                tracing::debug!(%error, "the next base reads the template seat again");
+                TemplateSeat::Unverified
+            }
+        };
+        Some(TemplateBase {
+            version: 0,
             anchor,
             chain_id: rules.chain_id(),
+            body_limits: rules.work_body(),
+            mass_rules: rules.work_mass(),
+            scheduling,
+            parents: self
+                .tips
+                .parents(height, anchor.registration_window_heights()),
+            seat,
+        })
+    }
+}
+
+/// Build from the book and report whether the mempool was empty.
+pub(crate) fn prepare_template(
+    book: &TemplateBook,
+    payout: SpendLock,
+    max_transactions: usize,
+) -> Result<(PreparedWorkTemplate, bool), MiningError> {
+    payout.validate().map_err(|_| MiningError::PayoutLock)?;
+    if payout.auth_profile() == AuthProfile::NativeV1 {
+        return Err(MiningError::PayoutLock);
+    }
+    let reward_lock =
+        RewardLock::from_bytes(*payout.as_bytes()).map_err(|_| MiningError::PayoutLock)?;
+    let leased = match book.lease(max_transactions) {
+        Err(super::mempool::MempoolError::SeatUnverified) => return Err(MiningError::Busy),
+        leased => leased?,
+    };
+    let (base, lease, empty) = leased.ok_or(MiningError::NoAnchor)?;
+    Ok((
+        PreparedWorkTemplate {
+            anchor: base.anchor,
+            chain_id: base.chain_id,
             payout,
             reward_lock,
             lease,
-        })
-    }
+        },
+        empty,
+    ))
 }
 
 impl CutEngine {

@@ -323,3 +323,208 @@ fn a_verified_template_seat_survives_a_cut_in_the_same_epoch() {
     drop(node);
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn the_template_base_moves_with_each_installed_cut() {
+    let path = directory("template-base-moves");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let book = node.mempool().template_book();
+    let first = book.base_for_test().expect("a base once an anchor is open");
+    assert_eq!(Some(first.anchor), node.work_anchor());
+
+    node.advance().unwrap();
+    let second = book.base_for_test().unwrap();
+    assert!(second.version > first.version);
+    assert_eq!(Some(second.anchor), node.work_anchor());
+    assert_ne!(first.anchor, second.anchor);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn templates_made_at_once_from_the_book_take_distinct_transactions() {
+    let path = directory("template-book-parallel");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let rules = node.chain().rules().genesis().execution_rules();
+    let mut pooled = std::collections::BTreeSet::new();
+    for input in 0..8_u8 {
+        let transaction = payment_spending(&node, 0x60 + input);
+        pooled.insert(transaction.transaction_id());
+        let length = transaction.canonical_bytes().len();
+        let mass = rules.ledger().mass_rules().mass(&transaction).unwrap();
+        node.accept_admitted_transaction(transaction, length, mass, MempoolFee::new(1, mass), true)
+            .unwrap();
+    }
+    let book = node.mempool().template_book();
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+    let templates = std::thread::scope(|scope| {
+        let makers = (0..4)
+            .map(|_| {
+                let book = book.clone();
+                scope.spawn(move || {
+                    crate::chain::mining::prepare_template(&book, payout, 2)
+                        .unwrap()
+                        .0
+                        .encode()
+                })
+            })
+            .collect::<Vec<_>>();
+        makers
+            .into_iter()
+            .map(|maker| maker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut taken = std::collections::BTreeSet::new();
+    for template in templates {
+        assert_eq!(
+            template.work_ref,
+            hex::encode(node.work_anchor().unwrap().work_ref().as_bytes())
+        );
+        let body =
+            WorkBody::from_bytes(&hex::decode(template.body_hex).unwrap(), rules.work_body())
+                .unwrap();
+        for transaction in body.transactions() {
+            assert!(
+                taken.insert(transaction.transaction_id()),
+                "two templates took one transaction"
+            );
+        }
+    }
+    assert_eq!(taken, pooled);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn the_book_leaves_out_what_held_blocks_carry_and_waits_out_a_cut_on_its_way() {
+    let path = directory("template-book-held");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let rules = node.chain().rules().genesis().execution_rules();
+    let carried = payment_spending(&node, 0x70);
+    let free = payment_spending(&node, 0x71);
+    for transaction in [carried.clone(), free.clone()] {
+        let length = transaction.canonical_bytes().len();
+        let mass = rules.ledger().mass_rules().mass(&transaction).unwrap();
+        node.accept_admitted_transaction(transaction, length, mass, MempoolFee::new(1, mass), true)
+            .unwrap();
+    }
+    let book = node.mempool().template_book();
+    book.hold([carried.transaction_id()]);
+    assert_eq!(
+        book.held_for_test().get(&carried.transaction_id()),
+        Some(&1)
+    );
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+
+    let moving = book.move_to_new_cut();
+    assert!(matches!(
+        crate::chain::mining::prepare_template(&book, payout, 2),
+        Err(MiningError::Mempool(
+            crate::chain::mempool::MempoolError::TemplateMoving
+        ))
+    ));
+    moving.complete(node.template_base());
+
+    let (template, empty) = crate::chain::mining::prepare_template(&book, payout, 2).unwrap();
+    assert!(!empty);
+    let template = template.encode();
+    let body =
+        WorkBody::from_bytes(&hex::decode(template.body_hex).unwrap(), rules.work_body()).unwrap();
+    let ids = body
+        .transactions()
+        .iter()
+        .map(WireTransaction::transaction_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![free.transaction_id()]);
+
+    book.release_held([carried.transaction_id()]);
+    assert!(book.held_for_test().is_empty());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_cut_that_fails_after_its_durable_write_stops_templates_until_one_completes() {
+    let path = directory("template-failed-move");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let book = node.mempool().template_book();
+    let before = book.base_for_test().unwrap();
+
+    node.fail_next_install_after_durable_write_for_test();
+    assert!(node.advance().is_err());
+    let durable = node.chain().finalized_head().unwrap();
+    assert!(
+        durable.height() > before.anchor.finalized_height(),
+        "the cut was written durably"
+    );
+    assert!(
+        book.base_for_test().is_none(),
+        "no template may come from the base before the cut"
+    );
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+    assert!(matches!(
+        crate::chain::mining::prepare_template(&book, payout, 1),
+        Err(MiningError::NoAnchor)
+    ));
+    node.publish_template_base();
+    assert!(
+        book.base_for_test().is_none(),
+        "an admitted block brings no base back before a cut completes"
+    );
+    drop(node);
+
+    let node = engine(&path);
+    let base = node
+        .mempool()
+        .template_book()
+        .base_for_test()
+        .expect("the reopened engine takes its durable cut");
+    assert_eq!(Some(base.anchor), node.work_anchor());
+    assert_eq!(base.anchor.finalized_height(), durable.height());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_cut_whose_sync_fails_after_its_write_is_visible_stops_templates() {
+    let path = directory("template-failed-sync");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let book = node.mempool().template_book();
+    let before = book.base_for_test().unwrap();
+
+    node.fail_next_install_sync_after_visible_write_for_test();
+    assert!(node.advance().is_err());
+    let visible = node.chain().finalized_head().unwrap();
+    assert!(
+        visible.height() > before.anchor.finalized_height(),
+        "the cut is visible in the store although its write failed"
+    );
+    assert!(
+        book.base_for_test().is_none(),
+        "the engine still holds the previous cut, so no base fits"
+    );
+    let payout = SpendLock::key_mldsa65([0x68; 40]).unwrap();
+    assert!(matches!(
+        crate::chain::mining::prepare_template(&book, payout, 1),
+        Err(MiningError::NoAnchor)
+    ));
+    node.publish_template_base();
+    assert!(book.base_for_test().is_none());
+    drop(node);
+
+    let node = engine(&path);
+    let base = node
+        .mempool()
+        .template_book()
+        .base_for_test()
+        .expect("the reopened engine takes the cut its store holds");
+    assert_eq!(Some(base.anchor), node.work_anchor());
+    assert_eq!(base.anchor.finalized_height(), visible.height());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&path);
+}

@@ -3,14 +3,15 @@
 
 use super::earlier_nodes::EarlierNodes;
 use super::finalized_state::StateNodeScanReader;
-use super::read_ahead::with_readers_ahead;
-use super::snapshot_export::{SnapshotExportError, walk_map_frames, walk_map_frames_beside};
+use super::read_ahead::with_readers_ahead_from;
+use super::snapshot_export::{MarkedFramePush, SnapshotExportError, walk_map_frames_from};
 use crate::BootstrapBundlePackage;
 use std::sync::OnceLock;
 use std::time::Instant;
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
-    SnapshotFrame, SnapshotNamespace, SnapshotStateNodeLimits, patricia::StateMap,
+    SnapshotNamespace, SnapshotStateNodeLimits,
+    patricia::{KEY_BYTES, StateMap, walk::ResumedWalk},
 };
 
 /// Readers of a map walk. Between cuts all of them read, while a cut reads two of them (see
@@ -24,24 +25,32 @@ pub(super) struct PackageMapWalk<'a> {
     pub(super) namespace: SnapshotNamespace,
     pub(super) limits: SnapshotStateNodeLimits,
     pub(super) earlier: Option<&'a BootstrapBundlePackage>,
+    /// Resume the interrupted map walk at the saved mark.
+    pub(super) from: Option<ResumedWalk>,
 }
 
 impl PackageMapWalk<'_> {
-    /// Hands out the map's nodes in the order of its walk.
+    /// Visit nodes in traversal order with their restart marks.
     pub(super) fn run(
         self,
         reader: &StateNodeScanReader<'_>,
         height: u64,
-        push: &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
+        push: &mut MarkedFramePush<'_>,
     ) -> Result<tenrai_traidag::patricia::WalkStats, SnapshotExportError> {
         let Self {
             map,
             namespace,
             limits,
             earlier,
+            from,
         } = self;
         let started = Instant::now();
         let (config, root) = (map.config(), map.root());
+        let start = match &from {
+            Some(from) => from.pending(),
+            None if root == config.empty_root() => Vec::new(),
+            None => vec![(([0; KEY_BYTES], 0), root)],
+        };
         let held = earlier.and_then(|package| match EarlierNodes::of(package, namespace) {
             Ok(held) => Some((package, held)),
             Err(error) => {
@@ -61,17 +70,14 @@ impl PackageMapWalk<'_> {
                 // Once the earlier package ends early, the readers read what it was to supply too.
                 let elsewhere = |id: Hash384| failed.get().is_none() && held.may_hold(id);
                 let elsewhere = Some(&elsewhere as &(dyn Fn(Hash384) -> bool + Sync));
-                with_readers_ahead(config, root, reader, READERS, elsewhere, |ahead| {
+                with_readers_ahead_from(config, start, reader, READERS, elsewhere, |ahead| {
                     let earlier = package.namespace_nodes(namespace, &failed);
-                    walk_map_frames_beside(map, ahead, limits, earlier, push)
+                    walk_map_frames_from(map, ahead, limits, from, earlier, push)
                 })?
             }
-            None => {
-                let walked = with_readers_ahead(config, root, reader, READERS, None, |ahead| {
-                    walk_map_frames(map, ahead, limits, push)
-                })?;
-                (walked, 0)
-            }
+            None => with_readers_ahead_from(config, start, reader, READERS, None, |ahead| {
+                walk_map_frames_from(map, ahead, limits, from, || None, push)
+            })?,
         };
         if let Some(error) = failed.get() {
             tracing::warn!(

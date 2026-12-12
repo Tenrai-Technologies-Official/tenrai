@@ -1,18 +1,16 @@
 use super::*;
 
 impl Mempool {
-    pub(super) fn remove_entries(&mut self, ids: &[Hash384]) {
+    /// Remove entries under the book lock to keep leases consistent.
+    pub(super) fn remove_entries_held(&mut self, templates: &mut TemplateLeases, ids: &[Hash384]) {
         for id in ids {
             let Some(entry) = self.entries.remove(id) else {
                 continue;
             };
             self.served.remove_transaction(id);
             self.priority.remove(&entry.priority);
-            self.templates
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ready
-                .remove(&entry.priority);
+            templates.ready.remove(&entry.priority);
+            templates.candidates.remove(id);
             self.wire_bytes = self.wire_bytes.saturating_sub(entry.wire_bytes);
             self.mass = self.mass.saturating_sub(entry.mass);
             if self.stateful_ids.remove(id) {
@@ -39,6 +37,7 @@ impl Mempool {
 
     pub(super) fn select_evictions(
         &self,
+        templates: &mut TemplateLeases,
         wire_bytes: usize,
         mass: u64,
         fee: MempoolFee,
@@ -71,11 +70,7 @@ impl Mempool {
             return Ok(Vec::new());
         }
 
-        let mut templates = self
-            .templates
-            .lock()
-            .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(Instant::now(), &self.entries);
+        templates.prune(Instant::now());
 
         let mut evicted = Vec::new();
         for priority in self.priority.iter().rev() {
@@ -123,6 +118,7 @@ impl Mempool {
 
     pub(super) fn select_stateful_evictions(
         &self,
+        templates: &mut TemplateLeases,
         stateful: bool,
         signature_checks: u32,
         fee: MempoolFee,
@@ -145,11 +141,7 @@ impl Mempool {
             return Ok(Vec::new());
         }
 
-        let mut templates = self
-            .templates
-            .lock()
-            .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(Instant::now(), &self.entries);
+        templates.prune(Instant::now());
 
         let mut released = 0_u32;
         let mut removed = 0_usize;
@@ -336,10 +328,7 @@ impl Mempool {
         // Remove entries and their leases using their OLD masses. Updating
         // counters piecemeal after repricing could saturate and lose accounting.
         self.release(refused.iter().copied());
-        let templates = self
-            .templates
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut templates = self.templates.write();
         for (priority, mass) in reweighed {
             let entry = self
                 .entries
@@ -351,6 +340,10 @@ impl Mempool {
             entry.priority = priority;
             self.priority.insert(entry.priority);
             templates.offer(entry.priority);
+            if let Some(candidate) = templates.candidates.get_mut(&priority.transaction_id) {
+                candidate.mass = mass;
+                candidate.priority = priority;
+            }
         }
         self.mass = u64::try_from(total_mass).expect("retained mass is within the u64 pool bound");
         refused
@@ -387,7 +380,7 @@ impl TemplateLeases {
         }
     }
 
-    pub(super) fn prune(&mut self, now: Instant, entries: &BTreeMap<Hash384, PooledTransaction>) {
+    pub(super) fn prune(&mut self, now: Instant) {
         let expired = self
             .active
             .iter()
@@ -401,8 +394,8 @@ impl TemplateLeases {
             for id in lease.transaction_ids {
                 if self.assigned.get(&id) == Some(&issue) {
                     self.assigned.remove(&id);
-                    if let Some(entry) = entries.get(&id) {
-                        self.ready.insert(entry.priority);
+                    if let Some(candidate) = self.candidates.get(&id) {
+                        self.ready.insert(candidate.priority);
                     }
                 }
             }

@@ -24,6 +24,10 @@ pub enum MempoolError {
     AccountingOverflow,
     #[error("the local template scheduler is unavailable")]
     TemplateScheduler,
+    #[error("work templates are moving to a newly installed cut")]
+    TemplateMoving,
+    #[error("this node's committee seat for templates is not read yet")]
+    SeatUnverified,
     #[error(transparent)]
     Body(#[from] WorkBodyError),
     #[error(transparent)]
@@ -51,17 +55,14 @@ impl Mempool {
             paying: BTreeMap::new(),
             stateful_ids: BTreeSet::new(),
             stateful_signature_checks: 0,
-            templates: Mutex::new(TemplateLeases {
-                next_issue: 1,
-                active: BTreeMap::new(),
-                assigned: BTreeMap::new(),
-                ready: BTreeSet::new(),
-                random: SplitMix::seeded(),
-                stats: TemplateStats::default(),
-                slots: SlotState::default(),
-            }),
+            templates: TemplateBook::new(),
             served: ServedHandle::default(),
         }
+    }
+
+    /// Shared template state for miners.
+    pub(crate) fn template_book(&self) -> TemplateBook {
+        self.templates.clone()
     }
 
     /// Publishes every pooled transaction to `index` from now on, those pooled already included.
@@ -187,11 +188,17 @@ impl Mempool {
         self.preflight(&transaction, wire_bytes, mass)?;
         let stateful = is_stateful(&transaction);
         let signature_checks = transaction.signature_check_count();
-        let mut evicted = self.select_stateful_evictions(stateful, signature_checks, fee)?;
+        // Hold the book through eviction and insertion so no new lease can claim an eviction target.
+        let book = self.templates.clone();
+        let mut templates = book.lock()?;
+        let mut evicted =
+            self.select_stateful_evictions(&mut templates, stateful, signature_checks, fee)?;
         let selected = evicted.iter().copied().collect::<BTreeSet<_>>();
-        evicted.extend(self.select_evictions(wire_bytes, mass, fee, &selected)?);
+        evicted.extend(self.select_evictions(&mut templates, wire_bytes, mass, fee, &selected)?);
+        #[cfg(test)]
+        run_between_eviction_and_removal();
         self.ensure_stateful_capacity(stateful, signature_checks, &evicted)?;
-        self.remove_entries(&evicted);
+        self.remove_entries_held(&mut templates, &evicted);
 
         let id = transaction.transaction_id();
         let priority = PoolPriority::new(fee, self.next_arrival, id);
@@ -226,12 +233,21 @@ impl Mempool {
         }
         let inserted = self.priority.insert(priority);
         debug_assert!(inserted, "a transaction ID has one pool priority");
-        let templates = self
-            .templates
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        templates.offer(priority);
         let transaction = Arc::new(transaction);
+        let stateful_anchor = if stateful { stateful_anchor } else { None };
+        templates.offer(priority);
+        templates.candidates.insert(
+            id,
+            TemplateCandidate {
+                transaction: Arc::clone(&transaction),
+                wire_bytes,
+                mass,
+                priority,
+                stateful_anchor,
+                arrival,
+            },
+        );
+        drop(templates);
         self.served.insert_transaction(id, Arc::clone(&transaction));
         self.entries.insert(
             id,
@@ -242,7 +258,7 @@ impl Mempool {
                 inputs,
                 priority,
                 signature_checks,
-                stateful_anchor: if stateful { stateful_anchor } else { None },
+                stateful_anchor,
                 arrival,
             },
         );
@@ -282,7 +298,7 @@ impl Mempool {
             .iter()
             .filter_map(|(input, owner)| (*owner == id).then_some(*input))
             .collect();
-        let templates = self.templates.lock().unwrap();
+        let templates = self.templates.write();
         (
             reserved,
             templates.assigned.contains_key(&id),
@@ -313,9 +329,13 @@ impl Mempool {
 
     /// Keeps native operations out of new templates until their current anchor check completes.
     pub(crate) fn invalidate_stateful_anchors(&mut self) {
+        let mut templates = self.templates.write();
         for id in &self.stateful_ids {
             if let Some(entry) = self.entries.get_mut(id) {
                 entry.stateful_anchor = None;
+            }
+            if let Some(candidate) = templates.candidates.get_mut(id) {
+                candidate.stateful_anchor = None;
             }
         }
     }
@@ -326,30 +346,76 @@ impl Mempool {
         transaction_ids: impl IntoIterator<Item = Hash384>,
         anchor: Hash384,
     ) {
+        let mut templates = self.templates.write();
         for id in transaction_ids {
             if self.stateful_ids.contains(&id)
                 && let Some(entry) = self.entries.get_mut(&id)
             {
                 entry.stateful_anchor = Some(anchor);
+                if let Some(candidate) = templates.candidates.get_mut(&id) {
+                    candidate.stateful_anchor = Some(anchor);
+                }
             }
         }
     }
 
-    /// Reserves a template using only native operations checked at this anchor.
-    pub(crate) fn lease_template_for_anchor(
+    #[cfg(test)]
+    pub(super) fn lease_template_at(
         &self,
         request: TemplateRequest<'_>,
-        anchor: Hash384,
+        anchor: Option<Hash384>,
+        now: Instant,
     ) -> Result<TemplateLease, MempoolError> {
-        self.lease_template_at(request, Some(anchor), Instant::now())
+        self.templates.lock()?.lease(request, anchor, now)
+    }
+
+    pub(crate) fn park_template_leases(&self, ids: &[Hash384]) {
+        if let Ok(mut templates) = self.templates.lock() {
+            templates.park(ids);
+        }
+    }
+
+    /// Leases that count against the cap, and parked ones.
+    #[cfg(test)]
+    pub(crate) fn template_lease_counts(&self) -> (usize, usize) {
+        let templates = self.templates.lock().unwrap();
+        let counted = templates.counted();
+        (counted, templates.active.len() - counted)
+    }
+
+    /// Count blocks carrying each transaction until finalization.
+    pub(crate) fn carried_by(&self, held: &BTreeMap<Hash384, usize>) -> (usize, usize) {
+        held.iter()
+            .filter_map(|(id, blocks)| self.entries.contains_key(id).then_some(blocks))
+            .fold((0, 0), |(carried, copies), blocks| {
+                (carried + 1, copies + blocks)
+            })
+    }
+
+    pub fn release(&mut self, ids: impl IntoIterator<Item = Hash384>) {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let book = self.templates.clone();
+        let mut templates = book.write();
+        self.remove_entries_held(&mut templates, &ids);
+        templates.release(&ids);
+    }
+}
+
+impl TemplateLeases {
+    pub(super) fn replace_base(&mut self, mut base: TemplateBase) -> u64 {
+        let version = self.next_version;
+        self.next_version = version.wrapping_add(1).max(1);
+        base.version = version;
+        self.base = Some(Arc::new(base));
+        version
     }
 
     /// Fills a template level by level, at random within a level, from the oldest candidates
     /// that no other local template holds and no held block carries. Within a level, what was
     /// submitted here comes first (`TemplateFill::draw_level`): a relayed transaction is then
     /// usually mined by the node it was submitted to, not by two nodes at once.
-    pub(super) fn lease_template_at(
-        &self,
+    pub(super) fn lease(
+        &mut self,
         request: TemplateRequest<'_>,
         anchor: Option<Hash384>,
         now: Instant,
@@ -360,36 +426,30 @@ impl Mempool {
             body_limits,
             mass_rules,
             scheduling,
-            held_transactions,
             slot,
         } = request;
-        let mut templates = self
-            .templates
-            .lock()
-            .map_err(|_| MempoolError::TemplateScheduler)?;
-        templates.prune(now, &self.entries);
-        templates.stats.templates += 1;
+        self.prune(now);
+        self.stats.templates += 1;
         let requested = limit.min(body_limits.max_transactions as usize);
-        if requested == 0 || self.entries.is_empty() || templates.counted() >= scheduling.leases {
-            let stats = &mut templates.stats;
+        if requested == 0 || self.candidates.is_empty() || self.counted() >= scheduling.leases {
             if requested == 0 {
-                stats.asked_empty += 1;
-            } else if self.entries.is_empty() {
-                stats.empty_pool += 1;
+                self.stats.asked_empty += 1;
+            } else if self.candidates.is_empty() {
+                self.stats.empty_pool += 1;
             } else {
-                stats.lease_cap += 1;
+                self.stats.lease_cap += 1;
             }
-            let snapshot = self.template_snapshot(&templates, held_transactions, scheduling.leases);
-            templates.stats.report_due(now, snapshot);
+            let snapshot = self.snapshot(scheduling.leases);
+            self.stats.report_due(now, snapshot);
             let body = WorkBody::new(parents.clone(), Vec::new(), body_limits)?;
             let payload_mass = mass_rules.payload_mass(&body)?;
             return Ok(TemplateLease {
-                issue: templates.next_issue(),
+                issue: self.next_issue(),
                 body,
                 payload_mass,
             });
         }
-        let issue = templates.next_issue();
+        let issue = self.next_issue();
 
         let parent_count = parents.as_slice().len();
         let mut fill = TemplateFill {
@@ -411,24 +471,31 @@ impl Mempool {
         let mut level = Vec::new();
         let mut later = Vec::new();
         let mut level_of = None;
-        let mut candidates = 0_usize;
-        let templates = &mut *templates;
-        for priority in &templates.ready {
-            if candidates == window {
+        let mut taken = 0_usize;
+        let Self {
+            ready,
+            candidates,
+            held,
+            stats,
+            random,
+            ..
+        } = self;
+        for priority in ready.iter() {
+            if taken == window {
                 break;
             }
             let id = priority.transaction_id;
-            if held_transactions.contains_key(&id) {
-                templates.stats.skipped_held += 1;
+            if held.contains_key(&id) {
+                stats.skipped_held += 1;
                 continue;
             }
-            let Some(entry) = self.entries.get(&id) else {
+            let Some(entry) = candidates.get(&id) else {
                 continue;
             };
             if is_stateful(&entry.transaction)
                 && anchor.is_some_and(|current| entry.stateful_anchor != Some(current))
             {
-                templates.stats.skipped_anchor += 1;
+                stats.skipped_anchor += 1;
                 continue;
             }
             let entry_level = fee_level(priority.fee);
@@ -437,7 +504,7 @@ impl Mempool {
                     &mut level,
                     &mut later,
                     (now, scheduling.relayed_wait, slot),
-                    &mut templates.random,
+                    random,
                 );
                 if fill.is_full() {
                     break;
@@ -445,17 +512,16 @@ impl Mempool {
             }
             level_of = Some(entry_level);
             level.push(entry);
-            candidates += 1;
+            taken += 1;
         }
         fill.draw_level(
             &mut level,
             &mut later,
             (now, scheduling.relayed_wait, slot),
-            &mut templates.random,
+            random,
         );
 
         let full = fill.is_full();
-        let stats = &mut templates.stats;
         stats.refused_limits += fill.refused as u64;
         stats.chosen += fill.chosen.len() as u64;
         stats.chosen_other += fill.other as u64;
@@ -476,18 +542,18 @@ impl Mempool {
             .collect::<Vec<_>>();
         let body = WorkBody::new(parents.clone(), transactions, body_limits)?;
         let payload_mass = mass_rules.payload_mass(&body)?;
-        if !chosen.is_empty() {
-            let ids = chosen
-                .iter()
-                .map(|entry| {
-                    templates.ready.remove(&entry.priority);
-                    entry.priority.transaction_id
-                })
-                .collect();
-            templates.insert(issue, now, ids);
+        let ids = chosen
+            .iter()
+            .map(|entry| {
+                ready.remove(&entry.priority);
+                entry.priority.transaction_id
+            })
+            .collect::<BTreeSet<_>>();
+        if !ids.is_empty() {
+            self.insert(issue, now, ids);
         }
-        let snapshot = self.template_snapshot(templates, held_transactions, scheduling.leases);
-        templates.stats.report_due(now, snapshot);
+        let snapshot = self.snapshot(scheduling.leases);
+        self.stats.report_due(now, snapshot);
         Ok(TemplateLease {
             issue,
             body,
@@ -495,52 +561,15 @@ impl Mempool {
         })
     }
 
-    fn template_snapshot(
-        &self,
-        templates: &TemplateLeases,
-        held: &BTreeMap<Hash384, usize>,
-        lease_cap: usize,
-    ) -> TemplateSnapshot {
-        let counted = templates.counted();
+    fn snapshot(&self, lease_cap: usize) -> TemplateSnapshot {
+        let counted = self.counted();
         TemplateSnapshot {
-            pooled: self.entries.len(),
-            held: held.len(),
+            pooled: self.candidates.len(),
+            held: self.held.len(),
             leases: counted,
-            parked: templates.active.len() - counted,
+            parked: self.active.len() - counted,
             lease_cap,
-            leased: templates.assigned.len(),
-        }
-    }
-
-    pub(crate) fn park_template_leases(&self, ids: &[Hash384]) {
-        if let Ok(mut templates) = self.templates.lock() {
-            templates.park(ids);
-        }
-    }
-
-    /// Leases that count against the cap, and parked ones.
-    #[cfg(test)]
-    pub(crate) fn template_lease_counts(&self) -> (usize, usize) {
-        let templates = self.templates.lock().unwrap();
-        let counted = templates.counted();
-        (counted, templates.active.len() - counted)
-    }
-
-    /// Pooled transactions that held blocks already carry, and in how many blocks altogether.
-    /// They stay pooled until the cut that runs their block is final.
-    pub(crate) fn carried_by(&self, held: &BTreeMap<Hash384, usize>) -> (usize, usize) {
-        held.iter()
-            .filter_map(|(id, blocks)| self.entries.contains_key(id).then_some(blocks))
-            .fold((0, 0), |(carried, copies), blocks| {
-                (carried + 1, copies + blocks)
-            })
-    }
-
-    pub fn release(&mut self, ids: impl IntoIterator<Item = Hash384>) {
-        let ids = ids.into_iter().collect::<Vec<_>>();
-        self.remove_entries(&ids);
-        if let Ok(mut templates) = self.templates.lock() {
-            templates.release(&ids);
+            leased: self.assigned.len(),
         }
     }
 }

@@ -73,16 +73,18 @@ impl SnapshotRecords {
             .map_err(Into::into)
     }
 
-    /// Hands out every segment of the snapshot in manifest order and returns its manifest.
-    /// `walked` feeds the nodes of a walked map in the order of its walk, `nodes` the other state
-    /// nodes in ascending id order.
+    /// Emit remaining segments in manifest order and return the manifest.
+    /// Walked maps use traversal order and restart marks. Other nodes use ascending ID order.
     pub(super) fn write_segments(
         &self,
-        mut emit: impl FnMut(SnapshotSegment) -> Result<(), SnapshotExportError>,
+        mut emit: impl FnMut(SnapshotSegment, Option<WalkMark>) -> Result<(), SnapshotExportError>,
         mut walked: impl FnMut(
             SnapshotNamespace,
             &StateMap,
-            &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
+            &mut dyn FnMut(
+                SnapshotFrame,
+                Option<&dyn Fn() -> WalkMark>,
+            ) -> Result<(), SnapshotExportError>,
         ) -> Result<usize, SnapshotExportError>,
         rows: impl FnOnce(
             u64,
@@ -100,9 +102,9 @@ impl SnapshotRecords {
             &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
         ) -> Result<(), SnapshotExportError>,
     ) -> Result<StateSnapshotManifest, SnapshotExportError> {
-        let state = self.state;
-        let mut descriptors = Vec::new();
-        let mut send = |segment: SnapshotSegment| {
+        let (state, start) = (self.state, &self.start);
+        let mut descriptors = start.kept.clone();
+        let mut send = |segment: SnapshotSegment, mark: Option<WalkMark>| {
             descriptors.push(SegmentDescriptor::new(
                 segment.namespace(),
                 segment.index(),
@@ -110,26 +112,34 @@ impl SnapshotRecords {
                 segment.commitment(),
                 u32::try_from(segment.bytes().len()).expect("snapshot segment length is bounded"),
             )?);
-            emit(segment)
+            emit(segment, mark)
         };
         let mut nodes = Some(nodes);
         let mut rows = Some(rows);
         let mut anchors = Some(anchors);
         let mut nullifiers = 0;
         for namespace in SnapshotNamespace::ALL {
-            let mut builder = SegmentBuilder::new(namespace);
+            let mut builder = SegmentBuilder::new(namespace, start.max_bytes);
+            // Only the outputs map takes long enough to go on with after a stop.
+            let marked = namespace == SnapshotNamespace::Utxo;
+            if marked {
+                builder.index = u32::try_from(start.kept.len())
+                    .map_err(|_| SnapshotExportError::SegmentIndex)?;
+            }
             if let Some(map) = snapshot_walked_map(namespace, state, self.committed.as_ref()) {
-                let leaves = walked(namespace, &map, &mut |frame| builder.push(frame, &mut send))?;
+                let leaves = walked(namespace, &map, &mut |frame, mark| {
+                    builder.push(frame, mark.filter(|_| marked), &mut send)
+                })?;
                 if namespace == SnapshotNamespace::PrivateNullifiers {
                     nullifiers = leaves;
                 }
             } else if namespace == SnapshotNamespace::StateNodes {
                 if let Some(nodes) = nodes.take() {
-                    nodes(&mut |frame| builder.push(frame, &mut send))?;
+                    nodes(&mut |frame| builder.push(frame, None, &mut send))?;
                 }
             } else if namespace == SnapshotNamespace::AnchorChanges {
                 if let Some(anchors) = anchors.take() {
-                    anchors(&mut |frame| builder.push(frame, &mut send))?;
+                    anchors(&mut |frame| builder.push(frame, None, &mut send))?;
                 }
             } else if namespace == SnapshotNamespace::PrivateRecordLog {
                 let count = self
@@ -138,18 +148,18 @@ impl SnapshotRecords {
                     .map_or(0, Tsp2CommittedValues::record_count);
                 let count = u64::try_from(count).map_err(|_| SnapshotExportError::SegmentIndex)?;
                 if let Some(rows) = rows.take() {
-                    rows(count, &mut |frame| builder.push(frame, &mut send))?;
+                    rows(count, &mut |frame| builder.push(frame, None, &mut send))?;
                 }
             } else if matches!(
                 namespace,
                 SnapshotNamespace::PrivateNoteLog | SnapshotNamespace::PrivateSpendLog
             ) {
                 recovery(namespace, nullifiers, &mut |frame| {
-                    builder.push(frame, &mut send)
+                    builder.push(frame, None, &mut send)
                 })?;
             } else {
                 for frame in self.frames(namespace)? {
-                    builder.push(frame, &mut send)?;
+                    builder.push(frame, None, &mut send)?;
                 }
             }
             builder.finish(&mut send)?;
@@ -163,28 +173,46 @@ impl SnapshotRecords {
     }
 }
 
+/// Initial segment indices and size limit.
+pub(super) struct SegmentStart {
+    /// Complete output segments retained from the previous export.
+    pub(super) kept: Vec<SegmentDescriptor>,
+    pub(super) max_bytes: usize,
+}
+
+impl SegmentStart {
+    pub(super) const FRESH: Self = Self {
+        kept: Vec::new(),
+        max_bytes: MAX_SNAPSHOT_SEGMENT_BYTES as usize,
+    };
+}
+
 /// Fills one namespace's segments. A namespace without frames still has one empty segment.
 struct SegmentBuilder {
     namespace: SnapshotNamespace,
     index: u32,
     frames: Vec<SnapshotFrame>,
     bytes: usize,
+    max_bytes: usize,
 }
 
 impl SegmentBuilder {
-    const fn new(namespace: SnapshotNamespace) -> Self {
+    const fn new(namespace: SnapshotNamespace, max_bytes: usize) -> Self {
         Self {
             namespace,
             index: 0,
             frames: Vec::new(),
             bytes: 0,
+            max_bytes,
         }
     }
 
+    /// If the frame starts a new segment, its mark closes the previous one.
     fn push(
         &mut self,
         frame: SnapshotFrame,
-        emit: &mut impl FnMut(SnapshotSegment) -> Result<(), SnapshotExportError>,
+        mark: Option<&dyn Fn() -> WalkMark>,
+        emit: &mut impl FnMut(SnapshotSegment, Option<WalkMark>) -> Result<(), SnapshotExportError>,
     ) -> Result<(), SnapshotExportError> {
         let encoded = frame.encoded_len();
         let next = self
@@ -192,10 +220,9 @@ impl SegmentBuilder {
             .checked_add(encoded)
             .ok_or(SnapshotExportError::SegmentIndex)?;
         if !self.frames.is_empty()
-            && (self.frames.len() == MAX_SNAPSHOT_FRAMES_PER_SEGMENT
-                || next > MAX_SNAPSHOT_SEGMENT_BYTES as usize)
+            && (self.frames.len() == MAX_SNAPSHOT_FRAMES_PER_SEGMENT || next > self.max_bytes)
         {
-            self.flush(emit)?;
+            self.flush(mark.map(|mark| mark()), emit)?;
             self.index = self
                 .index
                 .checked_add(1)
@@ -211,7 +238,8 @@ impl SegmentBuilder {
 
     fn flush(
         &mut self,
-        emit: &mut impl FnMut(SnapshotSegment) -> Result<(), SnapshotExportError>,
+        mark: Option<WalkMark>,
+        emit: &mut impl FnMut(SnapshotSegment, Option<WalkMark>) -> Result<(), SnapshotExportError>,
     ) -> Result<(), SnapshotExportError> {
         let segment = SnapshotSegment::new(
             self.namespace,
@@ -220,13 +248,13 @@ impl SegmentBuilder {
         )?;
         self.frames.clear();
         self.bytes = 0;
-        emit(segment)
+        emit(segment, mark)
     }
 
     fn finish(
         mut self,
-        emit: &mut impl FnMut(SnapshotSegment) -> Result<(), SnapshotExportError>,
+        emit: &mut impl FnMut(SnapshotSegment, Option<WalkMark>) -> Result<(), SnapshotExportError>,
     ) -> Result<(), SnapshotExportError> {
-        self.flush(emit)
+        self.flush(None, emit)
     }
 }

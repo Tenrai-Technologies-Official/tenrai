@@ -11,6 +11,7 @@
     "stake_query_slots": 2,
     "submit_slots": 8,
     "mining_slots": 8,
+    "mining_template_slots": 8,
     "event_stream_slots": 128,
     "event_replay_slots": 4,
     "transaction_status_stream_slots": 64,

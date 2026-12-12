@@ -145,13 +145,48 @@ where
     P: FnMut() -> Option<(Hash384, Vec<u8>)>,
     F: FnMut(Hash384, Vec<u8>) -> Result<(), E>,
 {
-    let mut walk = TreeWalk::new(config, root, limits).map_err(WalkError::Map)?;
+    visit_reachable_nodes_beside_from(
+        config,
+        reader,
+        root,
+        limits,
+        None,
+        earlier,
+        |id, bytes, _| visit(id, bytes),
+    )
+}
+
+/// Resume at the marked node and visit the remaining nodes with their restart marks.
+pub(crate) fn visit_reachable_nodes_beside_from<R, P, E, F>(
+    config: PatriciaConfig,
+    reader: &R,
+    root: Child,
+    limits: WalkLimits,
+    from: Option<ResumedWalk>,
+    earlier: P,
+    mut visit: F,
+) -> Result<(WalkStats, u64), WalkError<E>>
+where
+    R: NodeReader,
+    P: FnMut() -> Option<(Hash384, Vec<u8>)>,
+    F: FnMut(Hash384, Vec<u8>, &dyn Fn() -> WalkMark) -> Result<(), E>,
+{
+    let mut walk = match from {
+        Some(ResumedWalk {
+            walk, mark, bytes, ..
+        }) => {
+            visit(mark.id, bytes, &|| mark).map_err(WalkError::Visitor)?;
+            walk
+        }
+        None => TreeWalk::new(config, root, limits).map_err(WalkError::Map)?,
+    };
     let mut earlier = EarlierWalk::new(config, limits, earlier);
     let mut reused = 0_u64;
     while let Some(id) = walk.next_node().map_err(WalkError::Map)? {
         let position = walk
             .position()
             .ok_or(WalkError::Map(MapError::PathMismatch))?;
+        let before = walk.stats;
         let bytes = match earlier.take(id, position) {
             Some(bytes) => {
                 reused += 1;
@@ -163,9 +198,118 @@ where
                 .ok_or(WalkError::Map(MapError::MissingNode))?,
         };
         walk.accept_node(&bytes).map_err(WalkError::Map)?;
-        visit(id, bytes).map_err(WalkError::Visitor)?;
+        let mark = || WalkMark {
+            place: position,
+            id,
+            nodes_before: before.node_count as u64,
+            leaves_before: before.leaf_count as u64,
+        };
+        visit(id, bytes, &mark).map_err(WalkError::Visitor)?;
     }
     Ok((walk.finish().map_err(WalkError::Map)?, reused))
+}
+
+/// Node position and traversal counts before visiting it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalkMark {
+    pub place: WalkPlace,
+    pub id: Hash384,
+    pub nodes_before: u64,
+    pub leaves_before: u64,
+}
+
+/// Rebuild the stack from the verified root path. Visit the marked node first.
+#[derive(Debug)]
+pub struct ResumedWalk {
+    root: Child,
+    walk: TreeWalk,
+    mark: WalkMark,
+    bytes: Vec<u8>,
+}
+
+impl ResumedWalk {
+    pub(crate) fn find<R: NodeReader>(
+        config: PatriciaConfig,
+        reader: &R,
+        root: Child,
+        limits: WalkLimits,
+        mark: WalkMark,
+    ) -> Result<Self, MapError> {
+        let counted = |count: u64, limit: usize| {
+            usize::try_from(count)
+                .ok()
+                .filter(|count| *count < limit)
+                .ok_or(MapError::ValidationLimit)
+        };
+        let nodes = counted(mark.nodes_before, limits.max_nodes)?;
+        let leaves = counted(mark.leaves_before, limits.max_leaves)?;
+        if leaves > nodes {
+            return Err(MapError::ValidationLimit);
+        }
+        let mut walk = TreeWalk::new(config, root, limits)?;
+        while let Some(id) = walk.next_node()? {
+            let place = walk.position().ok_or(MapError::PathMismatch)?;
+            if place == mark.place {
+                if id != mark.id {
+                    return Err(MapError::PathMismatch);
+                }
+                let bytes = reader
+                    .read_walked_node(id, place)?
+                    .ok_or(MapError::MissingNode)?;
+                walk.stats.node_count = nodes;
+                walk.stats.leaf_count = leaves;
+                walk.accept_node(&bytes)?;
+                return Ok(Self {
+                    root,
+                    walk,
+                    mark,
+                    bytes,
+                });
+            }
+            if leads_to(place, mark.place) {
+                let bytes = reader
+                    .read_walked_node(id, place)?
+                    .ok_or(MapError::MissingNode)?;
+                walk.accept_node(&bytes)?;
+            } else if place < mark.place {
+                // This subtree precedes the restart mark.
+                walk.skip_node()?;
+            } else {
+                return Err(MapError::PathMismatch);
+            }
+        }
+        Err(MapError::PathMismatch)
+    }
+
+    pub(crate) const fn root(&self) -> Child {
+        self.root
+    }
+
+    /// Pending nodes and positions for read-ahead.
+    pub fn pending(&self) -> Vec<(WalkPlace, Hash384)> {
+        self.walk
+            .pending
+            .iter()
+            .map(|(child, depth, path)| ((*path, *depth), child.hash))
+            .collect()
+    }
+}
+
+/// Check whether this position lies on the root-to-target path.
+fn leads_to(place: WalkPlace, target: WalkPlace) -> bool {
+    let ((path, depth), (mut target_path, target_depth)) = (place, target);
+    if depth >= target_depth {
+        return false;
+    }
+    let whole = usize::from(depth / 8);
+    let rest = depth % 8;
+    if rest > 0 {
+        target_path[whole] &= 0xff_u8 << (8 - rest);
+        target_path[whole + 1..].fill(0);
+    } else {
+        target_path[whole..].fill(0);
+    }
+    target_path == path
 }
 
 /// An earlier walk of a map kept in step with a later one. Walks visit nodes by ascending path

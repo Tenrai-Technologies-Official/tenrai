@@ -324,6 +324,59 @@ impl StateMap {
         )
     }
 
+    /// Restore the traversal at the marked node.
+    pub fn resume_walk_after<R: NodeReader>(
+        &self,
+        reader: &R,
+        limits: super::WalkLimits,
+        mark: super::walk::WalkMark,
+    ) -> Result<super::walk::ResumedWalk, MapError> {
+        let total = self.total(reader)?;
+        super::walk::ResumedWalk::find(
+            self.config,
+            reader,
+            Child::new(self.root, total),
+            limits,
+            mark,
+        )
+    }
+
+    /// Resume the traversal if supplied. Each visit includes a restart mark.
+    /// Discard emitted data if traversal fails.
+    pub fn visit_reachable_nodes_beside_from<R, P, E, F>(
+        &self,
+        reader: &R,
+        limits: super::WalkLimits,
+        from: Option<super::walk::ResumedWalk>,
+        earlier: P,
+        visit: F,
+    ) -> Result<(super::WalkStats, u64), super::WalkError<E>>
+    where
+        R: NodeReader,
+        P: FnMut() -> Option<(Hash384, Vec<u8>)>,
+        F: FnMut(Hash384, Vec<u8>, &dyn Fn() -> super::walk::WalkMark) -> Result<(), E>,
+    {
+        let root = match &from {
+            Some(from) if from.root().hash != self.root => {
+                return Err(super::WalkError::Map(MapError::PathMismatch));
+            }
+            Some(from) => from.root(),
+            None => Child::new(
+                self.root,
+                self.total(reader).map_err(super::WalkError::Map)?,
+            ),
+        };
+        super::walk::visit_reachable_nodes_beside_from(
+            self.config,
+            reader,
+            root,
+            limits,
+            from,
+            earlier,
+            visit,
+        )
+    }
+
     /// Finds nodes staged for this root; a missing staged child is durable and not read here.
     /// Walks this map's nodes that `known` does not name; see [`super::walk::visit_unknown_nodes`].
     pub(crate) fn visit_unknown_nodes<R, E, K, F>(

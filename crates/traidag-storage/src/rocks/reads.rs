@@ -498,7 +498,7 @@ impl TraiDagStore {
         let started = std::time::Instant::now();
         let wait = started.duration_since(requested);
         if !self.logged.swap(false, Ordering::AcqRel) {
-            note_slow_sync(
+            self.note_slow_sync(
                 wait,
                 std::time::Duration::ZERO,
                 std::panic::Location::caller(),
@@ -543,7 +543,7 @@ impl TraiDagStore {
             return Err(error);
         }
         self.durable_through.fetch_max(covered, Ordering::AcqRel);
-        note_slow_sync(wait, started.elapsed(), std::panic::Location::caller());
+        self.note_slow_sync(wait, started.elapsed(), std::panic::Location::caller());
         Ok(())
     }
 
@@ -622,6 +622,24 @@ impl TraiDagStore {
             .fetch_max(self.db.latest_sequence_number(), Ordering::AcqRel);
     }
 
+    /// Include lock wait in the write latency that throttles background reads.
+    pub(super) fn note_slow_sync(
+        &self,
+        wait: std::time::Duration,
+        took: std::time::Duration,
+        at: &std::panic::Location<'_>,
+    ) {
+        if wait.saturating_add(took) >= SLOW_SYNC_WRITE {
+            self.slow_syncs.note();
+            tracing::debug!(
+                millis = took.as_millis(),
+                durability_wait_ms = wait.as_millis(),
+                %at,
+                "durable write was slow"
+            );
+        }
+    }
+
     #[track_caller]
     fn write_sync_holding(
         &self,
@@ -647,7 +665,7 @@ impl TraiDagStore {
         if let Some(covered) = covered {
             self.durable_through.fetch_max(covered, Ordering::AcqRel);
         }
-        note_slow_sync(
+        self.note_slow_sync(
             started.duration_since(requested),
             started.elapsed(),
             std::panic::Location::caller(),
@@ -672,20 +690,5 @@ fn run_durability_test_hook() -> Result<(), StoreError> {
     match hook {
         Some(hook) => hook(),
         None => Ok(()),
-    }
-}
-
-fn note_slow_sync(
-    wait: std::time::Duration,
-    took: std::time::Duration,
-    at: &std::panic::Location<'_>,
-) {
-    if wait.saturating_add(took) >= SLOW_SYNC_WRITE {
-        tracing::debug!(
-            millis = took.as_millis(),
-            durability_wait_ms = wait.as_millis(),
-            %at,
-            "durable write was slow"
-        );
     }
 }

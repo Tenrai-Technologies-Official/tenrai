@@ -102,6 +102,7 @@ fn lease_at_anchor(
     anchor: Hash384,
     now: Instant,
 ) -> TemplateLease {
+    pool.template_book().replace_held(held);
     pool.lease_template_at(
         TemplateRequest {
             parents: &ParentSet::new(Vec::new()).unwrap(),
@@ -111,7 +112,6 @@ fn lease_at_anchor(
             scheduling: scheduling(
                 template_lease_capacity(OperatingWorkProfile::testnet_100()).unwrap(),
             ),
-            held_transactions: held,
             slot: None,
         },
         Some(anchor),
@@ -528,6 +528,7 @@ fn scheduler_backpressure_keeps_all_unexpired_testnet100_assignments() {
         }
     }
 
+    pool.template_book().replace_held(&held);
     let overflow = pool
         .lease_template_at(
             TemplateRequest {
@@ -536,7 +537,6 @@ fn scheduler_backpressure_keeps_all_unexpired_testnet100_assignments() {
                 body_limits: body_limits(),
                 mass_rules: mass_rules(),
                 scheduling: scheduling(capacity),
-                held_transactions: &held,
                 slot: None,
             },
             None,

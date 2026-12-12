@@ -55,13 +55,46 @@ fn a_walk_reads_two_nodes_at_a_time_while_a_cut_reads_and_never_stops() {
 }
 
 #[test]
-fn walks_read_the_ten_second_share_of_a_pressure_report() {
+fn walks_read_the_ten_second_stall_share_of_a_pressure_report() {
     let report = "some avg10=12.50 avg60=20.80 avg300=23.28 total=132794442925\n\
                   full avg10=9.84 avg60=19.22 avg300=21.34 total=121468870444\n";
-    assert_eq!(super::waited_share(report), Some(12.5));
+    assert_eq!(super::stalled_share(report), Some(9.84));
     assert_eq!(
-        super::waited_share("full avg10=3.00 avg60=1.00 avg300=1.00 total=1\n"),
-        None
+        super::stalled_share("some avg10=63.00 avg60=1.00 avg300=1.00 total=1\n"),
+        None,
+        "tasks that only some of the time wait, a walk's own reads among them, are no stall"
     );
-    assert_eq!(super::waited_share(""), None);
+    assert_eq!(super::stalled_share(""), None);
+}
+
+#[test]
+fn a_walk_steps_back_only_for_a_while_after_a_slow_durable_write() {
+    let slow = SlowSyncs::default();
+    assert!(!slow.within(SLOW_SYNC_BACKOFF));
+    slow.note();
+    assert!(slow.within(SLOW_SYNC_BACKOFF));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !slow.within(Duration::from_millis(5)),
+        "the step back ends after its window"
+    );
+    assert!(slow.within(SLOW_SYNC_BACKOFF));
+}
+
+#[test]
+fn only_a_slow_durable_write_makes_the_walks_of_a_store_step_back() {
+    let path = test_directory("cut-reads-slow-sync");
+    let store = TraiDagStore::open(&path, identity()).unwrap();
+    let at = std::panic::Location::caller();
+    let slow = super::super::SLOW_SYNC_WRITE;
+    assert!(!store.walk_steps_back());
+    store.note_slow_sync(Duration::ZERO, slow - Duration::from_millis(1), at);
+    assert!(!store.walk_steps_back(), "a write below the slow mark");
+    store.note_slow_sync(slow / 2, slow - slow / 2, at);
+    assert!(
+        store.walk_steps_back(),
+        "a write that waited and took the slow mark"
+    );
+    drop(store);
+    remove_test_directory(path);
 }

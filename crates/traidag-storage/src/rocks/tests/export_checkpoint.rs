@@ -155,6 +155,29 @@ fn a_checkpoint_shares_the_stop_signal_of_its_store() {
 }
 
 #[test]
+fn an_export_walk_steps_back_while_its_store_writes_slowly() {
+    let path = test_directory("export-checkpoint-slow-sync");
+    let live = TraiDagStore::open(&path, identity()).unwrap();
+    live.write_export_checkpoint(5).unwrap();
+    let checkpoint = live.open_export_checkpoint(5).unwrap();
+    assert!(!checkpoint.walk_steps_back());
+    let slow = super::super::SLOW_SYNC_WRITE;
+    live.note_slow_sync(
+        std::time::Duration::ZERO,
+        slow,
+        std::panic::Location::caller(),
+    );
+    assert!(
+        checkpoint.walk_steps_back(),
+        "the export reads of a checkpoint give way to the node's slow writes"
+    );
+    drop(checkpoint);
+    live.remove_export_checkpoints_except(None).unwrap();
+    drop(live);
+    remove_test_directory(path);
+}
+
+#[test]
 fn a_released_checkpoint_goes_alone_and_leaves_the_store_the_files_it_shared() {
     let path = test_directory("export-checkpoint-release");
     let live = TraiDagStore::open(&path, identity()).unwrap();

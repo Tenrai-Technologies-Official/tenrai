@@ -22,6 +22,8 @@ pub struct RpcLimits {
     pub submit_slots: usize,
     #[serde(default = "default_mining_slots")]
     pub mining_slots: usize,
+    #[serde(default = "default_mining_template_slots")]
+    pub mining_template_slots: usize,
     #[serde(default = "default_event_stream_slots")]
     pub event_stream_slots: usize,
     #[serde(default = "default_event_replay_slots")]
@@ -55,6 +57,7 @@ impl Default for RpcLimits {
             stake_query_slots: default_stake_query_slots(),
             submit_slots: default_submit_slots(),
             mining_slots: default_mining_slots(),
+            mining_template_slots: default_mining_template_slots(),
             event_stream_slots: default_event_stream_slots(),
             event_replay_slots: default_event_replay_slots(),
             transaction_status_stream_slots: default_transaction_status_stream_slots(),
@@ -87,6 +90,7 @@ impl RpcLimits {
             self.stake_query_slots,
             self.submit_slots,
             self.mining_slots,
+            self.mining_template_slots,
             self.event_stream_slots,
             self.event_replay_slots,
             self.transaction_status_stream_slots,
@@ -146,6 +150,10 @@ const fn default_mining_slots() -> usize {
     params::RPC_MINING_SLOTS
 }
 
+const fn default_mining_template_slots() -> usize {
+    params::RPC_MINING_TEMPLATE_SLOTS
+}
+
 const fn default_event_stream_slots() -> usize {
     params::RPC_EVENT_STREAM_SLOTS
 }
@@ -197,7 +205,10 @@ pub(crate) enum RpcLane {
     ProofQuery,
     StakeQuery,
     Submit,
+    /// Mined blocks handed in.
     Mining,
+    /// Separate template requests from block submissions.
+    MiningTemplate,
     EventStream,
     EventReplay,
     TransactionStatusStream,
@@ -212,6 +223,7 @@ pub(crate) struct RpcAdmission {
     stake_query: Arc<Semaphore>,
     submit: Arc<Semaphore>,
     mining: Arc<Semaphore>,
+    mining_template: Arc<Semaphore>,
     event_stream: Arc<Semaphore>,
     event_replay: Arc<Semaphore>,
     transaction_status_stream: Arc<Semaphore>,
@@ -227,6 +239,7 @@ impl RpcAdmission {
             stake_query: Arc::new(Semaphore::new(limits.stake_query_slots)),
             submit: Arc::new(Semaphore::new(limits.submit_slots)),
             mining: Arc::new(Semaphore::new(limits.mining_slots)),
+            mining_template: Arc::new(Semaphore::new(limits.mining_template_slots)),
             event_stream: Arc::new(Semaphore::new(limits.event_stream_slots)),
             event_replay: Arc::new(Semaphore::new(limits.event_replay_slots)),
             transaction_status_stream: Arc::new(Semaphore::new(
@@ -257,6 +270,7 @@ impl RpcAdmission {
             RpcLane::StakeQuery => &self.stake_query,
             RpcLane::Submit => &self.submit,
             RpcLane::Mining => &self.mining,
+            RpcLane::MiningTemplate => &self.mining_template,
             RpcLane::EventStream => &self.event_stream,
             RpcLane::EventReplay => &self.event_replay,
             RpcLane::TransactionStatusStream => &self.transaction_status_stream,

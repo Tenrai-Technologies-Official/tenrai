@@ -35,7 +35,17 @@ fn mined_on_a_template(
         )
         .unwrap()
     };
-    let check = node.live_work_precheck(&header_for(0)).unwrap();
+    // Allow the head read to wait for cut installation or state expiry.
+    let check = loop {
+        match node.live_work_precheck(&header_for(0)) {
+            Err(crate::chain::engine::CutEngineError::Chain(
+                crate::chain::bootstrap::ChainStoreError::FinalizedState(
+                    tenrai_traidag_storage::FinalizedStateStoreError::Busy,
+                ),
+            )) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            check => break check.unwrap(),
+        }
+    };
     drop(node);
     let (cache, tenq_anchor) = check.unwrap_or_else(|| {
         shared

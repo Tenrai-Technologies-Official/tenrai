@@ -10,6 +10,8 @@ pub struct BootstrapBundlePackageWriter {
     pub(super) rules: RuleSchedule,
     pub(super) limits: BootstrapBundlePackageLimits,
     pub(super) budget: PackageBudget,
+    /// Resumed segments require full package validation before serving.
+    pub(super) resumed: bool,
 }
 
 impl BootstrapBundlePackageWriter {
@@ -35,7 +37,84 @@ impl BootstrapBundlePackageWriter {
             rules,
             limits,
             budget,
+            resumed: false,
         })
+    }
+
+    /// Keep the longest valid segment prefix and return its length with the writer.
+    /// Check for cancellation before each read. Validate the entire package before serving it.
+    pub fn resume(
+        root: impl AsRef<Path>,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        limits: BootstrapBundlePackageLimits,
+        kept: &[SegmentDescriptor],
+        between: &mut dyn FnMut() -> bool,
+    ) -> Result<(Self, usize), BootstrapBundlePackageError> {
+        require_profile(genesis, rules)?;
+        let root = canonical_package_root(root.as_ref())?;
+        let version = BOOTSTRAP_PACKAGE_FORMAT_VERSION.to_be_bytes();
+        let format = read_file(
+            &root,
+            &root.join(BOOTSTRAP_PACKAGE_FORMAT_FILE),
+            version.len() as u64,
+            &mut PackageBudget::new(version.len() as u64),
+        )?;
+        if format.as_slice() != version.as_slice() {
+            return Err(BootstrapBundlePackageError::Format);
+        }
+        let mut budget = PackageBudget::new(limits.maximum_total_bytes());
+        budget.include_len(version.len())?;
+        budget.include_len(BOOTSTRAP_PACKAGE_READY_BYTES.len())?;
+        let directory = super::layout::require_directory(
+            &root,
+            &root.join(BOOTSTRAP_PACKAGE_SEGMENTS_DIRECTORY),
+        )?;
+        let mut whole = 0;
+        for descriptor in kept {
+            if !between() {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
+            let name = super::layout::segment_file_name(*descriptor);
+            if !segment_holds(&directory.join(name), *descriptor) {
+                break;
+            }
+            budget.include(u64::from(descriptor.encoded_bytes()))?;
+            whole += 1;
+        }
+        for name in super::layout::directory_entries(&root)? {
+            if name != BOOTSTRAP_PACKAGE_FORMAT_FILE && name != BOOTSTRAP_PACKAGE_SEGMENTS_DIRECTORY
+            {
+                super::layout::remove_temporary_segment(&root.join(name))?;
+            }
+        }
+        let names: std::collections::BTreeSet<String> = kept[..whole]
+            .iter()
+            .map(|descriptor| super::layout::segment_file_name(*descriptor))
+            .collect();
+        for name in super::layout::directory_entries(&directory)? {
+            if !names.contains(&name) {
+                super::layout::remove_temporary_segment(&directory.join(name))?;
+            }
+        }
+        super::layout::sync_directory(&directory)?;
+        super::layout::sync_directory(&root)?;
+        Ok((
+            Self {
+                root,
+                genesis,
+                rules,
+                limits,
+                budget,
+                resumed: true,
+            },
+            whole,
+        ))
+    }
+
+    /// Sync segment names before recording progress.
+    pub fn sync_segment_names(&self) -> Result<(), BootstrapBundlePackageError> {
+        super::layout::sync_directory(&self.root.join(BOOTSTRAP_PACKAGE_SEGMENTS_DIRECTORY))
     }
 
     pub fn write_segment(
@@ -77,10 +156,13 @@ impl BootstrapBundlePackageWriter {
             &self.root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
             &continuation_bytes,
         )?;
-        write_checked_record(
-            &self.root,
-            checked_record(manifest.commitment(), continuation.commitment(), head),
-        )?;
+        // Revalidate the whole package when reusing segments.
+        if !self.resumed {
+            write_checked_record(
+                &self.root,
+                checked_record(manifest.commitment(), continuation.commitment(), head),
+            )?;
+        }
         write_new_file(
             &self.root,
             &self.root.join(BOOTSTRAP_PACKAGE_READY_FILE),
@@ -88,6 +170,17 @@ impl BootstrapBundlePackageWriter {
         )?;
         BootstrapBundlePackage::open(&self.root, self.genesis, self.rules, self.limits)
     }
+}
+
+/// Check the segment file type, length and commitment.
+fn segment_holds(path: &Path, descriptor: SegmentDescriptor) -> bool {
+    let regular = fs::symlink_metadata(path)
+        .is_ok_and(|file| file.is_file() && file.len() == u64::from(descriptor.encoded_bytes()));
+    regular
+        && fs::read(path).is_ok_and(|bytes| {
+            SnapshotSegment::new(descriptor.namespace(), descriptor.index(), bytes)
+                .is_ok_and(|segment| segment.require_descriptor(descriptor).is_ok())
+        })
 }
 
 pub(super) fn checked_record(

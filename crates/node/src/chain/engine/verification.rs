@@ -393,6 +393,7 @@ impl CutEngine {
             .hold_verified_batch_prechecked(vec![verified]);
         self.tips.accept(block_id, availability_height, &parents);
         self.mempool.park_template_leases(&transaction_ids);
+        self.publish_template_base();
         self.track_received_work(block_id, transaction_ids);
         Ok(())
     }
@@ -739,6 +740,18 @@ impl CutEngine {
         let retained = self.pool.anchors().work_refs();
         self.anchor_states
             .retain(|work_ref, _| retained.contains(work_ref));
+    }
+
+    /// Fail the next install after the durable write, before updating memory.
+    #[cfg(test)]
+    pub(crate) fn fail_next_install_after_durable_write_for_test(&mut self) {
+        self.fail_after_durable_install = true;
+    }
+
+    /// Simulate a sync error after the cut has reached disk.
+    #[cfg(test)]
+    pub(crate) fn fail_next_install_sync_after_visible_write_for_test(&mut self) {
+        self.fail_install_sync = true;
     }
 
     #[cfg(test)]

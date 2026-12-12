@@ -373,6 +373,282 @@ fn a_package_written_beside_an_earlier_one_is_the_same_byte_for_byte() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// Force at least 100 segments for a full genesis map.
+const SMALL_SEGMENT_BYTES: usize = 2_048;
+
+/// Use a short epoch and enough genesis outputs to span many segments.
+fn crowded_short_day_manifest() -> GenesisManifest {
+    use tenrai_primitives::{Address, AddressNetwork, SpendLock};
+
+    let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../config/development.traidag.json"
+    ))
+    .unwrap();
+    let allocations = document["allocations"].as_array_mut().unwrap();
+    let added = tenrai_traidag::genesis::allocation::MAX_GENESIS_ALLOCATIONS - allocations.len();
+    let treasury = allocations
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, entry)| entry["amount"].as_u64())
+        .map(|(index, _)| index)
+        .unwrap();
+    let amount = allocations[treasury]["amount"].as_u64().unwrap();
+    allocations[treasury]["amount"] = (amount - added as u64 * 1_000).into();
+    for index in 0..added {
+        let mut commitment = [0x5b_u8; 40];
+        commitment[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        let address = Address::new(SpendLock::key_mldsa65(commitment).unwrap())
+            .to_text(AddressNetwork::Development);
+        allocations.push(serde_json::json!({ "address": address, "amount": 1_000 }));
+    }
+    let mut manifest = GenesisManifest::from_json(&serde_json::to_vec(&document).unwrap()).unwrap();
+    manifest.cuts_per_day = Some(DAY_CUTS);
+    manifest
+}
+
+/// The segments of the outputs map in a package's files.
+fn outputs_segments(files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) -> usize {
+    files
+        .keys()
+        .filter(|name| {
+            name.parent() == Some(std::path::Path::new("segments"))
+                && name
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("00-"))
+        })
+        .count()
+}
+
+/// Interrupt after the requested segment count and check the staged files.
+fn stopped_export(
+    chain: &ChainStore,
+    head: FinalizedHead,
+    packages: &std::path::Path,
+    stop: usize,
+) {
+    use crate::chain::snapshot_packages::SnapshotPackageExportError;
+    use tenrai_traidag_storage::{SnapshotExportError, SnapshotPackageWriteError};
+
+    chain.store().stop_package_after_segments_for_test(stop);
+    let stopped = export_snapshot_package(chain, head, packages, &|| false);
+    chain.store().stop_package_after_segments_for_test(0);
+    assert!(
+        matches!(
+            stopped,
+            Err(SnapshotPackageExportError::Package(
+                SnapshotPackageWriteError::Snapshot(SnapshotExportError::Stopping)
+            ))
+        ),
+        "the export stops after {stop} segments: {stopped:?}"
+    );
+    let staged = staged_progress(packages, head);
+    assert!(staged.is_file(), "the stopped export notes how far it came");
+    assert!(
+        staged.with_extension("").is_dir(),
+        "and keeps what it wrote"
+    );
+}
+
+/// Where the export of `head` into `packages` notes how far it came.
+fn staged_progress(packages: &std::path::Path, head: FinalizedHead) -> std::path::PathBuf {
+    let mut staging = packages.file_name().unwrap().to_os_string();
+    staging.push(".staging");
+    packages
+        .with_file_name(staging)
+        .join(format!("height-{:020}.progress", head.height()))
+}
+
+/// A resumed package must pass full validation before it can be served.
+fn checked_in_full(
+    written: &std::path::Path,
+    genesis: tenrai_traidag::GenesisDescriptor,
+    rules: tenrai_traidag::RuleSchedule,
+    head: FinalizedHead,
+) {
+    let package =
+        BootstrapBundlePackage::load(written, genesis, rules, bootstrap_package_limits().unwrap())
+            .unwrap();
+    assert!(
+        !package.is_checked_for(head),
+        "a package that went on is not taken as checked"
+    );
+    let checkpoint =
+        tenrai_traidag::TrustedFinalizedCheckpoint::for_test(genesis.genesis_id(), head);
+    assert_eq!(
+        package
+            .verify(checkpoint, &[], snapshot_semantic_limits().unwrap())
+            .unwrap()
+            .head(),
+        head
+    );
+    package.record_checked(head).unwrap();
+}
+
+/// Resuming must reproduce an uninterrupted export byte for byte.
+/// Corrupt progress or segment data invalidates the affected suffix.
+#[test]
+fn a_package_export_that_stops_goes_on_to_the_same_bytes() {
+    let path = directory("package-goes-on");
+    {
+        let chain = ChainStore::open(&path, &crowded_short_day_manifest()).unwrap();
+        let mut engine = CutEngine::new(chain.clone(), seats()).unwrap();
+        let (genesis, rules) = (chain.genesis(), chain.rules());
+        let base = chain.database_path().to_path_buf();
+        let dir = |name: &str| base.with_file_name(name);
+        chain
+            .store()
+            .cap_package_segments_for_test(SMALL_SEGMENT_BYTES);
+
+        grow(&mut engine, DAY_CUTS);
+        let head = chain.finalized_head().unwrap();
+        let whole = export_snapshot_package(&chain, head, &dir("whole"), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.store().package_went_on_after_for_test(), 0);
+        let expected = files_below(&whole);
+        let outputs = outputs_segments(&expected);
+        assert!(outputs >= 8, "the outputs map fills {outputs} segments");
+        let goes_on = |chain: &ChainStore, packages: &std::path::Path, after: usize, why: &str| {
+            let written = export_snapshot_package(chain, head, packages, &|| false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                chain.store().package_went_on_after_for_test(),
+                after,
+                "{why}"
+            );
+            assert!(
+                chain.store().has_export_checkpoint(head.height()),
+                "{why}: the checkpoint stays until the package is checked"
+            );
+            checked_in_full(&written, genesis, rules, head);
+            assert!(files_below(&written) == expected, "{why}: the same package");
+        };
+
+        let step = (outputs / 12).max(1);
+        let mut stops: Vec<usize> = (1..outputs).step_by(step).collect();
+        stops.push(outputs - 1);
+        stops.dedup();
+        let mut names = vec!["whole".to_owned()];
+        for stop in stops {
+            let name = format!("stopped-{stop}");
+            stopped_export(&chain, head, &dir(&name), stop);
+            goes_on(
+                &chain,
+                &dir(&name),
+                stop,
+                &format!("a stop after {stop} segments"),
+            );
+            names.push(name);
+        }
+
+        let torn = dir("torn");
+        stopped_export(&chain, head, &torn, 3);
+        let progress = staged_progress(&torn, head);
+        let mut noted = std::fs::read(&progress).unwrap();
+        let last = noted.len() - 1;
+        noted[last] ^= 1;
+        std::fs::write(&progress, noted).unwrap();
+        goes_on(&chain, &torn, 2, "a torn last note costs its segment");
+        names.push("torn".to_owned());
+
+        let changed = dir("changed");
+        stopped_export(&chain, head, &changed, 4);
+        let segment = staged_progress(&changed, head)
+            .with_extension("")
+            .join("segments")
+            .join("00-00000001.bin");
+        let mut bytes = std::fs::read(&segment).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(&segment, &bytes).unwrap();
+        assert_eq!(
+            std::fs::metadata(&segment).unwrap().len(),
+            u64::try_from(bytes.len()).unwrap(),
+            "the changed segment keeps its size"
+        );
+        goes_on(
+            &chain,
+            &changed,
+            1,
+            "a changed segment is written again with those after it",
+        );
+        names.push("changed".to_owned());
+
+        // Rebuild an invalid resumed package from its retained checkpoint.
+        let rejected = dir("rejected");
+        stopped_export(&chain, head, &rejected, 2);
+        let written = export_snapshot_package(&chain, head, &rejected, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.store().package_went_on_after_for_test(), 2);
+        assert!(chain.store().has_export_checkpoint(head.height()));
+        std::fs::remove_dir_all(&written).unwrap();
+        let again = export_snapshot_package(&chain, head, &rejected, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            chain.store().package_went_on_after_for_test(),
+            0,
+            "written again from nothing"
+        );
+        assert!(
+            files_below(&again) == expected,
+            "the package written again is the same"
+        );
+        assert!(
+            !chain.store().has_export_checkpoint(head.height()),
+            "a package written whole lets its checkpoint go"
+        );
+        names.push("rejected".to_owned());
+
+        let foreign = dir("foreign");
+        stopped_export(&chain, head, &foreign, 3);
+        let progress = staged_progress(&foreign, head);
+        let mut noted = std::fs::read(&progress).unwrap();
+        noted[20] ^= 1;
+        std::fs::write(&progress, noted).unwrap();
+        let written = export_snapshot_package(&chain, head, &foreign, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            chain.store().package_went_on_after_for_test(),
+            0,
+            "notes of another snapshot start the export again"
+        );
+        assert!(
+            files_below(&written) == expected,
+            "the same after a new start"
+        );
+        names.push("foreign".to_owned());
+
+        // Reopen the store and resume the interrupted package export.
+        let restarted = dir("restarted");
+        stopped_export(&chain, head, &restarted, 3);
+        drop(engine);
+        drop(chain);
+        let chain = ChainStore::open(&path, &crowded_short_day_manifest()).unwrap();
+        chain
+            .store()
+            .cap_package_segments_for_test(SMALL_SEGMENT_BYTES);
+        crate::chain::snapshot_packages::remove_interrupted_package(&restarted).unwrap();
+        assert!(
+            staged_progress(&restarted, head).is_file(),
+            "the start keeps the note of how far the export came"
+        );
+        goes_on(&chain, &restarted, 3, "the export goes on after a restart");
+        names.push("restarted".to_owned());
+        drop(chain);
+
+        for name in names {
+            let _ = std::fs::remove_dir_all(dir(&name));
+            let _ = std::fs::remove_dir_all(dir(&format!("{name}.staging")));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
 /// A validator keeps its key in the finality service, not among the engine's seats; that key
 /// signs bridges, and signer safety holds it to one range per source and epoch.
 #[test]

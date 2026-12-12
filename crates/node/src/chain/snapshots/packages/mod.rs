@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
 use tenrai_traidag_storage::{
-    BootstrapBundlePackage, FinalizedStateLocator, SnapshotPackageJob, SnapshotPackageWriteError,
-    StateHistoryError, StateHistoryPin, TraiDagStore,
+    BootstrapBundlePackage, FinalizedStateLocator, SnapshotExportError, SnapshotPackageJob,
+    SnapshotPackageWriteError, StateHistoryError, StateHistoryPin, TraiDagStore,
 };
 use thiserror::Error;
 
@@ -53,9 +53,8 @@ pub(crate) enum SnapshotPackageExportError {
 /// How often a running export asks whether the disk guard wants its room back.
 const ROOM_CHECK: Duration = Duration::from_millis(250);
 
-/// Writes the package of the epoch end `head` into `root` and returns its path, or `None` when
-/// a package for it is there already. It is written beside `root` first and moved in whole, so
-/// `root` never holds a partial package. It stops as soon as `short_of_room` says so.
+/// Publish the epoch package atomically. Return None if it already exists.
+/// Stop on low disk space. Keep the checkpoint until a resumed package passes full validation.
 pub(crate) fn export_snapshot_package(
     chain: &ChainStore,
     head: FinalizedHead,
@@ -69,13 +68,13 @@ pub(crate) fn export_snapshot_package(
     }
     fs::create_dir_all(root)?;
     let staging_root = staging_root(root)?;
-    // Only one export runs. Discard files left by an interrupted export.
-    if fs::symlink_metadata(&staging_root).is_ok() {
-        fs::remove_dir_all(&staging_root)?;
-    }
+    let progress_name = progress_name(&name);
+    // Only staging data for this epoch can be reused.
+    remove_staged_except(&staging_root, &[name.as_str(), progress_name.as_str()])?;
     fs::create_dir_all(&staging_root)?;
     let staging = staging_root.join(&name);
     let scratch = staging_root.join(format!("{name}.nodes"));
+    let progress = staging_root.join(&progress_name);
 
     let (genesis, rules, store) = (chain.genesis(), chain.rules(), chain.store());
     let locator = FinalizedStateLocator::new(head.height(), head.cut_id(), head.state_root());
@@ -110,6 +109,7 @@ pub(crate) fn export_snapshot_package(
         earlier: earlier.as_ref(),
         scratch: &scratch,
         root: &staging,
+        progress: &progress,
     };
     let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job, short_of_room);
     drop(exported);
@@ -123,9 +123,19 @@ pub(crate) fn export_snapshot_package(
         }
     };
     if let Err(error) = written {
-        // The checkpoint stays for the next attempt, after a restart too; the next epoch end
-        // replaces it.
-        if let Err(cleanup) = fs::remove_dir_all(&staging_root) {
+        // Retain the checkpoint and completed segments for the next attempt.
+        let stopped = matches!(
+            error,
+            SnapshotPackageExportError::Package(SnapshotPackageWriteError::Snapshot(
+                SnapshotExportError::Stopping
+            ))
+        );
+        let cleaned = if stopped {
+            keep_only_resumable(&staging_root)
+        } else {
+            fs::remove_dir_all(&staging_root)
+        };
+        if let Err(cleanup) = cleaned {
             tracing::warn!(error = %cleanup, "a failed snapshot package could not be removed");
         }
         return Err(error);
@@ -137,7 +147,10 @@ pub(crate) fn export_snapshot_package(
             .map_err(SnapshotPackageWriteError::from)?;
     store.record_retention_package_install(head.height(), package.manifest_commitment())?;
     fs::remove_dir_all(&staging_root)?;
-    store.remove_export_checkpoints_except(None)?;
+    // Keep the checkpoint until the resumed package passes validation.
+    if package.is_checked_for(head) {
+        store.remove_export_checkpoints_except(None)?;
+    }
     prune_installed_packages(chain, root)?;
     Ok(Some(target))
 }
@@ -264,15 +277,70 @@ pub(crate) fn prune_published_packages_for_test(
     prune_installed_packages(chain, root)
 }
 
-/// Removes what an export that broke off left beside `root`. It can be as large as a package.
+/// Keep resumable staging data and discard other temporary files.
 pub(crate) fn remove_interrupted_package(root: &Path) -> Result<(), std::io::Error> {
-    let staging = staging_root(root).map_err(std::io::Error::other)?;
-    if fs::symlink_metadata(&staging).is_ok() {
-        fs::remove_dir_all(&staging)?;
-    }
+    keep_only_resumable(&staging_root(root).map_err(std::io::Error::other)?)?;
     let checking = crate::p2p::bootstrap_server::check_scratch(root);
     if fs::symlink_metadata(&checking).is_ok() {
         fs::remove_dir_all(&checking)?;
+    }
+    Ok(())
+}
+
+/// Keep only a staged package with matching progress metadata.
+fn keep_only_resumable(staging: &Path) -> Result<(), std::io::Error> {
+    let resumable = fs::read_dir(staging).ok().and_then(|entries| {
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .find_map(|name| {
+                let package = name.strip_suffix(PROGRESS_SUFFIX)?;
+                package
+                    .strip_prefix(PACKAGE_PREFIX)
+                    .is_some_and(|height| height.parse::<u64>().is_ok())
+                    .then(|| package.to_owned())
+            })
+    });
+    match &resumable {
+        Some(package) => {
+            let progress = progress_name(package);
+            remove_staged_except(staging, &[package.as_str(), progress.as_str()])
+        }
+        None => remove_staged_except(staging, &[]),
+    }
+}
+
+/// Discard all staging data, including resumable segments.
+pub(crate) fn remove_staged_package(root: &Path) -> Result<(), std::io::Error> {
+    let staging = staging_root(root).map_err(std::io::Error::other)?;
+    remove_staged_except(&staging, &[])
+}
+
+/// Retain only the named entries and remove an empty staging directory.
+fn remove_staged_except(staging: &Path, kept: &[&str]) -> Result<(), std::io::Error> {
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if kept.is_empty() {
+        drop(entries);
+        return fs::remove_dir_all(staging);
+    }
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| kept.contains(&name))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
     }
     Ok(())
 }
@@ -374,6 +442,13 @@ pub(crate) fn restored_from_new_package(
 
 fn package_name(height: u64) -> String {
     format!("{PACKAGE_PREFIX}{height:020}")
+}
+
+/// Beside a staged package: how far its export came.
+const PROGRESS_SUFFIX: &str = ".progress";
+
+fn progress_name(package: &str) -> String {
+    format!("{package}{PROGRESS_SUFFIX}")
 }
 
 /// Whether `root` holds the finished package of `height`.

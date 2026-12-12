@@ -224,6 +224,10 @@ impl CutEngine {
                 private: self.private.clone(),
                 #[cfg(test)]
                 state_history_cuts: self.state_history_cuts,
+                #[cfg(test)]
+                fail_after_durable_install: false,
+                #[cfg(test)]
+                fail_install_sync: false,
             },
         })
     }

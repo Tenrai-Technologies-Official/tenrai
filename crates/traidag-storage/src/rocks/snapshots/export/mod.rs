@@ -12,6 +12,7 @@ use crate::{
     BootstrapBundlePackageWriter,
 };
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use tenrai_primitives::Hash384;
@@ -22,7 +23,10 @@ use tenrai_traidag::{
     SnapshotFrameKind, SnapshotNamespace, SnapshotSegment, SnapshotSegmentError,
     SnapshotSemanticLimits, SnapshotStateNodeLimits, StateSnapshotManifest,
     StateSnapshotManifestError, collect_finalized_snapshot_nodes, encode_segment_frames,
-    patricia::{MapError, NodeReader, StateMap, WalkError, WalkLimits},
+    patricia::{
+        MapError, NodeReader, StateMap, WalkError, WalkLimits,
+        walk::{ResumedWalk, WalkMark},
+    },
     snapshot_walked_map,
     tsp2::{chain::Tsp2CommittedValues, snapshot_record_row_key},
     write_finalized_snapshot_nodes,
@@ -30,7 +34,11 @@ use tenrai_traidag::{
 use thiserror::Error;
 
 mod private_recovery;
+mod progress;
 mod records;
+
+use progress::ExportProgress;
+use records::SegmentStart;
 
 /// Local bounds for one detached, finalized-state snapshot export.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +76,8 @@ pub enum SnapshotExportError {
     WalkedMap(MapError),
     #[error("the node stops, and the package export ends unpublished")]
     Stopping,
+    #[error("the package export could not note how far it came: {0}")]
+    Progress(std::io::Error),
     #[error(transparent)]
     Artifact(#[from] SnapshotArtifactStoreError),
     #[error(transparent)]
@@ -101,6 +111,8 @@ pub struct SnapshotPackageJob<'a> {
     pub earlier: Option<&'a BootstrapBundlePackage>,
     pub scratch: &'a Path,
     pub root: &'a Path,
+    /// Progress file for the staged snapshot.
+    pub progress: &'a Path,
 }
 
 /// Failures while writing a snapshot package.
@@ -218,13 +230,15 @@ impl TraiDagStore {
         )?;
         let mut segments = Vec::new();
         let manifest = records.write_segments(
-            |segment| {
+            |segment, _| {
                 segments.push(segment);
                 Ok(())
             },
             |_, map, push| {
-                walk_map_frames(map, &reader, limits.state_nodes(), push)
-                    .map(|stats| stats.leaf_count())
+                walk_map_frames(map, &reader, limits.state_nodes(), &mut |frame| {
+                    push(frame, None)
+                })
+                .map(|stats| stats.leaf_count())
             },
             |count, push| self.record_row_frames(count, None, push),
             |namespace, count, push| {
@@ -280,13 +294,29 @@ impl TraiDagStore {
             accounting: finalized.emission_accounting_record()?.as_bytes().to_vec(),
             private: private.iter().flat_map(|values| values.values()).collect(),
             committed: private,
+            start: SegmentStart::FRESH,
         })
     }
 
-    /// Export finalized maps with bounded memory and reuse nodes from an earlier package.
-    /// Hold `kept` until remaining reads use a store view. The caller cleans `root` and
-    /// `scratch` if export fails.
+    /// Export finalized maps with bounded memory. Hold the lease until reads use a store view.
+    /// On stopping, retain the package and progress file for resumption.
+    /// The caller cleans up staging and scratch files on other errors.
     pub fn write_snapshot_package(
+        &self,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        locator: FinalizedStateLocator,
+        job: SnapshotPackageJob<'_>,
+        kept: StateHistoryPin<'_>,
+    ) -> Result<BootstrapBundlePackage, SnapshotPackageWriteError> {
+        match self.write_package(genesis, rules, locator, job, kept) {
+            // Preserve progress on shutdown.
+            Err(_) if self.walks_stopped() => Err(SnapshotExportError::Stopping.into()),
+            written => written,
+        }
+    }
+
+    fn write_package(
         &self,
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
@@ -300,10 +330,11 @@ impl TraiDagStore {
             earlier,
             scratch,
             root,
+            progress,
         } = job;
         self.export_goes_on()?;
         let finalized = self.finalized_state_at(genesis, rules, locator)?;
-        let records = self.snapshot_records(genesis, rules, locator, &finalized)?;
+        let mut records = self.snapshot_records(genesis, rules, locator, &finalized)?;
         let lowest_change = self
             .anchor_change_floor_of(genesis, rules, locator)
             .map_err(SnapshotExportError::from)?;
@@ -351,12 +382,50 @@ impl TraiDagStore {
             view: Some(&view),
         };
 
-        let mut package =
-            BootstrapBundlePackageWriter::begin(root, genesis, rules, package_limits)?;
+        let PackageStart {
+            mut package,
+            mut noted,
+            mut from,
+            kept: kept_segments,
+        } = self.start_package(PackageAt {
+            genesis,
+            rules,
+            locator,
+            state: records.state,
+            package_limits,
+            root,
+            progress,
+            reader: &reader,
+            limits: limits.state_nodes(),
+        })?;
+        records.start = SegmentStart {
+            kept: kept_segments,
+            max_bytes: self.package_segment_bytes(),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let mut noted_here = 0_usize;
         let manifest = records.write_segments(
-            |segment| {
+            |segment, mark| {
                 self.export_goes_on()?;
                 package.write_segment_beside(&segment, earlier)?;
+                if let Some(mark) = mark {
+                    package.sync_segment_names()?;
+                    noted
+                        .record(&segment, mark)
+                        .map_err(SnapshotExportError::Progress)?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        noted_here += 1;
+                        if noted_here
+                            == self
+                                .package_test
+                                .stop_after
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            self.stop_export();
+                        }
+                    }
+                }
                 Ok(())
             },
             |namespace, map, push| {
@@ -366,8 +435,12 @@ impl TraiDagStore {
                     namespace,
                     limits: limits.state_nodes(),
                     earlier,
+                    from: match namespace {
+                        SnapshotNamespace::Utxo => from.take(),
+                        _ => None,
+                    },
                 };
-                walk.run(&reader, height, push)
+                walk.run(&reader, height, &mut |frame, mark| push(frame, Some(mark)))
                     .map(|stats| stats.leaf_count())
             },
             |count, push| self.record_row_frames(count, Some(&view), push),
@@ -418,6 +491,106 @@ impl TraiDagStore {
         );
         spool.close_and_remove()?;
         Ok(package.finish(&manifest, &continuation, finalized.head())?)
+    }
+
+    /// Reuse verified segments from the same snapshot when possible.
+    fn start_package(&self, at: PackageAt<'_>) -> Result<PackageStart, SnapshotPackageWriteError> {
+        let PackageAt {
+            genesis,
+            rules,
+            locator,
+            state,
+            package_limits,
+            root,
+            progress,
+            reader,
+            limits,
+        } = at;
+        if let Some(mut found) = ExportProgress::found(progress, genesis, locator, state) {
+            let resumed = BootstrapBundlePackageWriter::resume(
+                root,
+                genesis,
+                rules,
+                package_limits,
+                &found.kept,
+                &mut || {
+                    self.step_aside_for_cuts();
+                    !self.walks_stopped()
+                },
+            );
+            let gone_on = match resumed {
+                Ok((package, whole)) => {
+                    found.keep(whole);
+                    match found.mark() {
+                        Some(mark) => snapshot_walked_map(SnapshotNamespace::Utxo, state, None)
+                            .expect("every state carries the outputs map")
+                            .resume_walk_after(reader, walk_limits(limits), mark)
+                            .map(|from| (from, package))
+                            .map_err(|error| error.to_string()),
+                        None => Err("none of its segments holds what its notes name".to_owned()),
+                    }
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            match gone_on {
+                Ok((from, package)) => {
+                    let noted = ExportProgress::resume(progress, genesis, locator, &found)
+                        .map_err(SnapshotExportError::Progress)?;
+                    tracing::info!(
+                        height = locator.height(),
+                        segments = found.kept.len(),
+                        "snapshot package: goes on after the segments of the outputs map a stopped export wrote; the node checks the package in full before it serves it"
+                    );
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.package_test
+                        .went_on_after
+                        .store(found.kept.len(), std::sync::atomic::Ordering::Release);
+                    return Ok(PackageStart {
+                        package,
+                        noted,
+                        from: Some(from),
+                        kept: found.kept,
+                    });
+                }
+                // Preserve progress if shutdown interrupts validation or traversal setup.
+                Err(_) if self.walks_stopped() => return Err(SnapshotExportError::Stopping.into()),
+                Err(error) => tracing::warn!(
+                    height = locator.height(),
+                    %error,
+                    "snapshot package: what a stopped export left does not hold up; the export starts again"
+                ),
+            }
+        }
+        if fs::symlink_metadata(root).is_ok() {
+            fs::remove_dir_all(root).map_err(SnapshotExportError::Progress)?;
+        }
+        let package = BootstrapBundlePackageWriter::begin(root, genesis, rules, package_limits)?;
+        let noted = ExportProgress::create(progress, genesis, locator)
+            .map_err(SnapshotExportError::Progress)?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.package_test
+            .went_on_after
+            .store(0, std::sync::atomic::Ordering::Release);
+        Ok(PackageStart {
+            package,
+            noted,
+            from: None,
+            kept: Vec::new(),
+        })
+    }
+
+    /// How large a package segment may grow.
+    fn package_segment_bytes(&self) -> usize {
+        #[cfg(any(test, feature = "test-support"))]
+        match self
+            .package_test
+            .segment_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0 => {}
+            bytes => return bytes,
+        }
+        MAX_SNAPSHOT_SEGMENT_BYTES as usize
     }
 
     /// Check for shutdown before the next export phase or segment.
@@ -531,6 +704,27 @@ impl TraiDagStore {
     }
 }
 
+/// Snapshot and output paths for one export.
+struct PackageAt<'a> {
+    genesis: GenesisDescriptor,
+    rules: RuleSchedule,
+    locator: FinalizedStateLocator,
+    state: tenrai_traidag::StateCommitment,
+    package_limits: BootstrapBundlePackageLimits,
+    root: &'a Path,
+    progress: &'a Path,
+    reader: &'a StateNodeScanReader<'a>,
+    limits: SnapshotStateNodeLimits,
+}
+
+/// Package writer, progress log and optional resumed walk.
+struct PackageStart {
+    package: BootstrapBundlePackageWriter,
+    noted: ExportProgress,
+    from: Option<ResumedWalk>,
+    kept: Vec<SegmentDescriptor>,
+}
+
 struct SnapshotRecords {
     genesis: GenesisDescriptor,
     locator: FinalizedStateLocator,
@@ -545,27 +739,47 @@ struct SnapshotRecords {
     accounting: Vec<u8>,
     private: BTreeMap<Hash384, Vec<u8>>,
     committed: Option<Tsp2CommittedValues>,
+    /// Start from scratch or continue after the verified prefix.
+    start: SegmentStart,
 }
 
-/// Hands out the nodes of a walked map in the order of its walk, with what stayed unchanged taken
-/// from the same map in an earlier package.
-pub(super) fn walk_map_frames_beside<R: NodeReader>(
+/// Takes the next node of a walked map as a frame, with how to mark it as the node a later walk
+/// goes on after.
+pub(super) type MarkedFramePush<'a> =
+    dyn FnMut(SnapshotFrame, &dyn Fn() -> WalkMark) -> Result<(), SnapshotExportError> + 'a;
+
+/// Hands out the nodes of a walked map in the order of its walk, from where `from` found an
+/// earlier walk again when it is given, with what stayed unchanged taken from the same map in an
+/// earlier package. Each node comes with how to mark it as the node a later walk goes on after.
+pub(super) fn walk_map_frames_from<R: NodeReader>(
     map: &StateMap,
     reader: &R,
     limits: SnapshotStateNodeLimits,
+    from: Option<ResumedWalk>,
     earlier: impl FnMut() -> Option<(Hash384, Vec<u8>)>,
-    push: &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
+    push: &mut MarkedFramePush<'_>,
 ) -> Result<(tenrai_traidag::patricia::WalkStats, u64), SnapshotExportError> {
-    map.visit_reachable_nodes_beside(
+    map.visit_reachable_nodes_beside_from(
         reader,
-        WalkLimits::new(limits.max_nodes(), limits.max_nodes()),
+        walk_limits(limits),
+        from,
         earlier,
-        |id, bytes| push(SnapshotFrame::new(SnapshotFrameKind::StateNode, id, bytes)?),
+        |id, bytes, mark| {
+            push(
+                SnapshotFrame::new(SnapshotFrameKind::StateNode, id, bytes)?,
+                mark,
+            )
+        },
     )
     .map_err(|error| match error {
         WalkError::Map(error) => SnapshotExportError::WalkedMap(error),
         WalkError::Visitor(error) => error,
     })
+}
+
+/// The bounds of one walk of a map a snapshot carries.
+pub(super) const fn walk_limits(limits: SnapshotStateNodeLimits) -> WalkLimits {
+    WalkLimits::new(limits.max_nodes(), limits.max_nodes())
 }
 
 /// Hands out the nodes of a walked map in the order of its walk.
@@ -575,11 +789,9 @@ pub(super) fn walk_map_frames<R: NodeReader>(
     limits: SnapshotStateNodeLimits,
     push: &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
 ) -> Result<tenrai_traidag::patricia::WalkStats, SnapshotExportError> {
-    map.visit_reachable_nodes(
-        reader,
-        WalkLimits::new(limits.max_nodes(), limits.max_nodes()),
-        |id, bytes| push(SnapshotFrame::new(SnapshotFrameKind::StateNode, id, bytes)?),
-    )
+    map.visit_reachable_nodes(reader, walk_limits(limits), |id, bytes| {
+        push(SnapshotFrame::new(SnapshotFrameKind::StateNode, id, bytes)?)
+    })
     .map_err(|error| match error {
         WalkError::Map(error) => SnapshotExportError::WalkedMap(error),
         WalkError::Visitor(error) => error,

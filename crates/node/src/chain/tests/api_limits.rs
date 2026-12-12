@@ -9,11 +9,18 @@ fn each_lane_rejects_work_when_its_budget_is_full() {
         stake_query_slots: 1,
         submit_slots: 1,
         mining_slots: 1,
+        mining_template_slots: 1,
         event_stream_slots: 1,
         transaction_status_stream_slots: 1,
         ..RpcLimits::default()
     })
     .unwrap();
+
+    let block = admission.try_acquire(RpcLane::Mining).unwrap();
+    assert!(admission.try_acquire(RpcLane::Mining).is_err());
+    let template = admission.try_acquire(RpcLane::MiningTemplate).unwrap();
+    assert!(admission.try_acquire(RpcLane::MiningTemplate).is_err());
+    drop((block, template));
 
     let status = admission.try_acquire(RpcLane::Status).unwrap();
     assert!(admission.try_acquire(RpcLane::Status).is_err());
@@ -59,6 +66,10 @@ fn existing_configuration_uses_websocket_defaults() {
     )
     .unwrap();
 
+    assert_eq!(
+        limits.mining_template_slots,
+        default_mining_template_slots()
+    );
     assert_eq!(limits.event_stream_slots, default_event_stream_slots());
     assert_eq!(limits.event_replay_slots, default_event_replay_slots());
     assert_eq!(limits.proof_query_slots, default_proof_query_slots());

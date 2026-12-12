@@ -621,12 +621,15 @@ fn a_foreign_live_header_cannot_prepare_a_cold_local_epoch_cache() {
         node.live_work_precheck(&foreign).unwrap_err(),
         node.prepare_live_header(&foreign).unwrap_err(),
     ] {
-        assert!(matches!(
-            error,
-            crate::chain::engine::CutEngineError::Pool(WorkPoolError::TenQ(
-                TenQError::CacheContextMismatch
-            ))
-        ));
+        assert!(
+            matches!(
+                error,
+                crate::chain::engine::CutEngineError::Pool(WorkPoolError::TenQ(
+                    TenQError::CacheContextMismatch
+                ))
+            ),
+            "{error:?}"
+        );
     }
     assert_eq!(
         node.pool().cache_count(),

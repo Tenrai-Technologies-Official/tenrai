@@ -55,12 +55,18 @@ impl CutEngine {
             private: super::super::private_stage::PrivateStage::new(initial_head)?,
             #[cfg(test)]
             state_history_cuts: None,
+            #[cfg(test)]
+            fail_after_durable_install: false,
+            #[cfg(test)]
+            fail_install_sync: false,
         };
         engine.mempool.serve_into(Arc::clone(&engine.served));
+        engine.pool.carry_into(engine.mempool.template_book());
         engine.restore_anchors()?;
         engine.restore_queued_work()?;
         engine.restore_available_work()?;
         engine.restore_voted_work()?;
+        engine.publish_template_base();
         Ok(engine)
     }
 

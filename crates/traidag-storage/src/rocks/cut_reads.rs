@@ -1,8 +1,8 @@
 //! The reads a cut waits for, and how a long walk of a view reads beside them.
 
 use super::TraiDagStore;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Reads a walk of a view makes at once while a cut reads: a read of the cut waits behind at most
@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 /// its readers read at once.
 const WALK_READS_BESIDE_CUTS: usize = 2;
 
-/// Defer walk reads under disk pressure.
+/// How long a walk's read waits while the node's durable writes are slow or the disk stalls.
 const WALK_PAUSE_UNDER_PRESSURE: Duration = Duration::from_millis(5);
 
-/// Linux I/O PSI `some avg10` threshold, in percent.
-const PRESSED_PERCENT: f64 = 10.0;
+/// How long walks keep that pace after a durable write of the store was slow.
+const SLOW_SYNC_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Use Linux PSI `full avg10` (%). The walk itself can keep `some` high.
+const STALLED_PERCENT: f64 = 50.0;
 
 const PRESSURE_SAMPLE: Duration = Duration::from_millis(250);
 
@@ -28,6 +31,36 @@ impl Drop for CutReading {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// The store and its export checkpoints share this timestamp.
+#[derive(Default)]
+pub(super) struct SlowSyncs {
+    /// Milliseconds since the first use in this process, plus one; zero while none was slow.
+    last: AtomicU64,
+}
+
+impl SlowSyncs {
+    pub(super) fn note(&self) {
+        self.last
+            .store(elapsed_millis().saturating_add(1), Ordering::Release);
+    }
+
+    /// Whether a durable write was slow within `window`.
+    pub(super) fn within(&self, window: Duration) -> bool {
+        match self.last.load(Ordering::Acquire) {
+            0 => false,
+            noted => {
+                let window = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+                elapsed_millis().saturating_add(1).saturating_sub(noted) < window
+            }
+        }
+    }
+}
+
+fn elapsed_millis() -> u64 {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(SINCE.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The turns long walks of a view take to read while a cut reads.
@@ -60,12 +93,10 @@ impl TraiDagStore {
         CutReading(Arc::clone(&self.cut_reads))
     }
 
-    /// Lets a long walk of a view read beside the cuts. While a cut is read, checked or installed,
-    /// the walk's readers take `WALK_READS_BESIDE_CUTS` turns; between cuts all of them read at
-    /// once. A cut in the store's install lock is first waited out as before, for at most two
-    /// seconds. Hold the turn for the read.
+    /// Hold the guard for one read. Cut processing limits concurrent walk reads.
+    /// Slow writes and disk stalls delay each read even between cuts.
     pub(crate) fn walk_turn(&self) -> WalkTurn<'_> {
-        if disk_pressed() {
+        if self.walk_steps_back() {
             std::thread::sleep(WALK_PAUSE_UNDER_PRESSURE);
         }
         self.step_aside_for_cuts();
@@ -82,6 +113,12 @@ impl TraiDagStore {
         }
         *reading += 1;
         WalkTurn { turns: Some(turns) }
+    }
+
+    /// Whether a walk's reads wait a moment now: for a while after a slow durable write of the
+    /// store, and while the whole disk stalls.
+    pub(crate) fn walk_steps_back(&self) -> bool {
+        self.slow_syncs.within(SLOW_SYNC_BACKOFF) || disk_stalled()
     }
 
     /// Whether a walk's reads take turns now: while a cut is read, checked or installed.
@@ -104,19 +141,19 @@ impl WalkTurn<'_> {
 }
 
 /// Reuses a recent I/O pressure sample across walk readers.
-fn disk_pressed() -> bool {
+fn disk_stalled() -> bool {
     static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     let now = Instant::now();
-    if let Some((at, pressed)) = *LAST.lock().unwrap_or_else(PoisonError::into_inner)
+    if let Some((at, stalled)) = *LAST.lock().unwrap_or_else(PoisonError::into_inner)
         && now.duration_since(at) < PRESSURE_SAMPLE
     {
-        return pressed;
+        return stalled;
     }
-    let pressed = pressure_report()
-        .and_then(|report| waited_share(&report))
-        .is_some_and(|share| share >= PRESSED_PERCENT);
-    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, pressed));
-    pressed
+    let stalled = pressure_report()
+        .and_then(|report| stalled_share(&report))
+        .is_some_and(|share| share >= STALLED_PERCENT);
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, stalled));
+    stalled
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
@@ -130,11 +167,11 @@ const fn pressure_report() -> Option<String> {
     None
 }
 
-/// The `some avg10` share of a pressure report.
-fn waited_share(report: &str) -> Option<f64> {
+/// The `full avg10` share of a pressure report.
+fn stalled_share(report: &str) -> Option<f64> {
     report
         .lines()
-        .find_map(|line| line.strip_prefix("some "))?
+        .find_map(|line| line.strip_prefix("full "))?
         .split_whitespace()
         .find_map(|field| field.strip_prefix("avg10="))?
         .parse()

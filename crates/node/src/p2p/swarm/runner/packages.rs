@@ -130,6 +130,13 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
             Err(error) => warn!(%error, "snapshot package checkpoint could not be removed"),
         }
     }
+    // Retain resumable export data as well.
+    if !lane.exporting
+        && node.pauses_optional_background_work()
+        && let Err(error) = crate::chain::snapshot_packages::remove_staged_package(&root)
+    {
+        warn!(%error, "a stopped snapshot package export could not be removed");
+    }
     if lane.exporting
         || lane.checking
         || lane

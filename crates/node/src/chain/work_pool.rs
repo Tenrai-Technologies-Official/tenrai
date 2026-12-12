@@ -1,3 +1,4 @@
+use super::mempool::{TemplateBook, TemplateHandle};
 use super::served::{ServedHandle, ServedIndex};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -78,6 +79,7 @@ pub struct WorkPool {
     rejected: BTreeSet<(u64, Hash384)>,
     wanted: BTreeSet<Hash384>,
     served: ServedHandle,
+    templates: TemplateHandle,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +253,7 @@ impl WorkPool {
             rejected: BTreeSet::new(),
             wanted: BTreeSet::new(),
             served: ServedHandle::default(),
+            templates: TemplateHandle::default(),
         })
     }
 
@@ -260,6 +263,12 @@ impl WorkPool {
             index.insert_work(*block_id, Arc::clone(work));
         }
         self.served = ServedHandle::new(index);
+    }
+
+    /// Track existing and future block references in the template book.
+    pub(crate) fn carry_into(&mut self, book: TemplateBook) {
+        book.replace_held(&self.held_transactions);
+        self.templates = TemplateHandle::new(book);
     }
 
     /// Updates cached verifiers.

@@ -431,6 +431,11 @@ impl NodeHost {
         Arc::clone(&self.engine)
     }
 
+    /// Shared template book for requests outside the engine lock.
+    pub(crate) fn template_book(&self) -> Result<crate::chain::mempool::TemplateBook, HostError> {
+        self.read(|engine| engine.mempool().template_book())
+    }
+
     #[track_caller]
     pub(super) fn read<T>(&self, with: impl FnOnce(&CutEngine) -> T) -> Result<T, HostError> {
         let (at, asked) = (std::panic::Location::caller(), Instant::now());

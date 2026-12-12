@@ -344,7 +344,6 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         engine
             .read()
             .map_err(|_| anyhow::anyhow!("node engine lock is poisoned"))?
-            .mempool()
             .set_template_member(Some(*seat.seed.public_key().as_bytes()));
     }
     let rules = store.rules();

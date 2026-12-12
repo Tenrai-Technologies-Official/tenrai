@@ -18,8 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Cut installs hold the engine for up to a few hundred milliseconds; found blocks and templates wait them out.
+/// Block submissions wait for the engine. Templates wait only for the in-memory cut update.
 const MINING_ENGINE_WAIT: Duration = Duration::from_secs(1);
+const TEMPLATE_RETRY: Duration = Duration::from_millis(1);
 use tenrai_client_api::{
     AddressBatchRequest, ApiVersion, AtomAmount, Hash384Hex, MAX_MEMPOOL_PAGE_LIMIT,
     MempoolEntries, MempoolEntry, MempoolInfo, NetworkMiningInfo, PendingOutput, PendingPayment,
@@ -180,61 +181,73 @@ pub(crate) async fn mining_template(
         return Err(Failure::unavailable(refusal));
     }
     let lane_started = Instant::now();
-    let _permit = state.admit(RpcLane::Mining).await.inspect_err(|error| {
-        tracing::debug!(
-            target: "tenrai_node::mining_timing",
-            lane_us = lane_started.elapsed().as_micros(),
-            reason = error.message(),
-            "mining template admission failed"
-        );
-    })?;
-    let engine_started = Instant::now();
-    let mut engine_acquired = None;
+    let _permit = state
+        .admit(RpcLane::MiningTemplate)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(
+                target: "tenrai_node::mining_timing",
+                lane_us = lane_started.elapsed().as_micros(),
+                reason = error.message(),
+                "mining template admission failed"
+            );
+        })?;
+    let book_started = Instant::now();
     let report_empty = request.report_mempool_empty && request.max_transactions > 0;
-    let result = state
-        .with_engine_within(MINING_ENGINE_WAIT, |engine| {
-            engine_acquired = Some(Instant::now());
-            let network = engine.chain().rules().network();
-            let payout = Address::parse_for_network(&request.payout, network.address_network())
-                .map_err(|_| Failure::invalid("the payout address is not valid on this network"))?;
-            engine
-                .prepare_work_template(payout.lock(), request.max_transactions)
-                .map(|template| (template, report_empty && engine.mempool().is_empty()))
-                .map_err(|error| match error {
-                    crate::chain::mining::MiningError::PayoutLock => Failure::invalid(
-                        "mining payouts require a direct or threshold ML-DSA-65 address",
-                    ),
-                    crate::chain::mining::MiningError::Busy => Failure::busy(),
-                    _ => Failure::unavailable("no work template is available yet"),
-                })
+    let network = state
+        .node
+        .rules()
+        .map_err(|_| Failure::internal())?
+        .network();
+    let payout = Address::parse_for_network(&request.payout, network.address_network())
+        .map_err(|_| Failure::invalid("the payout address is not valid on this network"))?;
+    let deadline = book_started + MINING_ENGINE_WAIT;
+    let prepared = loop {
+        match crate::chain::mining::prepare_template(
+            &state.templates,
+            payout.lock(),
+            request.max_transactions,
+        ) {
+            Err(crate::chain::mining::MiningError::Mempool(
+                crate::chain::mempool::MempoolError::TemplateMoving,
+            )) if Instant::now() < deadline => tokio::time::sleep(TEMPLATE_RETRY).await,
+            outcome => break outcome,
+        }
+    };
+    let prepared_at = Instant::now();
+    let (prepared, pool_empty) = prepared
+        .map_err(|error| match error {
+            crate::chain::mining::MiningError::PayoutLock => {
+                Failure::invalid("mining payouts require a direct or threshold ML-DSA-65 address")
+            }
+            crate::chain::mining::MiningError::Busy
+            | crate::chain::mining::MiningError::Mempool(
+                crate::chain::mempool::MempoolError::TemplateMoving,
+            ) => Failure::busy(),
+            _ => Failure::unavailable("no work template is available yet"),
         })
-        .await;
-    let encode_started = Instant::now();
-    let (prepared, mempool_empty) = result.inspect_err(|error| {
-        tracing::debug!(
-            target: "tenrai_node::mining_timing",
-            engine_us = engine_started.elapsed().as_micros(),
-            engine_acquired = engine_acquired.is_some(),
-            reason = error.message(),
-            "mining template preparation failed"
-        );
-    })?;
+        .inspect_err(|error| {
+            tracing::debug!(
+                target: "tenrai_node::mining_timing",
+                book_us = book_started.elapsed().as_micros(),
+                reason = error.message(),
+                "mining template preparation failed"
+            );
+        })?;
+    let mempool_empty = report_empty && pool_empty;
     let template = prepared.encode();
-    if let Some(acquired) = engine_acquired {
-        tracing::debug!(
-            target: "tenrai_node::mining_timing",
-            job = %template.job_id,
-            height = template.registration_height,
-            requested = request.max_transactions,
-            payload_bytes = template.payload_length,
-            preflight_us = (lane_started - started).as_micros(),
-            lane_us = (engine_started - lane_started).as_micros(),
-            engine_wait_us = (acquired - engine_started).as_micros(),
-            prepare_us = (encode_started - acquired).as_micros(),
-            encode_us = encode_started.elapsed().as_micros(),
-            "node mining template timing"
-        );
-    }
+    tracing::debug!(
+        target: "tenrai_node::mining_timing",
+        job = %template.job_id,
+        height = template.registration_height,
+        requested = request.max_transactions,
+        payload_bytes = template.payload_length,
+        preflight_us = (lane_started - started).as_micros(),
+        lane_us = (book_started - lane_started).as_micros(),
+        prepare_us = (prepared_at - book_started).as_micros(),
+        encode_us = prepared_at.elapsed().as_micros(),
+        "node mining template timing"
+    );
     Ok(Json(TemplateResponse {
         template,
         mempool_empty,

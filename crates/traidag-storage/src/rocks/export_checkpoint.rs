@@ -60,9 +60,11 @@ impl TraiDagStore {
         checkpoint.cuts_in_store = Arc::clone(&self.cuts_in_store);
         checkpoint.cut_reads = Arc::clone(&self.cut_reads);
         checkpoint.walk_turns = Arc::clone(&self.walk_turns);
+        checkpoint.slow_syncs = Arc::clone(&self.slow_syncs);
         #[cfg(any(test, feature = "test-support"))]
         {
             checkpoint.package_view_hook = Arc::clone(&self.package_view_hook);
+            checkpoint.package_test = Arc::clone(&self.package_test);
         }
         Ok(checkpoint)
     }

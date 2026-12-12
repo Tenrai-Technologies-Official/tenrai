@@ -79,7 +79,26 @@ pub(super) fn with_readers_ahead<R, T>(
 where
     R: NodeReader + Sync,
 {
-    let ahead = ReadAhead::new(config, root, reader, elsewhere);
+    let start = (root != config.empty_root())
+        .then_some((([0; KEY_BYTES], 0), root))
+        .into_iter()
+        .collect();
+    with_readers_ahead_from(config, start, reader, readers, elsewhere, walk)
+}
+
+/// Start read-ahead from the remaining traversal stack.
+pub(super) fn with_readers_ahead_from<R, T>(
+    config: PatriciaConfig,
+    start: Vec<(WalkPlace, Hash384)>,
+    reader: &R,
+    readers: usize,
+    elsewhere: Option<&(dyn Fn(Hash384) -> bool + Sync)>,
+    walk: impl FnOnce(&ReadAhead<'_, R>) -> T,
+) -> T
+where
+    R: NodeReader + Sync,
+{
+    let ahead = ReadAhead::new(config, start, reader, elsewhere);
     let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         let stop_at_the_end = StopOnDrop(&ahead);
@@ -199,14 +218,14 @@ impl<R> ReadAhead<'_, R> {
 impl<'a, R: NodeReader> ReadAhead<'a, R> {
     fn new(
         config: PatriciaConfig,
-        root: Hash384,
+        start: Vec<(WalkPlace, Hash384)>,
         reader: &'a R,
         elsewhere: Option<&'a (dyn Fn(Hash384) -> bool + Sync)>,
     ) -> Self {
-        let mut ahead = Ahead::default();
-        if root != config.empty_root() {
-            ahead.next.insert(([0; KEY_BYTES], 0), root);
-        }
+        let ahead = Ahead {
+            next: start.into_iter().collect(),
+            ..Ahead::default()
+        };
         Self {
             config,
             reader,

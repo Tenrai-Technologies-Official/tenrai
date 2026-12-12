@@ -404,3 +404,149 @@ fn a_known_node_with_a_false_subtotal_fails_the_sum() {
         Err(WalkError::Map(MapError::SubtotalMismatch))
     ));
 }
+
+/// Collect nodes and restart marks in traversal order.
+fn marked(
+    store: &Grown,
+    map: &crate::patricia::StateMap,
+    from: Option<ResumedWalk>,
+) -> (Vec<(Hash384, Vec<u8>, WalkMark)>, WalkStats) {
+    let mut nodes = Vec::new();
+    let (stats, _) = map
+        .visit_reachable_nodes_beside_from(
+            store,
+            LARGE,
+            from,
+            || None,
+            |id, bytes, mark| {
+                nodes.push((id, bytes, mark()));
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+    (nodes, stats)
+}
+
+#[test]
+fn a_walk_found_again_after_any_node_goes_on_as_the_whole_walk_did() {
+    let (grown, map) = grown_map(0..300);
+    let (whole, stats) = marked(&grown, &map, None);
+    let frames: Vec<_> = whole
+        .iter()
+        .map(|(id, bytes, _)| (*id, bytes.clone()))
+        .collect();
+    assert_eq!(frames, frames_of(&grown, &map), "the walk it always was");
+    for (at, (_, _, mark)) in whole.iter().enumerate() {
+        let found = map.resume_walk_after(&grown, LARGE, *mark).unwrap();
+        let (rest, again) = marked(&grown, &map, Some(found));
+        assert!(rest.as_slice() == &whole[at..], "the walk after node {at}");
+        assert_eq!(again, stats, "the counts after node {at}");
+    }
+}
+
+#[test]
+fn a_walk_found_again_beside_an_earlier_one_still_takes_what_stayed() {
+    let (mut grown, before) = grown_map(0..400);
+    let earlier = frames_of(&grown, &before);
+    let after = changed(&mut grown, &before);
+    let expected = frames_of(&grown, &after);
+    let (whole, _) = marked(&grown, &after, None);
+    let at = whole.len() / 2;
+
+    let found = after.resume_walk_after(&grown, LARGE, whole[at].2).unwrap();
+    grown.reads.set(0);
+    let mut earlier = earlier.into_iter();
+    let mut frames = Vec::new();
+    let (_, reused) = after
+        .visit_reachable_nodes_beside_from(
+            &grown,
+            LARGE,
+            Some(found),
+            || earlier.next(),
+            |id, bytes, _| {
+                frames.push((id, bytes));
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+    assert!(frames.as_slice() == &expected[at..], "the rest of the walk");
+    assert!(reused > 0, "what stayed still comes from the earlier walk");
+    assert_eq!(
+        grown.reads.get(),
+        (expected.len() - at - 1) as u64 - reused,
+        "the store is read only for what changed"
+    );
+}
+
+#[test]
+fn a_mark_that_names_no_node_of_the_map_finds_nothing() {
+    let (mut grown, before) = grown_map(0..200);
+    let (whole, _) = marked(&grown, &before, None);
+    let middle = whole[whole.len() / 2].2;
+    let found = before.resume_walk_after(&grown, LARGE, middle).unwrap();
+
+    let mut other = middle;
+    other.id = Hash384([9; 48]);
+    assert_eq!(
+        before.resume_walk_after(&grown, LARGE, other).unwrap_err(),
+        MapError::PathMismatch,
+        "another node at the place"
+    );
+    let mut nowhere = middle;
+    nowhere.place.1 += 1;
+    assert_eq!(
+        before
+            .resume_walk_after(&grown, LARGE, nowhere)
+            .unwrap_err(),
+        MapError::PathMismatch,
+        "a place where no node sits"
+    );
+    let mut counted = middle;
+    counted.nodes_before = u64::MAX;
+    assert_eq!(
+        before
+            .resume_walk_after(&grown, LARGE, counted)
+            .unwrap_err(),
+        MapError::ValidationLimit
+    );
+    let mut leaves = middle;
+    leaves.leaves_before = leaves.nodes_before + 1;
+    assert_eq!(
+        before.resume_walk_after(&grown, LARGE, leaves).unwrap_err(),
+        MapError::ValidationLimit,
+        "more leaves than nodes"
+    );
+
+    let after = changed(&mut grown, &before);
+    let result = after.visit_reachable_nodes_beside_from(
+        &grown,
+        LARGE,
+        Some(found),
+        || None,
+        |_, _, _| Ok::<(), ()>(()),
+    );
+    assert!(
+        matches!(result, Err(WalkError::Map(MapError::PathMismatch))),
+        "a walk found in one map does not go on in another"
+    );
+}
+
+#[test]
+fn only_the_nodes_above_a_place_lead_to_it() {
+    let mut target = [0_u8; KEY_BYTES];
+    set_key_bit(&mut target, 3, true);
+    set_key_bit(&mut target, 12, true);
+    let place = (target, 20_u16);
+    assert!(leads_to(([0; KEY_BYTES], 0), place), "the root");
+    assert!(leads_to(([0; KEY_BYTES], 3), place));
+    let mut above = [0_u8; KEY_BYTES];
+    set_key_bit(&mut above, 3, true);
+    assert!(leads_to((above, 4), place));
+    assert!(leads_to((above, 12), place));
+    assert!(!leads_to((above, 3), place), "a bit past its depth");
+    let mut beside = above;
+    set_key_bit(&mut beside, 5, true);
+    assert!(!leads_to((beside, 8), place));
+    assert!(!leads_to((target, 20), place), "not the node itself");
+    assert!(!leads_to((target, 24), place), "nor one below it");
+}

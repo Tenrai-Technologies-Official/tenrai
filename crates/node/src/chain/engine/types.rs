@@ -253,6 +253,10 @@ pub struct CutEngine {
     /// Tests keep fewer cuts of state than the history window, to see old state go.
     #[cfg(test)]
     pub(super) state_history_cuts: Option<u64>,
+    #[cfg(test)]
+    pub(super) fail_after_durable_install: bool,
+    #[cfg(test)]
+    pub(super) fail_install_sync: bool,
 }
 
 /// Shared ownership for services that operate one local cut engine.

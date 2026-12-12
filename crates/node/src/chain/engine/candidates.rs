@@ -676,10 +676,30 @@ impl CutEngine {
         let mut anchors = self.pool.anchors().clone();
         anchors.install(&prepared.certified, prepared.work_anchor.anchor.descriptor)?;
         steps.done("checks");
-        let (installed, installed_nodes) = self
+        let written = self
             .chain
             .store()
-            .install_checked_cut_cached_later(prepared.install)?;
+            .install_checked_cut_cached_later(prepared.install);
+        #[cfg(test)]
+        let written = match written {
+            Ok(_) if std::mem::take(&mut self.fail_install_sync) => {
+                Err(tenrai_traidag_storage::StoreError::DurabilityLockPoisoned.into())
+            }
+            written => written,
+        };
+        let (installed, installed_nodes) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                // A failed durable write can already be visible to readers.
+                self.mempool.template_book().stall();
+                return Err(error.into());
+            }
+        };
+        let moving = self.mempool.template_book().move_to_new_cut();
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_after_durable_install) {
+            return Err(WorkPoolError::MissingArtifact.into());
+        }
         self.chain
             .store()
             .hold_cut_spenders(prepared.head.height(), prepared.spenders);
@@ -780,6 +800,7 @@ impl CutEngine {
         self.prune_closed_anchors(prepared.head.height().saturating_add(1));
         self.retain_state_history(prepared.head);
         steps.done("anchors");
+        moving.complete(self.template_base());
         let finalized = finalized_cut(prepared.head);
         let statuses = self
             .transaction_status

@@ -50,6 +50,7 @@ pub const RPC_PROOF_QUERY_SLOTS: usize = 2;
 pub const RPC_STAKE_QUERY_SLOTS: usize = 2;
 pub const RPC_SUBMIT_SLOTS: usize = 8;
 pub const RPC_MINING_SLOTS: usize = 8;
+pub const RPC_MINING_TEMPLATE_SLOTS: usize = 8;
 pub const RPC_EVENT_STREAM_SLOTS: usize = 128;
 pub const RPC_EVENT_REPLAY_SLOTS: usize = 4;
 pub const RPC_TRANSACTION_STATUS_STREAM_SLOTS: usize = 64;

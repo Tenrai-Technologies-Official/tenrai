@@ -16,8 +16,9 @@ use tenrai_primitives::{
     },
 };
 use tenrai_traidag::{
-    OperatingWorkProfile, OutPoint, ParentSet, TransactionType, WireTransaction, WorkBody,
-    WorkBodyError, WorkBodyLimits, WorkMassError, WorkMassRules, daa_int::U256, work::MAX_PARENTS,
+    FinalizedAnchorDescriptor, OperatingWorkProfile, OutPoint, ParentSet, TransactionType,
+    WireTransaction, WorkBody, WorkBodyError, WorkBodyLimits, WorkMassError, WorkMassRules,
+    daa_int::U256, work::MAX_PARENTS,
 };
 use thiserror::Error;
 
@@ -275,7 +276,7 @@ pub struct Mempool {
     paying: BTreeMap<SpendLock, BTreeSet<Hash384>>,
     stateful_ids: BTreeSet<Hash384>,
     stateful_signature_checks: u32,
-    templates: Mutex<TemplateLeases>,
+    templates: TemplateBook,
     served: ServedHandle,
 }
 
@@ -334,9 +335,265 @@ pub(crate) struct TemplateRequest<'a> {
     pub(crate) body_limits: WorkBodyLimits,
     pub(crate) mass_rules: WorkMassRules,
     pub(crate) scheduling: TemplateScheduling,
-    pub(crate) held_transactions: &'a BTreeMap<Hash384, usize>,
     /// This node's committee seat, which decides the waiting transactions it takes first.
     pub(crate) slot: Option<TemplateSlot>,
+}
+
+/// Anchor, rules, parents and committee seat from one engine view.
+#[derive(Clone, Debug)]
+pub(crate) struct TemplateBase {
+    pub(crate) version: u64,
+    pub(crate) anchor: FinalizedAnchorDescriptor,
+    pub(crate) chain_id: Hash384,
+    pub(crate) body_limits: WorkBodyLimits,
+    pub(crate) mass_rules: WorkMassRules,
+    pub(crate) scheduling: TemplateScheduling,
+    pub(crate) parents: ParentSet,
+    pub(crate) seat: TemplateSeat,
+}
+
+/// Local committee seat at publication time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TemplateSeat {
+    Known(Option<TemplateSlot>),
+    /// Only empty templates are available until the seat is known.
+    Unverified,
+}
+
+/// One lock keeps the base, candidates and leases consistent without locking the engine.
+#[derive(Clone)]
+pub(crate) struct TemplateBook(Arc<Mutex<TemplateLeases>>);
+
+impl TemplateBook {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(TemplateLeases {
+            next_issue: 1,
+            active: BTreeMap::new(),
+            assigned: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            candidates: BTreeMap::new(),
+            held: BTreeMap::new(),
+            base: None,
+            next_version: 1,
+            moving: false,
+            stalled: false,
+            random: SplitMix::seeded(),
+            stats: TemplateStats::default(),
+            slots: SlotState::default(),
+        })))
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, TemplateLeases>, MempoolError> {
+        self.0.lock().map_err(|_| MempoolError::TemplateScheduler)
+    }
+
+    /// Preserve engine write access after a poisoned lock.
+    fn write(&self) -> std::sync::MutexGuard<'_, TemplateLeases> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish a new base unless a failed install requires recovery.
+    pub(crate) fn publish(&self, base: TemplateBase) -> Option<u64> {
+        let mut leases = self.write();
+        (!leases.stalled).then(|| leases.replace_base(base))
+    }
+
+    /// Suspend templates until the next successful install or restart.
+    pub(crate) fn stall(&self) {
+        let mut leases = self.write();
+        leases.moving = false;
+        leases.stalled = true;
+        leases.base = None;
+        tracing::warn!(
+            "an installed cut did not reach memory; work templates stop until a cut completes"
+        );
+    }
+
+    /// No anchor is open: templates wait for the next base.
+    pub(crate) fn withdraw(&self) {
+        self.write().base = None;
+    }
+
+    /// Pause leases while the in-memory pools and anchor change together.
+    pub(crate) fn move_to_new_cut(&self) -> TemplateMove {
+        self.write().moving = true;
+        TemplateMove {
+            book: self.clone(),
+            completed: false,
+        }
+    }
+
+    /// Lease without the engine lock. Return the base and whether the mempool was empty.
+    pub(crate) fn lease(
+        &self,
+        max_transactions: usize,
+    ) -> Result<Option<(Arc<TemplateBase>, TemplateLease, bool)>, MempoolError> {
+        let mut leases = self.lock()?;
+        if leases.moving {
+            return Err(MempoolError::TemplateMoving);
+        }
+        let Some(base) = leases.base.clone() else {
+            return Ok(None);
+        };
+        let limit = max_transactions.min(base.body_limits.max_transactions as usize);
+        let slot = if limit == 0 || leases.candidates.is_empty() {
+            None
+        } else {
+            match base.seat {
+                TemplateSeat::Known(slot) => slot,
+                TemplateSeat::Unverified => return Err(MempoolError::SeatUnverified),
+            }
+        };
+        let lease = leases.lease(
+            TemplateRequest {
+                parents: &base.parents,
+                limit,
+                body_limits: base.body_limits,
+                mass_rules: base.mass_rules,
+                scheduling: base.scheduling,
+                slot,
+            },
+            Some(base.anchor.work_ref()),
+            Instant::now(),
+        )?;
+        let empty = leases.candidates.is_empty();
+        Ok(Some((base, lease, empty)))
+    }
+
+    /// The pool's blocks carry these transactions now.
+    pub(crate) fn hold(&self, ids: impl IntoIterator<Item = Hash384>) {
+        let mut leases = self.write();
+        for id in ids {
+            let count = leases.held.entry(id).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// One block fewer carries each of these transactions.
+    pub(crate) fn release_held(&self, ids: impl IntoIterator<Item = Hash384>) {
+        let mut leases = self.write();
+        for id in ids {
+            let Some(count) = leases.held.get_mut(&id) else {
+                continue;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                leases.held.remove(&id);
+            }
+        }
+    }
+
+    /// Initialize block counts when attaching the work pool.
+    pub(crate) fn replace_held(&self, held: &BTreeMap<Hash384, usize>) {
+        self.write().held.clone_from(held);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> BTreeMap<Hash384, usize> {
+        self.write().held.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_for_test(&self) -> Option<Arc<TemplateBase>> {
+        self.write().base.clone()
+    }
+
+    /// Whether some thread, this one included, holds the book.
+    #[cfg(test)]
+    pub(crate) fn is_held_for_test(&self) -> bool {
+        self.0.try_lock().is_err()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_EVICTION_AND_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run once on this thread between eviction selection and removal.
+#[cfg(test)]
+pub(crate) fn between_eviction_and_removal_for_test(hook: impl FnOnce() + 'static) {
+    BETWEEN_EVICTION_AND_REMOVAL.with(|slot| {
+        assert!(slot.replace(Some(Box::new(hook))).is_none());
+    });
+}
+
+#[cfg(test)]
+fn run_between_eviction_and_removal() {
+    if let Some(hook) = BETWEEN_EVICTION_AND_REMOVAL.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Dropping an incomplete install blocks leases until recovery.
+#[must_use]
+pub(crate) struct TemplateMove {
+    book: TemplateBook,
+    completed: bool,
+}
+
+impl TemplateMove {
+    pub(crate) fn complete(mut self, base: Option<TemplateBase>) {
+        let mut leases = self.book.write();
+        leases.moving = false;
+        leases.stalled = false;
+        match base {
+            Some(base) => {
+                leases.replace_base(base);
+            }
+            None => leases.base = None,
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for TemplateMove {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.book.stall();
+        }
+    }
+}
+
+/// Only the canonical work pool updates the book. Trial copies are detached.
+#[derive(Default)]
+pub(crate) struct TemplateHandle(Option<TemplateBook>);
+
+impl Clone for TemplateHandle {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl TemplateHandle {
+    pub(crate) const fn new(book: TemplateBook) -> Self {
+        Self(Some(book))
+    }
+
+    pub(crate) fn hold(&self, ids: impl IntoIterator<Item = Hash384>) {
+        if let Some(book) = &self.0 {
+            book.hold(ids);
+        }
+    }
+
+    pub(crate) fn release(&self, ids: impl IntoIterator<Item = Hash384>) {
+        if let Some(book) = &self.0 {
+            book.release_held(ids);
+        }
+    }
+}
+
+/// Transaction data needed for template selection.
+struct TemplateCandidate {
+    transaction: Arc<WireTransaction>,
+    wire_bytes: usize,
+    mass: u64,
+    priority: PoolPriority,
+    stateful_anchor: Option<Hash384>,
+    arrival: Arrival,
 }
 
 /// A non-consensus assignment for one locally issued mining template.
@@ -360,6 +617,16 @@ struct TemplateLeases {
     active: BTreeMap<u64, LeaseEntry>,
     assigned: BTreeMap<Hash384, u64>,
     ready: BTreeSet<PoolPriority>,
+    /// Every pooled transaction, as templates take it.
+    candidates: BTreeMap<Hash384, TemplateCandidate>,
+    /// How many blocks in the canonical work pool carry each transaction.
+    held: BTreeMap<Hash384, usize>,
+    base: Option<Arc<TemplateBase>>,
+    next_version: u64,
+    /// An installed cut is being applied in memory.
+    moving: bool,
+    /// A cut was durably written but not applied in memory.
+    stalled: bool,
     random: SplitMix,
     stats: TemplateStats,
     slots: SlotState,
@@ -397,7 +664,7 @@ struct TemplateFill<'a> {
     requested: usize,
     body_limits: WorkBodyLimits,
     max_payload_mass: u64,
-    chosen: Vec<&'a PooledTransaction>,
+    chosen: Vec<&'a TemplateCandidate>,
     body_bytes: usize,
     payload_mass: u64,
     signature_checks: u32,
@@ -420,8 +687,8 @@ impl<'a> TemplateFill<'a> {
     /// then relayed ones still in the scheduling's `relayed_wait` after this node received them.
     fn draw_level(
         &mut self,
-        level: &mut Vec<&'a PooledTransaction>,
-        later: &mut Vec<&'a PooledTransaction>,
+        level: &mut Vec<&'a TemplateCandidate>,
+        later: &mut Vec<&'a TemplateCandidate>,
         (now, wait, slot): (Instant, Duration, Option<TemplateSlot>),
         random: &mut SplitMix,
     ) {
@@ -449,7 +716,7 @@ impl<'a> TemplateFill<'a> {
     }
 
     /// Offers the candidates of one fee level in random order and empties the level.
-    fn draw(&mut self, level: &mut Vec<&'a PooledTransaction>, random: &mut SplitMix) {
+    fn draw(&mut self, level: &mut Vec<&'a TemplateCandidate>, random: &mut SplitMix) {
         let mut left = level.len();
         while left > 0 && !self.is_full() {
             level.swap(random.below(left), left - 1);
@@ -459,7 +726,7 @@ impl<'a> TemplateFill<'a> {
         level.clear();
     }
 
-    fn offer(&mut self, entry: &'a PooledTransaction) {
+    fn offer(&mut self, entry: &'a TemplateCandidate) {
         let transaction = &entry.transaction;
         let evidence = transaction.body().transaction_type() == TransactionType::Evidence;
         if evidence && self.carries_evidence {

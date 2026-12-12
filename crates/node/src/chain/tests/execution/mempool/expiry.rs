@@ -256,6 +256,49 @@ fn fee_replacement_never_evicts_a_transaction_in_an_active_template() {
 }
 
 #[test]
+fn no_template_can_reserve_what_an_admission_evicts_before_it_leaves() {
+    let mut pool = Mempool::new(1, 1_000_000, 1_000_000, fit());
+    let resident = transaction(141);
+    let candidate = transaction(142);
+    let resident_id = resident.transaction_id();
+    let candidate_id = candidate.transaction_id();
+    let resident_bytes = resident.canonical_bytes();
+    let candidate_bytes = candidate.canonical_bytes();
+    let resident_mass = mass_rules().transaction.mass(&resident).unwrap();
+    let candidate_mass = mass_rules().transaction.mass(&candidate).unwrap();
+    pool.accept_admitted(
+        resident,
+        resident_bytes.len(),
+        resident_mass,
+        MempoolFee::for_test(1, resident_mass),
+    )
+    .unwrap();
+    let book = pool.template_book();
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    {
+        let held = std::rc::Rc::clone(&held);
+        let book = book.clone();
+        between_eviction_and_removal_for_test(move || held.set(Some(book.is_held_for_test())));
+    }
+
+    pool.accept_admitted_with_eviction(
+        candidate,
+        candidate_bytes.len(),
+        candidate_mass,
+        MempoolFee::for_test(10, candidate_mass),
+    )
+    .unwrap();
+    assert_eq!(
+        held.get(),
+        Some(true),
+        "a template could reserve the evicted transaction before it left"
+    );
+    assert!(pool.get(resident_id).is_none());
+    let lease = lease(&pool, &BTreeMap::new(), Instant::now());
+    assert_eq!(ids(&lease), BTreeSet::from([candidate_id]));
+}
+
+#[test]
 fn fee_replacement_never_replaces_a_reserved_input() {
     let mut pool = Mempool::new(1, 1_000_000, 1_000_000, fit());
     let resident = transaction_with_input(131, 131, 1 + MAX_TRANSACTION_VALIDITY_CUTS);
@@ -526,6 +569,7 @@ fn a_template_draws_only_from_the_oldest_candidates() {
         .take(20)
         .map(|entry| entry.transaction_id)
         .collect::<BTreeSet<_>>();
+    pool.template_book().replace_held(&BTreeMap::new());
     let lease = pool
         .lease_template_at(
             TemplateRequest {
@@ -537,7 +581,6 @@ fn a_template_draws_only_from_the_oldest_candidates() {
                     sample: 20,
                     ..scheduling(8)
                 },
-                held_transactions: &BTreeMap::new(),
                 slot: None,
             },
             None,

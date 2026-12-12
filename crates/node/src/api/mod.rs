@@ -354,6 +354,7 @@ fn build_state(
     let chain_id = node.chain_id().map_err(std::io::Error::other)?;
     let feed = Feed::new(network.address_network());
     let chain = node.chain_store().map_err(std::io::Error::other)?;
+    let templates = node.template_book().map_err(std::io::Error::other)?;
     let state = ApiState {
         chain,
         node,
@@ -367,6 +368,7 @@ fn build_state(
         stream_limiter: request_limit::StreamLimiter::new(limits.per_ip_stream_slots),
         feed: Arc::clone(&feed),
         uptime: Arc::default(),
+        templates,
     };
     let signing = signing::Signing::new(signer, chain_id, Arc::clone(&feed));
     Ok((state, signing, feed))

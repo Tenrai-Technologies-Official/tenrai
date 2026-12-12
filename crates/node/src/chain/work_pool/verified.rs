@@ -123,15 +123,21 @@ impl WorkPool {
         Ok(cache)
     }
 
+    /// Check chain identity without reading the local head.
+    pub(crate) fn require_chain(&self, header: &WorkHeader) -> Result<(), WorkPoolError> {
+        if header.chain_id() != self.rules.chain_id() {
+            return Err(TenQError::CacheContextMismatch.into());
+        }
+        Ok(())
+    }
+
     /// Rejects a live body the pool cannot retain before TenQ runs.
     pub(crate) fn preflight_live_header(
         &self,
         height: u64,
         header: &WorkHeader,
     ) -> Result<(), WorkPoolError> {
-        if header.chain_id() != self.rules.chain_id() {
-            return Err(TenQError::CacheContextMismatch.into());
-        }
+        self.require_chain(header)?;
         let block_id = header.block_id();
         if self.admitted.contains_key(&block_id) {
             return Err(WorkPoolError::Duplicate);
@@ -663,22 +669,27 @@ impl WorkPool {
     }
 
     fn hold_transactions(&mut self, body: &WorkBody) {
-        for id in body
+        let ids = body
             .transactions()
             .iter()
-            .map(tenrai_traidag::WireTransaction::transaction_id)
-        {
+            .map(tenrai_traidag::WireTransaction::transaction_id);
+        for id in ids.clone() {
             let count = self.held_transactions.entry(id).or_default();
             *count = count.saturating_add(1);
         }
+        self.templates.hold(ids);
     }
 
     fn release_transactions(&mut self, body: &WorkBody) {
-        for id in body
+        let ids = body
             .transactions()
             .iter()
-            .map(tenrai_traidag::WireTransaction::transaction_id)
-        {
+            .map(tenrai_traidag::WireTransaction::transaction_id);
+        self.templates.release(
+            ids.clone()
+                .filter(|id| self.held_transactions.contains_key(id)),
+        );
+        for id in ids {
             let Some(count) = self.held_transactions.get_mut(&id) else {
                 continue;
             };
