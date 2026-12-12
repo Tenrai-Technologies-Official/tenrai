@@ -55,13 +55,22 @@ fn one() -> SecureField {
 
 /// Challenges from a seed alone: every proof of work passes and nothing mixed changes a draw.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ProgrammedChannel(Shake256384Channel);
+pub(super) struct ProgrammedChannel {
+    stream: Shake256384Channel,
+    batch: usize,
+    zero_last_on: Option<usize>,
+    scalar: usize,
+    zero_scalar: Option<usize>,
+}
 
 impl ProgrammedChannel {
     pub(super) fn with_seed(seed: u64) -> Self {
         let mut challenges = Shake256384Channel::default();
         challenges.mix_u64(seed);
-        Self(challenges)
+        Self {
+            stream: challenges,
+            ..Self::default()
+        }
     }
 }
 
@@ -79,15 +88,26 @@ impl Channel for ProgrammedChannel {
     fn mix_u64(&mut self, _value: u64) {}
 
     fn draw_secure_felt(&mut self) -> SecureField {
-        self.0.draw_secure_felt()
+        self.scalar += 1;
+        let value = self.stream.draw_secure_felt();
+        if self.zero_scalar == Some(self.scalar) {
+            zero()
+        } else {
+            value
+        }
     }
 
     fn draw_secure_felts(&mut self, n_felts: usize) -> Vec<SecureField> {
-        self.0.draw_secure_felts(n_felts)
+        self.batch += 1;
+        let mut values = self.stream.draw_secure_felts(n_felts);
+        if self.zero_last_on == Some(self.batch) {
+            *values.last_mut().unwrap() = zero();
+        }
+        values
     }
 
     fn draw_u32s(&mut self) -> Vec<u32> {
-        self.0.draw_u32s()
+        self.stream.draw_u32s()
     }
 }
 
@@ -670,4 +690,52 @@ fn only_the_hardened_profile_hides_the_second_batch_of_the_xor_lookups() {
         hardened[1], hardened[3],
         "the residual of the second instance kept its value"
     );
+}
+
+#[test]
+fn degenerate_challenges_stop_before_proof_release() {
+    use super::proving::AttemptError;
+    let fixture = fixture(21);
+    let profile = quick_hardened();
+    let statement = GateStatement::with_blinding(&fixture.witnessed, profile.blinding).unwrap();
+    let attempt = |channel: &mut ProgrammedChannel| {
+        let inputs = GateProverInputs {
+            wires: &fixture.wires,
+            public: &fixture.public,
+            blinding_seed: seed_bytes(5, 1),
+            tamper: None,
+            unchecked: false,
+        };
+        prove_gates_on::<ProgrammedMerkleChannel>(&statement, inputs, profile, channel)
+    };
+    // Two lookup slopes, then the common mask coefficient.
+    for index in 1..=3 {
+        let mut channel = ProgrammedChannel::with_seed(91);
+        channel.zero_last_on = Some(index);
+        assert!(matches!(
+            attempt(&mut channel),
+            Err(AttemptError::Degenerate)
+        ));
+        assert_eq!(channel.batch, index.max(2));
+    }
+    for index in [2, 3] {
+        let mut channel = ProgrammedChannel::with_seed(91);
+        channel.zero_scalar = Some(index);
+        assert!(matches!(
+            attempt(&mut channel),
+            Err(AttemptError::Degenerate)
+        ));
+        assert_eq!(channel.scalar, index);
+    }
+    let proof = attempt(&mut ProgrammedChannel::with_seed(91)).unwrap();
+    let root = statement.expected_preprocessed_root(statement.pcs_config(profile.fri));
+    verify_gates_on::<ProgrammedMerkleChannel>(
+        statement.shape(),
+        proof,
+        &fixture.public,
+        profile,
+        root,
+        &mut ProgrammedChannel::with_seed(91),
+    )
+    .unwrap();
 }

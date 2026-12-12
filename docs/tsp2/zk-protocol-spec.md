@@ -105,16 +105,16 @@ coordinates uses. Cancelling anything else with them is a nonzero rational ident
 **Z4, FRI masking.** A uniform QM31 polynomial `R` in `P_M` is committed as four extra columns of the composition tree,
 sampled at `z_1` only, added to the FRI batch and excluded from the reconstruction. It is committed before the OODS points
 and the batching coefficients. Under independent batching its four terms share one coefficient `gamma` times the QM31
-basis, so that they add up to `gamma R`; four independent coefficients would fail to span QM31 with probability about
-`2^-31`, and the batch would lose its mask.
+basis, applied to the four coordinate quotients. The prover checks the original
+coefficient before batching. A zero coefficient discards the entire attempt.
+It never draws a replacement within the transcript.
 
 **Z5, Merkle hiding.** Every leaf of the base, interaction and composition trees hashes nine salt words (279 bits) after
 its values. The salts are a SHAKE256 pseudorandom function of a per-proof secret seed, the tree and the leaf, computed in
-blocks of 64 leaves and never stored. The preprocessed tree holds public data. The FRI layer trees hold values of a
-uniformly distributed codeword (Z4) and stay unsalted.
+blocks of 64 leaves and never stored. The preprocessed tree holds public data. The unsalted FRI layers commit to folds of the masked quotient batch.
 
 **Randomness.** The prover derives blinding values, randomizers, masks and salt
-seeds from one 32-byte operating-system seed using labelled SHAKE256. Rejection
+seeds from a fresh 32-byte operating-system seed per attempt using labelled SHAKE256. Rejection
 sampling gives uniform M31 elements. Dropping the tree salts zeroizes their
 seeds. For witness handling, rely on the prover process's memory isolation.
 
@@ -215,13 +215,15 @@ because `S(y) - S(y - w) = -c Base(y)` holds for one group.
 on all, so the map is block-triangular with onto blocks. The xor running sum takes the 638 pairs of the last batch, its first batch
 column the other 642. Base columns are filled by the base rows after the pairs (Lemma 1). Every block is onto, so the whole map is.
 
-*Condition 2 in the protocol.* `parameters_span_blocks` checks the public
-challenges for the gate and byte-table blinding relations. Degenerate
-parameters occur with probability about `2^-60` per attempt. The prover
-restarts with a fresh seed, so its output uses the challenge distribution
-conditioned on this check. The condition is independent of the witness.
-Since `y_t` is outside M31, each reserved pair and claim has a nonzero
-denominator.
+*Condition 2 in the protocol.* Before inverting any lookup denominator, the
+prover checks both public lookup draws. For a tuple in Q1 the denominator is
+`r + a α + b α² + c α³ − z` with M31 coefficients and one of four possible
+values of `r`, including padding. The prover rejects `α` in the quadratic
+subfield. Otherwise `1, α, α², α³` form a basis. If the constant coordinate
+of `z` in this basis is any of the four values, the attempt is discarded,
+even if the corresponding tuple never occurs. The rank checks for gates
+and byte tables still apply. New relations or extra nonzero tuple
+coordinates require a fresh review of this exclusion.
 
 **Corollary Z3.** Under condition 2 the converted pairs of each component make its claimed sums uniform in both instances. For
 gate (four CM31 pairs), range and table (eight M31 pairs) with one shared claim address `c`, `sum_j lambda_j (1/(Y + a_j) - 1/(Y + c))`
@@ -254,49 +256,20 @@ use the production commitment scheme.
 7. In the Fiat-Shamir proof, program the random oracle to these challenges; run the proof-of-work search on the simulated
    transcript exactly as the prover does, since the search is a deterministic function of it.
 
-**Claim.** Except for the events below, the opened values of this simulation have the same distribution as those of a real proof,
-for every witness.
+**Joint openings.** Repeated queries and shifted openings of the same
+column at the same point share a value. For a trace of log size `l`,
+query indices `i, j` with offsets `k, h` coincide when
+`i + 4k = j + 4h mod 2^(l+2)` after undoing the storage permutation.
+A running sum and its predecessor determine their difference.
 
-| Part | Real proof | Simulation | Why equal |
-| --- | --- | --- | --- |
-| Column values on `X_c`, and running sums at the shifted query points | uniform | uniform | Lemma 1, Theorem R2, block-triangular |
-| Claimed sums | uniform, total fixed | same | Corollary Z3 |
-| Parts at `z_i` | uniform subject to the reconstruction | same | Lemma 2; step 4 is the same relation |
-| Parts at `q_j` | uniform subject to `Q_k(q_j)` | uniform | Lemma 2; `Q(q_j)` is uniform, as it is linear with a nonzero factor in the gate running sum at `q_j w^-1`, which R2 makes uniform and independent of everything opened |
-| Mask at `z_1`, `q_j` | uniform | uniform | Z4 |
-| FRI input `h` | uniform in its degree space given `h(q_j)`, `h(sigma z_1)`, `h(sigma^3 z_1)` | same | `gamma R` fills the space; those values follow from opened values, as every column has offset 0 |
-| FRI layers and last layer | function of `h` and the challenges | same | same function |
-| Unopened leaves, roots | differ | differ | salts, below |
-| Nonces | function of the transcript prefix | same | same search |
+**Honest prover.** The prover discards degenerate public challenges,
+including unusable secants after expansion of the periodicity samples
+and a zero FRI mask weight. It makes at most five attempts. Only a typed
+degeneracy starts a fresh transcript with a fresh seed. Entropy errors,
+invalid inputs and failed local verification terminate proving. These
+checks do not change the verifier's acceptance rules.
 
-**Excluded events.** A zero LogUp denominator for a witness tuple stops
-proving. Its probability is at most `6 F_L / |QM31|`, about `2^-99` for
-`F_L = 10,717,184` fractions. The mask coefficient is zero with probability
-`2^-124`. The probability of an OODS point on the circle over `F_p` or in
-`H` is below `2^-90`. Degenerate conjugate pairs (about `2^-61` per OODS
-point) and degenerate lookup parameters are rejected. A retry uses a fresh
-seed. The simulator uses the same conditioned challenge distribution. See the
-[sample checks](periodicity.md#q1-check-at-each-out-of-domain-point).
-
-**Fiat–Shamir.** In the classical random-oracle model, hiding unopened
-leaves with 279-bit salts and a 256-bit seed contributes
-`q_RO 2^-256` to the distinguishing bound. The BCS transformation uses
-hiding commitments. Programming fails if the distinguisher has already
-queried the salted transcript input. Chiesa, Manohar and Spooner
-(IACR ePrint 2019/834) give a corresponding quantum hiding term of the
-form `O(q_RO^2 2^-256)` under their assumptions. A QROM zero-knowledge
-claim for the full transcript requires its own reduction.
-
-**What this covers.** The private inputs are all wires of the circuit: amounts, note blindings, the authorization secret, the spend
-lock, ML-KEM keys and encapsulation seeds, the capsule plaintext, Merkle paths, and every intermediate value. They reach the proof only
-through committed columns. The only public output is the statement digest. The circuit shape depends on the statement alone:
-`verifier_topology` builds it without values and the tests compare it for valid and invalid witnesses.
-Encoded length varies with the sampled query positions and their shared
-Merkle siblings. The simulator reproduces this distribution. A retry for
-degenerate challenges (section 5) depends on public challenges.
-
-**Implementation scope.** The argument covers the proof transcript. Prover
-timing and memory access patterns are outside this model.
+The transcript model excludes timing and memory access patterns.
 
 ## 7. Conformance
 

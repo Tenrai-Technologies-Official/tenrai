@@ -16,7 +16,7 @@ use stwo::{
         verifier::{HardeningNonces, ProofHardening, verify_hiding_hardened},
     },
     prover::{
-        CommitmentSchemeProver,
+        CommitmentSchemeProver, ProvingError,
         backend::{BackendForChannel, simd::SimdBackend},
         poly::circle::PolyOps,
         prove_hiding_hardened,
@@ -182,28 +182,68 @@ pub(crate) fn q1_profile() -> GateProfile {
 }
 
 pub(crate) const DEGENERATE_CHALLENGES: &str =
-    "the lookup challenges are degenerate: prove again with a fresh seed";
+    "the proof challenges are degenerate: prove again with a fresh seed";
 
-/// The `y` of `combine(relation, address, 0, ...) = alpha (y + address)`.
-fn lookup_parameter(lookup: &CommonLookupElements, relation: u32) -> SecureField {
-    let entry = |address: u32| {
-        let none = M31::from(0_u32);
-        [
-            M31::from(relation),
-            M31::from(address),
-            none,
-            none,
-            none,
-            none,
-        ]
-    };
-    let at_zero: SecureField = Relation::<M31, SecureField>::combine(lookup, &entry(0));
-    let at_one: SecureField = Relation::<M31, SecureField>::combine(lookup, &entry(1));
-    at_zero / (at_one - at_zero)
+#[derive(Debug)]
+pub(crate) enum AttemptError {
+    Degenerate,
+    Fatal(String),
 }
 
-/// The condition of the rank theorem of docs/tsp2/zk-protocol-spec.md for two instances: both parameters have
-/// degree 4 over M31, and they are not conjugates of each other.
+impl From<String> for AttemptError {
+    fn from(error: String) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Degenerate => f.write_str(DEGENERATE_CHALLENGES),
+            Self::Fatal(error) => f.write_str(error),
+        }
+    }
+}
+
+/// All lookup denominators have the form r + aα + bα² + cα³ − z.
+fn lookup_parameters(lookup: &CommonLookupElements) -> Option<[SecureField; 2]> {
+    let entry = |address: u32| -> SecureField {
+        let mut row = [zero(); 6];
+        row[1] = M31::from(address);
+        Relation::<M31, SecureField>::combine(lookup, &row)
+    };
+    let z = -entry(0);
+    let alpha = entry(1) + z;
+    let [gate, table] =
+        [GATE_RELATION_ID, TABLE_BLINDING_RELATION_ID].map(|r| SecureField::from(M31::from(r)));
+    if !denominators_safe(z, alpha) {
+        return None;
+    }
+    Some([(gate - z) / alpha, (table - z) / alpha])
+}
+
+fn denominators_safe(z: SecureField, alpha: SecureField) -> bool {
+    let frob = |v: SecureField| v.pow(u128::from(P));
+    let a1 = frob(alpha);
+    let a2 = frob(a1);
+    if a2 == alpha {
+        return false;
+    }
+    // Interpolate z in the basis 1, α, α², α³ and read the constant at zero.
+    let a3 = frob(a2);
+    let t = -z * a1 * a2 * a3 / ((alpha - a1) * (alpha - a2) * (alpha - a3));
+    let pair = t + frob(t);
+    let constant = pair + frob(frob(pair));
+    [
+        0,
+        GATE_RELATION_ID,
+        super::air::TABLE_RELATION_ID,
+        TABLE_BLINDING_RELATION_ID,
+    ]
+    .into_iter()
+    .all(|r| constant != SecureField::from(M31::from(r)))
+}
+
 pub(crate) fn parameters_span_blocks([first, second]: [SecureField; 2]) -> bool {
     let in_subfield = |value: SecureField| {
         let [_, _, c, d] = value.to_m31_array();
@@ -222,17 +262,11 @@ pub(crate) fn parameters_span_blocks([first, second]: [SecureField; 2]) -> bool 
     true
 }
 
-/// False with a probability of about `2^-59`. A prover then draws a new blinding seed, so that its
-/// proofs never come from such a challenge; a verifier has nothing to check.
 fn lookups_span_blocks(first: &CommonLookupElements, second: &CommonLookupElements) -> bool {
-    [GATE_RELATION_ID, TABLE_BLINDING_RELATION_ID]
-        .into_iter()
-        .all(|relation| {
-            parameters_span_blocks([
-                lookup_parameter(first, relation),
-                lookup_parameter(second, relation),
-            ])
-        })
+    let Some((a, b)) = lookup_parameters(first).zip(lookup_parameters(second)) else {
+        return false;
+    };
+    (0..2).all(|i| parameters_span_blocks([a[i], b[i]]))
 }
 
 pub(crate) struct GateProverInputs<'a> {
@@ -274,7 +308,7 @@ pub(crate) fn prove_gates(
     statement: &GateStatement<'_>,
     inputs: GateProverInputs<'_>,
     profile: impl Into<GateProfile>,
-) -> Result<GateProof, String> {
+) -> Result<GateProof, AttemptError> {
     let channel = &mut Shake256384Channel::default();
     prove_gates_on::<Shake256384MerkleChannel>(statement, inputs, profile.into(), channel)
 }
@@ -286,15 +320,18 @@ pub(super) fn prove_gates_on<MC>(
     inputs: GateProverInputs<'_>,
     profile: GateProfile,
     channel: &mut MC::C,
-) -> Result<GateProof, String>
+) -> Result<GateProof, AttemptError>
 where
     MC: MerkleChannel<H = Shake256384MerkleHasher>,
     SimdBackend: BackendForChannel<MC>,
 {
     profile.validate()?;
+    let replay = (!inputs.unchecked).then(|| channel.clone());
     let layout = &statement.layout;
     if layout.blinding != profile.blinding {
-        return Err("the statement carries the blinding rows of another profile".into());
+        return Err(AttemptError::Fatal(
+            "the statement carries the blinding rows of another profile".into(),
+        ));
     }
     let logs = statement.logs();
     let config = statement.pcs_config(profile.fri);
@@ -321,6 +358,7 @@ where
     let mut tree = scheme.tree_builder();
     tree.extend_evals(preprocessed.all());
     tree.commit(channel);
+    let expected_root = scheme.roots()[0];
 
     let mut base = {
         let _span = tracing::span!(
@@ -359,7 +397,7 @@ where
     if let Some(second) = &second_elements
         && !lookups_span_blocks(&lookup_elements, second)
     {
-        return Err(DEGENERATE_CHALLENGES.to_owned());
+        return Err(AttemptError::Degenerate);
     }
     let sha_base = sha512::Sha512BaseTrace {
         log_size: logs[4],
@@ -459,14 +497,57 @@ where
         !inputs.unchecked,
         profile.hardening,
     )
-    .map_err(|error| format!("gate proving failed: {error}"))?;
-    Ok(GateProof {
+    .map_err(|error| match error {
+        ProvingError::DegenerateOodsPoint | ProvingError::ZeroMaskCoefficient => {
+            AttemptError::Degenerate
+        }
+        error => AttemptError::Fatal(format!("gate proving failed: {error}")),
+    })?;
+    let proof = GateProof {
         stark_proof,
         interaction_pow_nonce,
         claimed_sums,
         second_claimed_sums,
         hardening_nonces,
-    })
+    };
+    if let Some(mut replay) = replay {
+        verify_gates_on::<MC>(
+            statement.shape(),
+            proof.clone(),
+            inputs.public,
+            profile,
+            expected_root,
+            &mut replay,
+        )?;
+    }
+    Ok(proof)
+}
+
+#[cfg(test)]
+#[test]
+fn lookup_poles_are_excluded_independently_of_the_trace() {
+    let f = |n: u32| SecureField::from(M31::from(n));
+    let alpha = SecureField::from_m31_array([zero(), zero(), M31::from(1u32), zero()]);
+    assert!(!denominators_safe(f(7), f(0)));
+    assert!(!denominators_safe(f(7), alpha * alpha));
+    for r in [
+        0,
+        GATE_RELATION_ID,
+        super::air::TABLE_RELATION_ID,
+        TABLE_BLINDING_RELATION_ID,
+        7,
+    ] {
+        for [a, b, c] in [
+            [0, 0, 0],
+            [1, 2, 3],
+            [P - 1, 0, 0],
+            [0, 0, 1],
+            [0, P - 1, 1],
+        ] {
+            let z = f(r) + alpha * (f(a) + alpha * (f(b) + alpha * f(c)));
+            assert_eq!(denominators_safe(z, alpha), r == 7);
+        }
+    }
 }
 
 pub(crate) fn verify_gates(

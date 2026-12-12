@@ -5,9 +5,11 @@ use hashbrown::HashMap;
 use itertools::Itertools;
 #[cfg(feature = "parallel")]
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use num_traits::Zero;
 use thiserror::Error;
 use tracing::{Level, info, span};
 
+use super::ProvingError;
 use crate::core::ColumnVec;
 use crate::core::channel::{Channel, MerkleChannel};
 use crate::core::circle::CirclePoint;
@@ -15,7 +17,8 @@ use crate::core::fields::m31::BaseField;
 use crate::core::fields::qm31::SecureField;
 use crate::core::pcs::quotients::{
     BatchingCoefficients, CommitmentSchemeProof, CommitmentSchemeProofAux,
-    ExtendedCommitmentSchemeProof, PointSample, draw_independent_coefficients,
+    ExtendedCommitmentSchemeProof, PointSample, build_samples_with_randomness_and_periodicity,
+    draw_independent_coefficients,
 };
 use crate::core::pcs::utils::prepare_preprocessed_query_positions;
 use crate::core::pcs::{PcsConfig, PcsHardening, PcsHardeningNonces, TreeSubspan, TreeVec};
@@ -639,6 +642,7 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
         oods_proof_of_work: u64,
     ) -> Result<ExtendedCommitmentSchemeProof<MC::H>, CommitmentTreeStorageError> {
         self.prove_values_inner(sampled_points, channel, oods_proof_of_work, None)
+            .map_err(storage_error)
     }
 
     pub fn prove_values_with_paged_fri(
@@ -650,15 +654,16 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
     ) -> Result<ExtendedCommitmentSchemeProof<MC::H>, CommitmentTreeStorageError> {
         fri.validate(self.config)?;
         self.prove_values_inner(sampled_points, channel, oods_proof_of_work, Some(fri))
+            .map_err(storage_error)
     }
 
-    fn prove_values_inner(
+    pub(super) fn prove_values_inner(
         mut self,
         sampled_points: TreeVec<ColumnVec<Vec<CirclePoint<SecureField>>>>,
         channel: &mut MC::C,
         oods_proof_of_work: u64,
         fri: Option<&mut dyn PagedFriCommitment<MC>>,
-    ) -> Result<ExtendedCommitmentSchemeProof<MC::H>, CommitmentTreeStorageError> {
+    ) -> Result<ExtendedCommitmentSchemeProof<MC::H>, ProvingError> {
         let lifting_log_size = self.trees.last().unwrap().commitment.lifting_log_size();
 
         // Evaluate polynomials on open points. An attached source is consumed
@@ -679,7 +684,7 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
         if fri.is_some() && hardening != PcsHardening::default() {
             return Err(CommitmentTreeStorageError::new(
                 "a hardened profile needs the resident FRI prover",
-            ));
+            ).into());
         }
         let mut hardening_nonces = PcsHardeningNonces::default();
         if hardening.batching_pow_bits > 0 {
@@ -695,6 +700,26 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
                 hardening.mask_columns,
                 hardening.periodicity_points,
             );
+            if hardening.mask_columns != 0 {
+                let BatchingCoefficients::Independent(weights) = &coefficients else {
+                    return Err(ProvingError::UnsupportedHardening("expected independent batching"));
+                };
+                // The first mask coordinate has basis element one.
+                if weights[weights.len() - hardening.mask_columns].is_zero() {
+                    return Err(ProvingError::ZeroMaskCoefficient);
+                }
+                // Match the verifier, including translated periodicity samples.
+                let expanded = build_samples_with_randomness_and_periodicity(
+                    &samples,
+                    column_log_sizes.iter().map(|sizes| sizes.iter().copied()).collect(),
+                    lifting_log_size,
+                    hardening.periodicity_points,
+                    &coefficients,
+                );
+                if expanded.iter().flatten().flatten().any(|(sample, _)| sample.point.y.1.is_zero()) {
+                    return Err(ProvingError::DegenerateOodsPoint);
+                }
+            }
             (SecureField::default(), coefficients)
         } else {
             let random_coeff = channel.draw_secure_felt();
@@ -846,6 +871,13 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
             },
             hardening_nonces,
         })
+    }
+}
+
+fn storage_error(error: ProvingError) -> CommitmentTreeStorageError {
+    match error {
+        ProvingError::CommitmentTreeStorage(error) => error,
+        other => CommitmentTreeStorageError::new(other.to_string()),
     }
 }
 

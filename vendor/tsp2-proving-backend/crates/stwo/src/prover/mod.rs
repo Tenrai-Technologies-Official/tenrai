@@ -499,7 +499,7 @@ fn prove_stark<B: BackendForChannel<MC>, MC: MerkleChannel>(
             output.fri,
         )?
     } else {
-        commitment_scheme.prove_values(sample_points, channel, oods_proof_of_work)?
+        commitment_scheme.prove_values_inner(sample_points, channel, oods_proof_of_work, None)?
     };
     nonces.pcs = commitment_scheme_proof.hardening_nonces;
     let proof = StarkProof(commitment_scheme_proof.proof);
@@ -561,4 +561,6 @@ pub enum ProvingError {
     CommitmentTreeStorage(#[from] crate::prover::pcs::CommitmentTreeStorageError),
     #[error("the out-of-domain point is degenerate: prove again with fresh randomness")]
     DegenerateOodsPoint,
+    #[error("the shared FRI mask coefficient is zero")]
+    ZeroMaskCoefficient,
 }
