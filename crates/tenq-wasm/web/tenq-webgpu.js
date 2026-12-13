@@ -2,9 +2,10 @@
 import { FINAL_GROUP, RECORD, SCRATCH, shaderSource } from "./tenq-shader.js";
 
 const PARAMS_BYTES = 80;
-const JOB_WORDS = 92;
-const FLAG_WORDS = 66;
-const FOUND = 64;
+const JOB_WORDS = 100;
+const SHARE_SLOTS = 64;
+const BLOCK_BITS = 2 + SHARE_SLOTS;
+const flagWords = (count) => BLOCK_BITS + Math.ceil(count / 32);
 const MAX_VALUES = 64;
 const MAX_PARTS = 4;
 const BUILD_BATCH = 131072;
@@ -52,10 +53,11 @@ export class TenqGpu {
     this.hpbLight = Math.min(4, Math.floor(limits.maxComputeWorkgroupStorageSize / LIGHT_SLOT_BYTES));
     this.params = device.createBuffer({ size: PARAMS_BYTES, usage: UNIFORM | COPY_DST });
     this.job = device.createBuffer({ size: JOB_WORDS * 4, usage: STORAGE | COPY_DST });
-    this.flags = device.createBuffer({ size: FLAG_WORDS * 4, usage: STORAGE | COPY_SRC | COPY_DST });
+    const capacity = flagWords(this.maxAttempts);
+    this.flags = device.createBuffer({ size: capacity * 4, usage: STORAGE | COPY_SRC | COPY_DST });
     this.values = device.createBuffer({ size: MAX_VALUES * 32, usage: STORAGE | COPY_SRC });
     this.prefix = device.createBuffer({ size: 400, usage: STORAGE | COPY_DST });
-    this.readback = device.createBuffer({ size: (FLAG_WORDS + MAX_VALUES * 8) * 4, usage: MAP_READ | COPY_DST });
+    this.readback = device.createBuffer({ size: (capacity + MAX_VALUES * 8) * 4, usage: MAP_READ | COPY_DST });
     this.spare = device.createBuffer({ size: 128, usage: STORAGE });
     this.current = null;
     this.ahead = null;
@@ -124,10 +126,14 @@ export class TenqGpu {
 
   /** Loads the job of `unit` from the miner. */
   setJob(miner, unit) {
-    this.device.queue.writeBuffer(this.job, 0, new Uint32Array(miner.jobWords(unit)));
+    const words = miner.jobWords(unit);
+    const job = new Uint8Array(JOB_WORDS * 4);
+    job.set(new Uint8Array(words.buffer, words.byteOffset, words.byteLength));
+    job.set(miner.blockTarget(), words.byteLength);
+    this.device.queue.writeBuffer(this.job, 0, job);
   }
 
-  /** Tries `attempts` counters from `start` (a BigInt): up to 64 finds, their `total`, the first `values`. */
+  /** Returns every block first, then up to 64 other shares. */
   async search(start, attempts, values = 0) {
     if (!this.ready) throw new Error("the GPU has no tables for this epoch yet");
     if (typeof start !== "bigint" || start < 0n || start > 0xffffffffffffffffn) {
@@ -149,7 +155,8 @@ export class TenqGpu {
     const hpb = tables.light ? this.hpbLight : this.hpbFull;
     const groups = Math.ceil(count / hpb);
     this.#writeParams({ ...tables.params, count, first: start, writeValues: shown, groupsX: Math.min(groups, 65535) });
-    this.device.queue.writeBuffer(this.flags, 0, new Uint32Array(FLAG_WORDS));
+    const size = flagWords(count);
+    this.device.queue.writeBuffer(this.flags, 0, new Uint32Array(size));
     const { seed, search, finish } = tables.pipelines;
     const table = tables.light ? tables.cache : tables.dataset;
     const encoder = this.device.createCommandEncoder();
@@ -164,19 +171,30 @@ export class TenqGpu {
     pass.setBindGroup(0, this.#group(finish, [[0, this.params], [2, this.records], [7, this.flags], [8, this.job], [9, this.values], [11, this.prefix]]));
     dispatch(pass, Math.ceil(count / FINAL_GROUP));
     pass.end();
-    encoder.copyBufferToBuffer(this.flags, 0, this.readback, 0, FLAG_WORDS * 4);
-    if (shown) encoder.copyBufferToBuffer(this.values, 0, this.readback, FLAG_WORDS * 4, shown * 32);
+    encoder.copyBufferToBuffer(this.flags, 0, this.readback, 0, size * 4);
+    if (shown) encoder.copyBufferToBuffer(this.values, 0, this.readback, size * 4, shown * 32);
     this.device.queue.submit([encoder.finish()]);
-    const bytes = (FLAG_WORDS + shown * 8) * 4;
+    const bytes = (size + shown * 8) * 4;
     await this.readback.mapAsync(GPUMapMode.READ, 0, bytes);
     const result = this.readback.getMappedRange(0, bytes).slice(0);
     this.readback.unmap();
     const words = new DataView(result);
     const hex = (from) => [...new Uint8Array(result, from * 4, 32)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-    const total = words.getUint32(0, true);
-    const found = Array.from({ length: Math.min(total, FOUND) }, (_, index) => start + BigInt(words.getUint32((2 + index) * 4, true)));
-    found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    return { found, total, values: Array.from({ length: shown }, (_, index) => hex(FLAG_WORDS + index * 8)) };
+    const shares = words.getUint32(0, true);
+    const blocks = words.getUint32(4, true);
+    const found = [];
+    for (let i = BLOCK_BITS; i < size && found.length < blocks; i++) {
+      let bits = words.getUint32(i * 4, true);
+      while (bits) {
+        const bit = 31 - Math.clz32(bits & -bits);
+        found.push(start + BigInt((i - BLOCK_BITS) * 32 + bit));
+        bits &= bits - 1;
+      }
+    }
+    if (found.length !== blocks) throw new Error("inconsistent WebGPU block count");
+    const indices = Array.from({ length: Math.min(shares, SHARE_SLOTS) }, (_, i) => words.getUint32((2 + i) * 4, true));
+    for (const index of indices.sort((a, b) => a - b)) found.push(start + BigInt(index));
+    return { found, total: shares + blocks, values: Array.from({ length: shown }, (_, index) => hex(size + index * 8)) };
   }
 
   destroy() {

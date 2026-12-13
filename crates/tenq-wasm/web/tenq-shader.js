@@ -304,7 +304,20 @@ fn finish(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
             values[n * 8u + i] = a[i];
         }
     }
+    if (!below) { return; }
+    for (var i = 0u; i < 32u; i++) {
+        let shift = 8u * (i & 3u);
+        let v = (a[i >> 2u] >> shift) & 0xffu;
+        let t = (job[92u + (i >> 2u)] >> shift) & 0xffu;
+        if (v != t) {
+            below = v < t;
+            break;
+        }
+    }
     if (below) {
+        atomicOr(&flags[66u + (n >> 5u)], 1u << (n & 31u));
+        atomicAdd(&flags[1], 1u);
+    } else {
         let slot = atomicAdd(&flags[0], 1u);
         if (slot < 64u) {
             atomicStore(&flags[2u + slot], n);
@@ -505,9 +518,9 @@ export function shaderSource({ hpb, light, templates }) {
 @group(0) @binding(4) var<storage, read> d1: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> d2: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> d3: array<vec4<u32>>;
-// Finds, unused, then the attempt indices of the first 64.
+// Share and block counts, 64 share indices, then one bit per attempt for blocks.
 @group(0) @binding(7) var<storage, read_write> flags: array<atomic<u32>>;
-// Midstate (50 words), the padded third block (34 words), the target (8 words).
+// Midstate (50 words), padded tail (34), search target (8), block target (8).
 @group(0) @binding(8) var<storage, read> job: array<u32>;
 @group(0) @binding(9) var<storage, read_write> values: array<u32>;
 @group(0) @binding(10) var<storage, read_write> nodes: array<vec4<u32>>;

@@ -171,7 +171,7 @@ impl Miner {
 
     #[wasm_bindgen(getter, js_name = shareDifficulty)]
     pub fn share_difficulty(&self) -> Option<f64> {
-        self.0.job().map(|job| difficulty(&job.target))
+        self.0.job().map(|job| difficulty(&job.share_target))
     }
 
     #[wasm_bindgen(getter, js_name = networkDifficulty)]
@@ -190,7 +190,7 @@ impl Miner {
         Ok(self.0.preimage(unit).map_err(failure)?.to_vec())
     }
 
-    /// GPU job of `unit`: midstate (50 words), last block (34) and share target (8), little-endian.
+    /// GPU job of `unit`: midstate (50 words), last block (34) and search target (8), little-endian.
     #[wasm_bindgen(js_name = jobWords)]
     pub fn job_words(&self, unit: u32) -> Result<Vec<u32>, JsError> {
         let (mid, last) = engine::attempt_midstate(&self.0.preimage(unit).map_err(failure)?);
@@ -210,7 +210,7 @@ impl Miner {
         Ok(words)
     }
 
-    /// The share target as 32 bytes; a value at or below it is a share.
+    /// Search target for shares and blocks, in big-endian order.
     pub fn target(&self) -> Result<Vec<u8>, JsError> {
         Ok(self.job()?.target.to_vec())
     }

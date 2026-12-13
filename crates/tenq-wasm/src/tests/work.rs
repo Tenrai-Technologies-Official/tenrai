@@ -100,6 +100,18 @@ fn a_share_carries_the_nonce_and_value_tenrai_miner_would() {
 }
 
 #[test]
+fn harder_shares_keep_their_own_difficulty_without_hiding_blocks() {
+    let mut work = work(4, false, None);
+    let mut message: serde_json::Value = serde_json::from_str(&notice(4, EASY)).unwrap();
+    message["share_target"] = json!(NONE);
+    work.notify(&message.to_string()).unwrap();
+    let job = work.job().unwrap();
+    assert_eq!(job.share_target, [0; 32]);
+    assert_eq!(job.target, job.block_target);
+    assert!(work.check(3, 10).unwrap().unwrap().block);
+}
+
+#[test]
 fn work_for_another_address_needs_a_pool_that_announced_it() {
     let refused = work(4, false, None).notify(&notice(5, NONE)).unwrap_err();
     assert!(refused.contains("pays another address"), "{refused}");

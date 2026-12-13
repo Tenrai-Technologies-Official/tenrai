@@ -43,8 +43,9 @@ pub struct Job {
     pub id: String,
     pub height: u64,
     pub preimage: [u8; engine::POW_PREIMAGE_BYTES],
-    /// The share target: the server's share target, or the block target when that is easier.
+    /// Search for both shares and blocks, even when the pool requests harder shares.
     pub target: [u8; 32],
+    pub share_target: [u8; 32],
     pub block_target: [u8; 32],
 }
 
@@ -270,6 +271,7 @@ impl Work {
             height,
             preimage: header.pow_preimage(),
             target: share_target.max(block_target),
+            share_target,
             block_target,
         });
         Ok(!current)
