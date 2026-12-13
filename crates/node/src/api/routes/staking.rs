@@ -17,10 +17,10 @@ use tenrai_client_api::{
 };
 use tenrai_primitives::{AddressNetwork, Hash384, SpendLock};
 use tenrai_traidag::{
-    EpochRules, PosState, StakePositionKind, StakePositionLifecycle, StakePositionRecord,
-    ValidatorLifecycle, ValidatorRecord, patricia::walk::WalkLimits,
+    ActiveCommittee, ConsensusProfile, PosState, StakePositionKind, StakePositionLifecycle,
+    StakePositionRecord, ValidatorLifecycle, ValidatorRecord, patricia::walk::WalkLimits,
 };
-use tenrai_traidag_storage::StateNodeReader;
+use tenrai_traidag_storage::{FinalizedStateView, StateNodeReader};
 
 const DEFAULT_STAKE_POSITION_PAGE_LIMIT: u16 = 100;
 
@@ -44,16 +44,6 @@ pub(crate) async fn validators(
 ) -> Result<Json<ValidatorList>, Failure> {
     let snapshot = state.snapshot()?;
     let network = state.feed.address_network();
-    let current_epoch = snapshot.epoch.epoch;
-    let limits = snapshot.profile.epoch_snapshot_limits();
-    let validator_capacity = limits.max_validator_records();
-    let position_capacity = limits.max_stake_positions();
-    let positions_per_validator = limits.max_positions_per_validator();
-    let epoch_rules = snapshot.profile.epoch_rules();
-    let heartbeat_grace_epochs = snapshot
-        .profile
-        .rule_set_parameters()
-        .validator_heartbeat_grace_epochs();
     let limit = usize::from(
         query
             .limit
@@ -61,16 +51,34 @@ pub(crate) async fn validators(
             .clamp(1, MAX_VALIDATOR_PAGE_LIMIT),
     );
     let after = query.cursor.as_deref().map(parse_id).transpose()?;
-    let (validators, registered_validators, live_positions, more) = state
+    let list = state
         .stake_query(move |chain| {
-            with_stake(&chain, |stake, reader| {
+            with_stake_view(&chain, |stake, reader, view| {
+                let set = ValidatorSet::read(&chain, stake, reader, view)?;
+                let bonded = if view.state().stake_state_root() == snapshot.stake_state_root {
+                    snapshot.total_bonded
+                } else {
+                    let limits = chain.rules().widest().epoch_snapshot_limits();
+                    let unbonding = stake
+                        .unbonding_principal(
+                            reader,
+                            WalkLimits::new(
+                                limits.max_nodes_per_map() as usize,
+                                limits.max_stake_positions() as usize,
+                            ),
+                            Some((snapshot.stake_state_root, snapshot.supply.unbonding.atoms())),
+                        )
+                        .map_err(|_| Failure::internal())?;
+                    stake
+                        .stake_principal(reader)
+                        .map_err(|_| Failure::internal())?
+                        .checked_sub(unbonding)
+                        .ok_or_else(Failure::internal)?
+                };
                 let mut records = validator_records(&chain, stake, reader)?;
                 records.sort_by_key(ValidatorRecord::validator_id);
                 let registered_validators = u32::try_from(records.len()).unwrap_or(u32::MAX);
-                let live_positions = records.iter().fold(0_u32, |total, record| {
-                    total.saturating_add(record.live_position_count())
-                });
-                let mut page = records
+                let mut validators = records
                     .iter()
                     .filter(|record| {
                         after.is_none_or(|cursor| record.validator_id() > cursor.hash())
@@ -79,45 +87,44 @@ pub(crate) async fn validators(
                     .map(|record| {
                         let exit_request_height =
                             validator_exit_request_height(stake, reader, record)?;
-                        validator_view(
-                            record,
-                            network,
-                            current_epoch,
-                            positions_per_validator,
-                            epoch_rules,
-                            heartbeat_grace_epochs,
-                            exit_request_height,
-                        )
+                        validator_view(record, network, &set, exit_request_height)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let more = page.len() > limit;
-                page.truncate(limit);
-                Ok((page, registered_validators, live_positions, more))
+                let more = validators.len() > limit;
+                validators.truncate(limit);
+                let profile = set.profile;
+                let live_positions = set.live_positions;
+                let finalized_height = set.height;
+                let next_cursor = if more {
+                    validators
+                        .last()
+                        .and_then(|last| UtxoCursor::new(last.validator_id.to_hex()).ok())
+                } else {
+                    None
+                };
+                let limits = profile.epoch_snapshot_limits();
+                let validator_capacity = limits.max_validator_records();
+                let position_capacity = limits.max_stake_positions();
+                let policy = profile.stake_admission_policy();
+                Ok(ValidatorList {
+                    api_version: ApiVersion::V1,
+                    finalized_height,
+                    total_bonded: AtomAmount::new(bonded),
+                    minimum_delegation: AtomAmount::new(policy.minimum_delegation_atoms()),
+                    minimum_self_bond: AtomAmount::new(policy.minimum_self_bond_atoms()),
+                    validator_capacity,
+                    available_validator_slots: validator_capacity
+                        .saturating_sub(registered_validators),
+                    position_capacity,
+                    live_positions,
+                    available_position_slots: position_capacity.saturating_sub(live_positions),
+                    validators,
+                    next_cursor,
+                })
             })
         })
         .await?;
-    let next_cursor = if more {
-        validators
-            .last()
-            .and_then(|last| UtxoCursor::new(last.validator_id.to_hex()).ok())
-    } else {
-        None
-    };
-    let policy = snapshot.profile.stake_admission_policy();
-    Ok(Json(ValidatorList {
-        api_version: ApiVersion::V1,
-        finalized_height: snapshot.head.height(),
-        total_bonded: AtomAmount::new(snapshot.total_bonded),
-        minimum_delegation: AtomAmount::new(policy.minimum_delegation_atoms()),
-        minimum_self_bond: AtomAmount::new(policy.minimum_self_bond_atoms()),
-        validator_capacity,
-        available_validator_slots: validator_capacity.saturating_sub(registered_validators),
-        position_capacity,
-        live_positions,
-        available_position_slots: position_capacity.saturating_sub(live_positions),
-        validators,
-        next_cursor,
-    }))
+    Ok(Json(list))
 }
 
 pub(crate) async fn validator(
@@ -125,22 +132,12 @@ pub(crate) async fn validator(
     Path(id): Path<String>,
 ) -> Result<Json<ValidatorDetail>, Failure> {
     let id = parse_id(&id)?;
-    let snapshot = state.snapshot()?;
-    let clock = Clock::of(&snapshot);
-    let current_epoch = clock.epochs.epoch_at_finalized_height(clock.head);
     let network = state.feed.address_network();
-    let position_capacity = snapshot
-        .profile
-        .epoch_snapshot_limits()
-        .max_positions_per_validator();
-    let epoch_rules = snapshot.profile.epoch_rules();
-    let heartbeat_grace_epochs = snapshot
-        .profile
-        .rule_set_parameters()
-        .validator_heartbeat_grace_epochs();
     let detail = state
         .query(move |chain| {
-            with_stake(&chain, |stake, reader| {
+            with_stake_view(&chain, |stake, reader, view| {
+                let set = ValidatorSet::read(&chain, stake, reader, view)?;
+                let clock = Clock::at(set.height, set.profile);
                 let record = stake
                     .validator(reader, id.hash())
                     .map_err(|_| Failure::internal())?
@@ -158,10 +155,7 @@ pub(crate) async fn validator(
                     validator: validator_view(
                         &record,
                         network,
-                        current_epoch,
-                        position_capacity,
-                        epoch_rules,
-                        heartbeat_grace_epochs,
+                        &set,
                         self_bond.as_ref().and_then(|(height, _)| *height),
                     )?,
                     self_bond: self_bond.map(|(_, view)| view),
@@ -430,6 +424,13 @@ pub(crate) fn with_stake<T>(
     chain: &ChainStore,
     read: impl FnOnce(&PosState, &StateNodeReader<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    with_stake_view(chain, |stake, reader, _| read(stake, reader))
+}
+
+fn with_stake_view<T>(
+    chain: &ChainStore,
+    read: impl FnOnce(&PosState, &StateNodeReader<'_>, &FinalizedStateView<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let view = chain
         .store()
         .finalized_state(chain.genesis(), chain.rules())
@@ -441,22 +442,61 @@ pub(crate) fn with_stake<T>(
         state.pending_exit_root(),
     )
     .map_err(|_| Failure::internal())?;
-    read(&stake, &view.state_nodes())
+    read(&stake, &view.state_nodes(), &view)
 }
 
-pub(crate) fn validator_view(
+struct ValidatorSet {
+    height: u64,
+    profile: ConsensusProfile,
+    committee: ActiveCommittee,
+    live_positions: u32,
+}
+
+impl ValidatorSet {
+    fn read(
+        chain: &ChainStore,
+        stake: &PosState,
+        reader: &StateNodeReader<'_>,
+        view: &FinalizedStateView<'_>,
+    ) -> Result<Self, Failure> {
+        let height = view.head().height();
+        Ok(Self {
+            height,
+            profile: chain.rules().at(height.saturating_add(1)),
+            committee: view.active_committee().map_err(|_| Failure::internal())?,
+            // Detached positions still occupy global slots after their validator leaves.
+            live_positions: stake
+                .position_count(reader)
+                .map_err(|_| Failure::internal())?,
+        })
+    }
+}
+
+fn validator_view(
     record: &ValidatorRecord,
     network: AddressNetwork,
-    current_epoch: u64,
-    position_capacity: u32,
-    epoch_rules: EpochRules,
-    heartbeat_grace_epochs: u64,
+    set: &ValidatorSet,
     exit_request_height: Option<u64>,
 ) -> Result<ValidatorView, Failure> {
-    let is_active = record.is_active_for_epoch(current_epoch, heartbeat_grace_epochs);
-    let inactive_reasons =
-        validator_inactive_reasons(record, current_epoch, heartbeat_grace_epochs);
-    debug_assert_eq!(is_active, inactive_reasons.is_empty());
+    let epoch_rules = set.profile.epoch_rules();
+    let limits = set.profile.epoch_snapshot_limits();
+    let position_capacity = limits.max_positions_per_validator();
+    let is_active = set
+        .committee
+        .active()
+        .iter()
+        .any(|member| member.validator_id == record.validator_id());
+    let inactive_reasons = if is_active {
+        Vec::new()
+    } else {
+        validator_inactive_reasons(
+            record,
+            epoch_rules.epoch_at_finalized_height(set.height),
+            set.profile
+                .rule_set_parameters()
+                .validator_heartbeat_grace_epochs(),
+        )
+    };
     let activation_height = epoch_rules
         .epoch_start_height(record.eligible_after_epoch())
         .map_err(|_| Failure::internal())?;
@@ -500,7 +540,8 @@ pub(crate) fn validator_view(
         live_positions: record.live_position_count(),
         available_position_slots: position_capacity.saturating_sub(record.live_position_count()),
         accepting_delegations: record.lifecycle() == ValidatorLifecycle::Eligible
-            && record.live_position_count() < position_capacity,
+            && record.live_position_count() < position_capacity
+            && set.live_positions < limits.max_stake_positions(),
         consensus_key_version: record.consensus_key_version(),
         consensus_public_key: hex::encode(record.consensus_public_key()),
         overlay_endpoint_hex: hex::encode(record.endpoint().canonical_bytes()),

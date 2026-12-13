@@ -217,6 +217,9 @@ pub(crate) async fn stake_step(
             validator_state(detail.validator.state)
         );
     }
+    if !detail.validator.accepting_delegations {
+        bail!("no delegation slots are available for this validator");
+    }
     let owner = session.account.primary(session.wallet.get()?)?;
     let policy = transfer::fee_policy(session, rules, fee).await?;
     let change = session.change_target()?;
@@ -258,6 +261,9 @@ pub(crate) async fn leave_step(
     let id = parse_id(position, "--position")?;
     let (position, owner) = owned_position(session, id).await?;
     let (native_operation, released, kind) = match leave {
+        Leave::Unbond if position.kind == StakePositionKindName::SelfBond => {
+            bail!("A self-bond requires a validator exit, which also unbonds all delegations.")
+        }
         Leave::Unbond if position.state == StakePositionState::Bonded => {
             (unbond(id, position.position_nonce), 0, "unstake")
         }
@@ -461,6 +467,8 @@ fn validator_row(validator: &tenrai_client_api::ValidatorView) -> Doc {
     let row = Doc::new()
         .put("validator", validator.validator_id.to_hex())
         .put("state", validator_state(validator.state))
+        .put("is_active", validator.is_active)
+        .put("accepting_delegations", validator.accepting_delegations)
         .put("positions", validator.live_positions)
         .put("owner", validator.owner_address.clone())
         .put("commission_bps", validator.commission_bps);

@@ -53,7 +53,7 @@ pub(super) async fn owned_position(
         .find(|position| position.position_id.hash() == id)
         .ok_or_else(|| {
             anyhow!(
-                "this wallet neither owns position {} nor collects its rewards",
+                "position {} was not found among the stakes owned by this wallet",
                 id.to_hex()
             )
         })?;
@@ -61,12 +61,7 @@ pub(super) async fn owned_position(
         .account
         .owned(&position.owner_address)
         .cloned()
-        .ok_or_else(|| {
-            anyhow!(
-                "this wallet only collects the rewards of position {}; its owner must sign",
-                id.to_hex()
-            )
-        })?;
+        .ok_or_else(|| anyhow!("the owner of position {} must sign", id.to_hex()))?;
     Ok((position, owner))
 }
 

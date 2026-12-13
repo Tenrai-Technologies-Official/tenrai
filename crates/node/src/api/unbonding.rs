@@ -20,9 +20,12 @@ pub(crate) struct Clock {
 
 impl Clock {
     pub(crate) fn of(snapshot: &ChainSnapshot) -> Self {
-        let profile = snapshot.profile;
+        Self::at(snapshot.head.height(), snapshot.profile)
+    }
+
+    pub(crate) fn at(head: u64, profile: tenrai_traidag::ConsensusProfile) -> Self {
         Self {
-            head: snapshot.head.height(),
+            head,
             cut_interval_millis: profile.operating_work().rate().target_cut_interval_millis(),
             epochs: profile.epoch_rules(),
             delay_cuts: profile.unbonding_policy().delay_finalized_cuts(),

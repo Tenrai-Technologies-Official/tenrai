@@ -29,7 +29,7 @@ pub(crate) struct ChainSnapshot {
     pub(crate) emission: EmissionSchedule,
     pub(crate) manifest: TransactionManifest,
     pub(crate) total_bonded: u128,
-    stake_state_root: Hash384,
+    pub(crate) stake_state_root: Hash384,
     pub(crate) work_subsidy_per_day: u128,
     pub(crate) stake_subsidy_per_day: u128,
 }

@@ -107,6 +107,8 @@ fn validator_output_includes_the_pending_commission_activation_height() {
     };
 
     let row = serde_json::to_value(validator_row(&validator)).unwrap();
+    assert_eq!(row["is_active"], true);
+    assert_eq!(row["accepting_delegations"], true);
     assert_eq!(row["pending_commission"]["bps"], 250);
     assert_eq!(row["pending_commission"]["activate_after_epoch"], 42);
     assert_eq!(row["pending_commission"]["activate_after_height"], 123_456);

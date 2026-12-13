@@ -551,8 +551,10 @@ impl Account {
                     return Err(AccountError::TooManyStakePositionPages);
                 }
                 for position in page.positions {
-                    if !group.contains(&position.owner_address)
-                        || !ids.insert(position.position_id)
+                    if !owns_stake(group, &position.owner_address, &position.reward_address)? {
+                        continue;
+                    }
+                    if !ids.insert(position.position_id)
                         || positions.len()
                             >= tenrai_primitives::params::staking::MAX_STAKE_POSITIONS as usize
                     {
@@ -622,6 +624,17 @@ impl Account {
 enum Group {
     Transaction(Hash384),
     Output(Hash384, u32),
+}
+
+fn owns_stake(group: &[String], owner: &str, reward: &str) -> Result<bool, AccountError> {
+    if group.iter().any(|address| address == owner) {
+        Ok(true)
+    } else if group.iter().any(|address| address == reward) {
+        // The owner can be in a later batch.
+        Ok(false)
+    } else {
+        Err(AccountError::TooManyStakePositionPages)
+    }
 }
 
 fn group(event: &AddressEvent) -> Group {

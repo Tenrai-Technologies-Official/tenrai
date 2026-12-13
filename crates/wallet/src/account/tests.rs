@@ -5,6 +5,16 @@ fn hash(marker: u8) -> Hash384 {
     Hash384([marker; 48])
 }
 
+#[test]
+fn staking_only_counts_the_owner_batch() {
+    let owner = String::from("owner");
+    let reward = String::from("reward");
+    assert!(!owns_stake(std::slice::from_ref(&reward), &owner, &reward).unwrap());
+    assert!(owns_stake(std::slice::from_ref(&owner), &owner, &reward).unwrap());
+    assert!(owns_stake(std::slice::from_ref(&owner), &owner, &owner).unwrap());
+    assert!(owns_stake(&[String::from("other")], &owner, &reward).is_err());
+}
+
 fn event(
     kind: AddressEventKind,
     height: u64,

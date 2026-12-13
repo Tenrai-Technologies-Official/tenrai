@@ -50,9 +50,9 @@ pub struct ValidatorView {
     pub state: ValidatorState,
     /// Finalized cut that began a validator exit, if one is underway.
     pub exit_request_height: Option<u64>,
-    /// Whether this validator is active at the response's finalized epoch.
+    /// Member of the committee at the finalized cut.
     pub is_active: bool,
-    /// Deterministic reasons this validator is not currently active.
+    /// Registry exclusions. An eligible validator outside the committee has none.
     pub inactive_reasons: Vec<ValidatorInactiveReason>,
     pub self_bond_position_id: Hash384Hex,
     /// Maximum live positions the active rules permit for this validator.
