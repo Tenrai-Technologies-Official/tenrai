@@ -129,7 +129,7 @@ fn missed_qc_attendance_jails_without_slashing_then_excludes_and_reenters_a_comm
         0,
         outgoing.validator_set_id(),
         outgoing.members_root().unwrap(),
-        u8::try_from(outgoing.active().len()).unwrap(),
+        u16::try_from(outgoing.active().len()).unwrap(),
     )
     .unwrap();
     for slot in 0..MIN_ATTENDANCE_SLOTS_PER_EPOCH as u8 {
@@ -539,4 +539,50 @@ fn a_saturated_extension_counter_stops_instead_of_wrapping() {
         saturated.extended(),
         Err(EpochSnapshotError::ExtensionOverflow)
     );
+}
+
+#[test]
+fn committee_grows_to_the_registry_limit_and_shrinks_without_extension() {
+    let profile = crate::cut::profile_tests::profile(CommitteeLimits {
+        max_active_validators: 256,
+        required_coverage_bps: 8_000,
+    });
+    for pair in [3_u16, 64, 128, 205, 256, 65, 3].windows(2) {
+        let size = pair[1];
+        let (state, mut epoch_store, seated, seated_store) =
+            initialize_epoch(profile, stake_state_with_heartbeat(pair[0], true, 0));
+        let voters = committee_for_stake(profile, &seated, &seated_store);
+        let (stake, store) = stake_state_with_heartbeat(size, true, 0);
+        let state = advance_boundary(
+            profile,
+            &state,
+            &mut epoch_store,
+            Successor {
+                stake: &stake,
+                store: &store,
+                attendance: &voters,
+            },
+            1,
+            50,
+        )
+        .unwrap();
+        let snapshot = state
+            .snapshot(profile.into(), &epoch_store, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.epoch(), 1);
+        assert_eq!(snapshot.extension_index(), 0);
+        let descriptor = snapshot.committee();
+        assert_eq!(descriptor.member_count(), u32::from(size));
+        assert_eq!(
+            descriptor.active_weight(),
+            descriptor.total_eligible_weight()
+        );
+        assert_eq!(
+            descriptor.quorum_weight(),
+            2 * descriptor.active_weight() / 3 + 1
+        );
+        let voters = committee_for_stake(profile, &stake, &store);
+        assert_eq!(descriptor.validator_set_id(), voters.validator_set_id());
+    }
 }

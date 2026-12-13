@@ -134,5 +134,6 @@ fn the_largest_bridge_response_fits_the_current_client_json_budget() {
         bytes: hex::encode(vec![0_u8; largest]),
     };
     let json = serde_json::to_vec(&answer).unwrap();
-    assert!(json.len() < 2 * 1024 * 1024);
+    assert!(json.len() < 6 * 1024 * 1024 + 64 * 1024);
+    assert!(json.len() <= tenrai_client_api::MAX_SIGNED_RESPONSE_BYTES);
 }

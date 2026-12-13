@@ -13,7 +13,7 @@ fn target(marker: u8) -> Target {
 }
 
 pub(crate) fn profile(limits: CommitteeLimits) -> ConsensusProfile {
-    ConsensusProfile::with_committee(
+    ConsensusProfile::rule_set(
         Network::Development,
         NetworkIdentity {
             chain_id: Hash384([1; 48]),
@@ -23,6 +23,11 @@ pub(crate) fn profile(limits: CommitteeLimits) -> ConsensusProfile {
             initial_target: target(1),
             pow_limit: target(2),
         },
+        Network::Development.params(),
+        Network::Development
+            .rule_set_parameters()
+            .for_committee(limits.max_active_validators),
+        crate::GENESIS_PROTOCOL_VERSION,
         limits,
     )
     .unwrap()

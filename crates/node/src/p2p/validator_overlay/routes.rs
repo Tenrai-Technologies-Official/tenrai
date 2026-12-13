@@ -1,63 +1,12 @@
 use std::time::Duration;
 
-pub(super) const MAX_ROUTED_MEMBERS: usize = 64;
+pub(super) use tenrai_primitives::member_bits::{
+    MAX_MEMBERS as MAX_ROUTED_MEMBERS, MemberBits as Members,
+};
 pub(super) const FORWARD_PATHS: usize = 2;
 pub(super) const UNREACHABLE: u8 = u8::MAX;
 const MAX_HOPS: u8 = 6;
 const RTT_SLACK: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Members(u64);
-
-impl Members {
-    pub(super) const fn from_bits(bits: u64) -> Self {
-        Self(bits)
-    }
-
-    pub(super) const fn bits(self) -> u64 {
-        self.0
-    }
-
-    pub(super) const fn contains(self, index: usize) -> bool {
-        index < MAX_ROUTED_MEMBERS && self.0 & (1 << index) != 0
-    }
-
-    pub(super) fn insert(&mut self, index: usize) {
-        if index < MAX_ROUTED_MEMBERS {
-            self.0 |= 1 << index;
-        }
-    }
-
-    pub(super) fn remove(&mut self, index: usize) {
-        if index < MAX_ROUTED_MEMBERS {
-            self.0 &= !(1 << index);
-        }
-    }
-
-    pub(super) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub(super) const fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    pub(super) const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    pub(super) fn iter(self) -> impl Iterator<Item = usize> {
-        (0..MAX_ROUTED_MEMBERS).filter(move |index| self.contains(*index))
-    }
-
-    fn below(size: usize) -> Self {
-        if size >= MAX_ROUTED_MEMBERS {
-            Self(u64::MAX)
-        } else {
-            Self((1_u64 << size) - 1)
-        }
-    }
-}
 
 /// What one neighbour says about itself, or what we say to one neighbour.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,7 +80,7 @@ impl RouteTable {
             return;
         }
         report.reach.resize(self.size, UNREACHABLE);
-        report.wants = Members::from_bits(report.wants.bits() & Members::below(self.size).bits());
+        report.wants = report.wants.intersection(Members::below(self.size));
         self.reports[neighbour] = Some(report);
         self.recompute();
     }

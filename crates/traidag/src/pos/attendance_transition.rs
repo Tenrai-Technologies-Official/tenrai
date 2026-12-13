@@ -64,7 +64,7 @@ pub enum AttendanceTransitionError {
 struct CommitteeBinding {
     validator_set_id: Hash384,
     members_root: Hash384,
-    member_count: u8,
+    member_count: u16,
     member_ids: [Hash384; MAX_ATTENDANCE_MEMBERS],
 }
 
@@ -82,7 +82,7 @@ impl CommitteeBinding {
         Ok(Self {
             validator_set_id: committee.validator_set_id(),
             members_root: committee.members_root()?,
-            member_count: u8::try_from(count).expect("attendance member limit fits u8"),
+            member_count: u16::try_from(count).expect("attendance member limit fits u16"),
             member_ids,
         })
     }

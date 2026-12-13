@@ -171,7 +171,7 @@ impl<M> ForwardLog<M> {
         let (next, origins, aggregates) = match cursor.catch_up.take() {
             Some(earlier) => (
                 first,
-                Members::from_bits(earlier.origins.bits() | origins.bits()),
+                earlier.origins.union(origins),
                 earlier.aggregates || aggregates,
             ),
             None => (first, origins, aggregates),

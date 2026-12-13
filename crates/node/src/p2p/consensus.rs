@@ -9,7 +9,7 @@ use tenrai_traidag::{
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-pub(crate) const MAX_CONSENSUS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CONSENSUS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 const CONSENSUS_MESSAGE_DOMAIN: &[u8] = b"TRAI_CONSENSUS_MESSAGE_V1";
 const CONSENSUS_VOTE_KEY_DOMAIN: &[u8] = b"TRAI_CONSENSUS_GOSSIP_VOTE_KEY_V1";

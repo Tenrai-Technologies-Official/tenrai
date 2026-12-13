@@ -6,6 +6,7 @@ pub mod amount;
 pub mod codec;
 pub mod hash384;
 pub mod lock;
+pub mod member_bits;
 pub mod messenger;
 pub mod miner_tag;
 pub mod multisig;

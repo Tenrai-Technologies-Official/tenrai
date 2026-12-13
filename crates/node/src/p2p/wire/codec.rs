@@ -55,8 +55,9 @@ pub(super) fn decode_cut(
     if length == 0 || length > MAX_CERTIFICATE_BYTES {
         return Err(DecodeError::LengthLimit);
     }
-    let certificate = Certificate::from_bytes(reader.bytes(length)?, MAX_CERTIFICATE_SIGNERS)
-        .map_err(|_| DecodeError::InvalidField("cut certificate"))?;
+    let certificate =
+        Certificate::from_bytes(reader.bytes(length)?, limits.max_availability_signers)
+            .map_err(|_| DecodeError::InvalidField("cut certificate"))?;
 
     let length = usize::try_from(reader.u32()?).map_err(|_| DecodeError::LengthLimit)?;
     if length > limits.max_parent_precommit_receipt_bytes {

@@ -345,7 +345,7 @@ impl CutEngine {
             return Ok(None);
         };
         let active_committee = historical.committee_for_epoch(participation_epoch)?;
-        let active_member_count = u8::try_from(active_committee.active().len())
+        let active_member_count = u16::try_from(active_committee.active().len())
             .map_err(|_| StakePayoutError::AttendanceSource)?;
         let active_members_root = active_committee
             .members_root()

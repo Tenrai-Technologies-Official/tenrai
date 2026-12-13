@@ -256,7 +256,7 @@ fn v1_rule_set_matches_the_existing_consensus_bounds() {
         crate::VALIDATOR_COMMISSION_STEP_BPS
     );
     assert_eq!(
-        rules.maximum_attendance_members() as usize,
+        rules.for_committee(256).maximum_attendance_members() as usize,
         crate::pos::MAX_ATTENDANCE_MEMBERS
     );
     assert_eq!(

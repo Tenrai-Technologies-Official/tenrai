@@ -123,7 +123,13 @@ pub(super) fn cuts_response(
     let retained = node
         .cuts_from(from_height, usize::from(maximum))
         .map_err(ResponseError::from)?;
-    let mut cuts = CutRangeBuilder::new(MAX_FRAME_BYTES);
+    let profile = node.rules().map_err(ResponseError::from)?.at(from_height);
+    let frame_bytes = if profile.committee_limits().max_active_validators <= 64 {
+        crate::p2p::wire::MAX_WORK_FRAME_BYTES
+    } else {
+        MAX_FRAME_BYTES
+    };
+    let mut cuts = CutRangeBuilder::new(frame_bytes);
     for cut in retained {
         if cuts.is_empty() && cut.candidate.commitment().previous_cut_id() != from_cut_id {
             return Err(ResponseError::Unavailable(

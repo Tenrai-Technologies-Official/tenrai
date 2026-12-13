@@ -351,7 +351,9 @@ fn validate_limits(limits: CommitteeLimits) -> Result<(), CommitteeError> {
     if limits.required_coverage_bps == 0 || limits.required_coverage_bps > 10_000 {
         return Err(CommitteeError::InvalidCoverage);
     }
-    if limits.max_active_validators == 0 {
+    if limits.max_active_validators == 0
+        || limits.max_active_validators > tenrai_primitives::params::staking::MAX_VALIDATOR_RECORDS
+    {
         return Err(CommitteeError::InvalidLimit);
     }
     Ok(())

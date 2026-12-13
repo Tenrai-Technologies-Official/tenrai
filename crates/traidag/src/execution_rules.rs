@@ -57,7 +57,7 @@ impl Network {
             Self::Development => &[consensus::DEVELOPMENT, consensus::DEVELOPMENT_100],
             Self::Testnet => &[consensus::TESTNET],
             Self::Testnet100 => &[consensus::TESTNET_100],
-            Self::Mainnet => &[consensus::MAINNET],
+            Self::Mainnet => &[consensus::MAINNET, consensus::MAINNET_COMMITTEE_256],
         }
     }
 

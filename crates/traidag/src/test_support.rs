@@ -41,7 +41,7 @@ pub(crate) fn attendance_for_snapshot_epoch_with_committees(
         target_epoch - 2,
         closed.validator_set_id(),
         closed.members_root().unwrap(),
-        u8::try_from(closed_members.len()).unwrap(),
+        u16::try_from(closed_members.len()).unwrap(),
     )
     .unwrap();
     for slot in 0..MIN_ATTENDANCE_SLOTS_PER_EPOCH {
@@ -63,7 +63,7 @@ pub(crate) fn attendance_for_snapshot_epoch_with_committees(
         target_epoch - 1,
         successor.validator_set_id(),
         successor.members_root().unwrap(),
-        u8::try_from(successor.active().len()).unwrap(),
+        u16::try_from(successor.active().len()).unwrap(),
     )
     .unwrap();
     let update = attendance.close(&reader, member_ids, next).unwrap();

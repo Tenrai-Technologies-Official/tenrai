@@ -33,13 +33,13 @@ fn target_prefix(rules: RuleSchedule, height: u64) -> Vec<u8> {
 }
 
 impl TraiDagStore {
-    /// Binary response ceiling; hexadecimal plus DTO metadata fits a 2 MiB client response cap.
-    pub const MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES: usize = 768 * 1024;
+    /// A full 256-member link fits with room for its authenticated state proof.
+    pub const MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 
     /// Return a bounded bridge prefix from an exact source or signed interior head, continued
     /// through the stored segments that follow it. Check at most 64 target keys for the first
     /// segment and follow the others by their exact successor index. The reply is capped at
-    /// 768 KiB. Report inconsistent history or exhausted lookup budget as errors.
+    /// 3 MiB. Report inconsistent history or exhausted lookup budget as errors.
     pub fn certified_snapshot_bridge_prefix_after(
         &self,
         rules: RuleSchedule,
@@ -132,9 +132,19 @@ impl TraiDagStore {
             }
         })?;
         let (source_state, mut links, mut reached) = record_links(rules, after, key, encoded)?;
+        let response_bytes = if rules
+            .at(after.height().saturating_add(1))
+            .committee_limits()
+            .max_active_validators
+            <= 64
+        {
+            768 * 1024
+        } else {
+            Self::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES
+        };
         let mut stored_bytes = encoded.len();
         let column = self.cf(schema::CF_SNAPSHOT_BRIDGE)?;
-        while links.len() < maximum && stored_bytes < Self::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES {
+        while links.len() < maximum && stored_bytes < response_bytes {
             let Some(next) = self.certified_snapshot_bridge_successor(reached)? else {
                 break;
             };
@@ -150,11 +160,8 @@ impl TraiDagStore {
             links.extend(more);
             reached = target;
         }
-        let response_limits = CertifiedSnapshotBridgeLimits::new(
-            maximum_links,
-            Self::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES,
-        )
-        .map_err(CertifiedSnapshotBridgeError::from)?;
+        let response_limits = CertifiedSnapshotBridgeLimits::new(maximum_links, response_bytes)
+            .map_err(CertifiedSnapshotBridgeError::from)?;
         let prefix =
             CertifiedSnapshotBridge::bounded_prefix(rules, source_state, &links, response_limits)?;
         let target = prefix

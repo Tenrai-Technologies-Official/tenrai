@@ -6,11 +6,11 @@ mod extension;
 mod successor;
 
 fn stake_state_with(members: u8, valid_self_bond: bool) -> (PosState, PosMemoryNodeStore) {
-    stake_state_with_heartbeat(members, valid_self_bond, 0)
+    stake_state_with_heartbeat(u16::from(members), valid_self_bond, 0)
 }
 
 fn stake_state_with_heartbeat(
-    members: u8,
+    members: u16,
     valid_self_bond: bool,
     last_heartbeat_epoch: u64,
 ) -> (PosState, PosMemoryNodeStore) {
@@ -22,23 +22,31 @@ fn stake_state_with_heartbeat(
         store.pending_exit_reader(),
     );
     let mut index_updates = Vec::with_capacity(usize::from(members));
-    for member in 0..members {
-        let position_id = Hash384([100 + member; 48]);
-        let validator_id = Hash384([120 + member; 48]);
+    for index in 0..members {
+        let member = u8::try_from(index).unwrap();
+        let identifier = |base: u8| {
+            let mut id = Hash384([base.wrapping_add(member); 48]);
+            id.0[0] = base;
+            id
+        };
+        let position_id = identifier(100);
+        let validator_id = identifier(120);
+        let mut public_key = [160u8.wrapping_add(member); MLDSA65_PUBLIC_KEY_BYTES];
+        public_key[0] = 160;
         let index_update = ValidatorPositionIndex::empty(validator_id)
             .insert(store.position_reader(), position_id, 1)
             .unwrap();
         let validator = ValidatorRecord::new_with_position_index(
             validator_id,
-            lock(140 + member),
+            lock(140u8.wrapping_add(member)),
             0,
             0,
-            [160 + member; MLDSA65_PUBLIC_KEY_BYTES],
-            crate::test_support::validator_endpoint(160 + member),
+            public_key,
+            crate::test_support::validator_endpoint(160u8.wrapping_add(member)),
             if valid_self_bond {
                 position_id
             } else {
-                Hash384([200 + member; 48])
+                identifier(200)
             },
             index_update.root(),
             ValidatorLifecycle::Eligible,
@@ -50,7 +58,7 @@ fn stake_state_with_heartbeat(
         let position = StakePositionRecord::new(
             position_id,
             validator.owner_lock(),
-            lock(180 + member),
+            lock(180u8.wrapping_add(member)),
             validator.validator_id(),
             validator.penalty_generation(),
             100,
@@ -82,7 +90,13 @@ fn stake_state_with_heartbeat(
 fn seated_state(
     profile: crate::ConsensusProfile,
 ) -> (EpochState, MemoryNodeStore, PosState, PosMemoryNodeStore) {
-    let (stake, stake_store) = stake_state();
+    initialize_epoch(profile, stake_state())
+}
+
+fn initialize_epoch(
+    profile: crate::ConsensusProfile,
+    (stake, stake_store): (PosState, PosMemoryNodeStore),
+) -> (EpochState, MemoryNodeStore, PosState, PosMemoryNodeStore) {
     let (genesis, _genesis_members) = EpochSnapshot::derive_genesis(
         profile,
         &stake,

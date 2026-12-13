@@ -152,7 +152,7 @@ impl SnapshotAttendanceEligibility {
 
         let mut unqualified_incumbents = BTreeSet::new();
         for member_index in 0..summary.member_count() {
-            if !summary.is_qualified(member_index) {
+            if !summary.is_qualified(member_index as u8) {
                 unqualified_incumbents.insert(summary.member_ids()[member_index as usize]);
             }
         }

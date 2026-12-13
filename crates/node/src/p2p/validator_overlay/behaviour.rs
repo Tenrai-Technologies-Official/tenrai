@@ -17,7 +17,8 @@ use std::{sync::Arc, time::Duration};
 use tenrai_primitives::Hash384;
 
 /// Every other member may connect at once, as after this validator restarted.
-pub(crate) const MAX_VALIDATOR_PEERS: u32 = 64;
+pub(crate) const MAX_VALIDATOR_PEERS: u32 =
+    tenrai_primitives::params::staking::MAX_VALIDATOR_RECORDS;
 pub(super) const MAX_RELAY_LINKS: u32 = 16;
 const MAX_PENDING_INBOUND: u32 = MAX_VALIDATOR_PEERS;
 const MAX_PENDING_OUTBOUND: u32 = MAX_VALIDATOR_PEERS + MAX_RELAY_LINKS;

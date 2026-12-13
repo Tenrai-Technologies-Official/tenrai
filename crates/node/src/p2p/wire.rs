@@ -31,20 +31,20 @@ mod codec;
 pub(in crate::p2p) use codec::*;
 
 const MAX_WORK_BODY_BYTES: usize = 64 * 1024;
-/// A committee is far smaller than this; the verifier enforces the real set.
-const MAX_CERTIFICATE_SIGNERS: u32 = 128;
+const MAX_CERTIFICATE_SIGNERS: u32 = tenrai_primitives::params::staking::MAX_VALIDATOR_RECORDS;
 const MAX_CERTIFICATE_BYTES: usize = 1 << 20;
 const MAX_TRANSACTION_BYTES: usize = MAX_WIRE_BYTES;
 
-// The frame bound caps a cut range before it reaches consensus replay.
-pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+// Cut responses can include availability, precommit, transition and lock certificates.
+pub(super) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_WORK_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// One bridge range signed by at most every member of the widest committee.
 pub(super) const MAX_SNAPSHOT_BRIDGE_VOTE_BYTES: usize = SNAPSHOT_BRIDGE_BODY_BYTES
     + 4
     + MAX_CERTIFICATE_SIGNERS as usize * SNAPSHOT_BRIDGE_CERTIFICATE_SIGNATURE_BYTES;
 /// A stored one-link bridge: the target certificate, the range certificate and the committee
 /// they are checked against, all inside one frame.
-pub(super) const MAX_SNAPSHOT_BRIDGE_BYTES: usize = MAX_FRAME_BYTES - 16;
+pub(super) const MAX_SNAPSHOT_BRIDGE_BYTES: usize = 3 * 1024 * 1024;
 pub(super) const MAX_CUTS: u16 = 4;
 const CUT_RANGE_HEADER_BYTES: usize = 1 + size_of::<u16>();
 // Sized by the largest registration cap, not the queue.
@@ -54,9 +54,10 @@ pub(super) const MAX_WORK_ITEM_BYTES: usize =
     WORK_HEADER_BYTES + size_of::<u32>() + MAX_WORK_BODY_BYTES;
 // As many blocks as one frame holds at the largest body; today's 46 KiB blocks stay under 1.4 MiB.
 pub(super) const MAX_WORK_RESPONSE_ITEMS: usize =
-    (MAX_FRAME_BYTES - WORK_RESPONSE_HEADER_BYTES) / MAX_WORK_ITEM_BYTES;
+    (MAX_WORK_FRAME_BYTES - WORK_RESPONSE_HEADER_BYTES) / MAX_WORK_ITEM_BYTES;
 const _: () = assert!(
-    WORK_RESPONSE_HEADER_BYTES + MAX_WORK_RESPONSE_ITEMS * MAX_WORK_ITEM_BYTES <= MAX_FRAME_BYTES
+    WORK_RESPONSE_HEADER_BYTES + MAX_WORK_RESPONSE_ITEMS * MAX_WORK_ITEM_BYTES
+        <= MAX_WORK_FRAME_BYTES
 );
 // A GetWork request must fit in one Work response.
 pub(super) const MAX_WORK_IDS: usize = MAX_WORK_RESPONSE_ITEMS;
@@ -78,7 +79,7 @@ pub(super) const MAX_PRIVATE_INVENTORY_IDS: usize = 64;
 pub(super) const MAX_PRIVATE_FETCH_IDS: usize = 8;
 /// One answer holds what fits one frame, at least one statement of the release profile.
 pub(super) const MAX_PRIVATE_ITEMS_BYTES: usize =
-    MAX_FRAME_BYTES - (3 + MAX_PRIVATE_FETCH_IDS * (Tsp2ItemId::BYTES + size_of::<u32>()));
+    MAX_WORK_FRAME_BYTES - (3 + MAX_PRIVATE_FETCH_IDS * (Tsp2ItemId::BYTES + size_of::<u32>()));
 pub(super) const MAX_PEER_ADVERTISEMENTS: usize = 16;
 pub(crate) const MAX_PEER_ADDRESSES: usize = 4;
 pub(super) const MAX_AUTH_FRAME_BYTES: usize =

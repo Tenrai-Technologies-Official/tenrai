@@ -299,3 +299,6 @@ fn cut_phase_budget() {
         }
     }
 }
+
+#[path = "committee_load.rs"]
+mod committee_load;

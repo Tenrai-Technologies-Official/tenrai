@@ -111,6 +111,19 @@ impl RuleSetParameters {
     pub const fn pos_rules_version(self) -> u16 {
         self.pos_rules_version
     }
+    /// V1 masks remain canonical for committees with at most 64 seats.
+    pub const fn for_committee(self, seats: u32) -> Self {
+        if seats > 64 {
+            Self {
+                attendance_rules_version: 2,
+                maximum_attendance_members: super::staking::MAX_VALIDATOR_RECORDS as u16,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     pub const fn attendance_rules_version(self) -> u16 {
         self.attendance_rules_version
     }
@@ -326,7 +339,12 @@ impl RuleSetParameters {
 
         match self.format {
             // V1 record codecs have fixed layouts.
-            RuleSetFormat::V1 if self != Self::v1() => Err(RuleSetParametersError::V1Mutation),
+            RuleSetFormat::V1
+                if self != Self::v1()
+                    && self != Self::v1().for_committee(super::staking::MAX_VALIDATOR_RECORDS) =>
+            {
+                Err(RuleSetParametersError::V1Mutation)
+            }
             RuleSetFormat::V1 => Ok(()),
         }
     }

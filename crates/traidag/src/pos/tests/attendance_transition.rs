@@ -235,7 +235,7 @@ fn an_epoch_boundary_summarizes_the_outgoing_committee_and_opens_the_incoming_on
         incoming.members_root().unwrap(),
         2,
     ));
-    assert!(active.slot_claims().iter().all(|claims| *claims == 0));
+    assert!(active.slot_claims().iter().all(|claims| claims.is_empty()));
 }
 
 #[test]

@@ -9,7 +9,7 @@ use tenrai_traidag::{
     CertifiedSnapshotBridge, CertifiedSnapshotBridgeLimits, FinalityTracker,
     TrustedGenesisFinalityBundle,
 };
-const MAX_FINALITY_BYTES: usize = 1 << 20;
+const MAX_FINALITY_BYTES: usize = 3 << 20;
 fn refused(e: impl ToString) -> ServiceError {
     ServiceError::Document(e.to_string())
 }

@@ -58,6 +58,12 @@ pub const MAINNET: ConsensusParams = ConsensusParams {
     private_transfers: true,
 };
 
+/// Available to the release schedule without changing any genesis profile.
+pub const MAINNET_COMMITTEE_256: ConsensusParams = ConsensusParams {
+    max_active_validators: super::staking::MAX_VALIDATOR_RECORDS,
+    ..MAINNET
+};
+
 /// Runs the mainnet values but private transfers, which are decided for testnet on its own.
 pub const TESTNET: ConsensusParams = ConsensusParams {
     private_transfers: false,
@@ -125,7 +131,7 @@ impl ScheduledUpgrade {
             height,
             protocol_version,
             params,
-            rule_set: RuleSetParameters::v1(),
+            rule_set: RuleSetParameters::v1().for_committee(params.max_active_validators),
         }
     }
 

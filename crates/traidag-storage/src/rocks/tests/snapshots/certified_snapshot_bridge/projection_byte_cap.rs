@@ -177,7 +177,7 @@ fn a_genuine_full_segment_is_served_in_byte_bounded_verifiable_prefixes_without_
     let rules = profile.into();
     let standard = CertifiedSnapshotBridgeLimits::standard();
     let original_bytes = bridge.encode(rules, standard).unwrap();
-    assert!(original_bytes.len() > TraiDagStore::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES);
+    assert!(original_bytes.len() > 768 * 1024);
     let path = test_directory("bridge-prefix-byte-cap");
     let store = TraiDagStore::open_with_genesis(&path, genesis).unwrap();
     let stored = store
@@ -202,7 +202,7 @@ fn a_genuine_full_segment_is_served_in_byte_bounded_verifiable_prefixes_without_
             .unwrap();
         assert_eq!(source, after);
         assert!(target.height() > source.height());
-        assert!(bytes.len() <= TraiDagStore::MAX_SNAPSHOT_BRIDGE_RESPONSE_BYTES);
+        assert!(bytes.len() <= 768 * 1024);
         let prefix = CertifiedSnapshotBridge::decode(rules, &bytes, standard).unwrap();
         assert!(!prefix.links().is_empty());
         assert!(prefix.links().len() < 64);

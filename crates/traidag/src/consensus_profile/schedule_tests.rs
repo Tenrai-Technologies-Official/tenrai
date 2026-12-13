@@ -623,3 +623,59 @@ fn private_transfers_run_from_the_genesis_of_mainnet() {
         "private transfers stay once they ran"
     );
 }
+
+#[test]
+fn committee_upgrade_keeps_the_genesis_profile_and_all_weight_rules() {
+    use tenrai_primitives::params::consensus::{MAINNET_COMMITTEE_256, ScheduledUpgrade};
+    let network = Network::Mainnet;
+    let base = ConsensusProfile::for_network(network, identity()).unwrap();
+    let upgrade = ScheduledUpgrade::v1(42, GENESIS_PROTOCOL_VERSION + 1, MAINNET_COMMITTEE_256);
+    let next = ConsensusProfile::upgrade_for(
+        network,
+        identity(),
+        upgrade.params(),
+        upgrade.rule_set(),
+        upgrade.protocol_version(),
+    )
+    .unwrap();
+    let schedule = RuleSchedule::new(base, [(upgrade.height(), next)]).unwrap();
+    assert_eq!(schedule.at(41).params_hash(), base.params_hash());
+    assert_eq!(schedule.at(41).committee_limits().max_active_validators, 64);
+    assert_eq!(
+        schedule.at(42).committee_limits().max_active_validators,
+        256
+    );
+    assert_eq!(
+        schedule.at(42).committee_limits().required_coverage_bps,
+        8_000
+    );
+    assert_eq!(
+        schedule
+            .at(42)
+            .rule_set_parameters()
+            .attendance_rules_version(),
+        2
+    );
+    assert_eq!(schedule.at(42).operating_work(), base.operating_work());
+    assert_ne!(schedule.at(42).params_hash(), base.params_hash());
+    assert!(
+        ConsensusProfile::upgrade_for(
+            network,
+            identity(),
+            upgrade.params(),
+            RuleSetParameters::v1(),
+            upgrade.protocol_version()
+        )
+        .is_err()
+    );
+    assert!(
+        ConsensusProfile::upgrade_for(
+            network,
+            identity(),
+            upgrade.params(),
+            upgrade.rule_set(),
+            GENESIS_PROTOCOL_VERSION
+        )
+        .is_err()
+    );
+}

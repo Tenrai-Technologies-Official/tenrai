@@ -69,7 +69,7 @@ const _: () = {
     assert!(STAKE_STATE_MAP.max_value_bytes() == 238);
     assert!(VALIDATOR_POSITION_INDEX_MAP.max_value_bytes() == 48);
     assert!(EPOCH_STATE_MAP.max_value_bytes() == 415);
-    assert!(ATTENDANCE_STATE_MAP.max_value_bytes() == 3_187);
+    assert!(ATTENDANCE_STATE_MAP.max_value_bytes() == 12_428);
     assert!(SETTLEMENT_ANCHOR_MAP.max_value_bytes() == 263);
     assert!(SETTLEMENT_STAKE_POOL_MAP.max_value_bytes() == 123);
     assert!(SETTLEMENT_SLASH_FORFEITURE_MAP.max_value_bytes() == 238);

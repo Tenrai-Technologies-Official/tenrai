@@ -6,12 +6,13 @@ use crate::patricia::{
 };
 use crate::state::StateNodeClosureSink;
 use crate::{CanonicalDecodeError, Decoder, Encoder};
+use tenrai_primitives::member_bits::{MEMBER_WORDS, MemberBits};
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use thiserror::Error;
 
 pub const ATTENDANCE_SLOTS_PER_EPOCH: usize = 12;
 pub const MIN_ATTENDANCE_SLOTS_PER_EPOCH: usize = 9;
-pub const MAX_ATTENDANCE_MEMBERS: usize = 64;
+pub const MAX_ATTENDANCE_MEMBERS: usize = tenrai_primitives::member_bits::MAX_MEMBERS;
 
 pub const ATTENDANCE_STATE_MAP_DOMAIN: &[u8] = b"TRAI_ATTENDANCE_STATE_MAP_V1";
 pub const ATTENDANCE_STATE_KEY_DOMAIN: &[u8] = b"TRAI_ATTENDANCE_STATE_KEY_V1";
@@ -21,9 +22,27 @@ pub const EPOCH_ATTENDANCE_SUMMARY_RECORD_VERSION: u16 = 1;
 
 pub const ATTENDANCE_WINDOW_RECORD_BYTES: usize =
     2 + 8 + 48 + 48 + 1 + (8 * ATTENDANCE_SLOTS_PER_EPOCH);
-pub const EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES: usize =
-    2 + 8 + 48 + 48 + 1 + 8 + (48 * MAX_ATTENDANCE_MEMBERS);
-pub const MAX_ATTENDANCE_STATE_RECORD_BYTES: usize = EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES;
+pub const EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES: usize = 2 + 8 + 48 + 48 + 1 + 8 + (48 * 64);
+const WIDE_VERSION: u16 = 2;
+const WIDE_HEADER_BYTES: usize = 2 + 8 + 48 + 48 + 2;
+const WIDE_WINDOW_BYTES: usize = WIDE_HEADER_BYTES + 8 * MEMBER_WORDS * ATTENDANCE_SLOTS_PER_EPOCH;
+pub const MAX_ATTENDANCE_STATE_RECORD_BYTES: usize =
+    WIDE_HEADER_BYTES + 8 * MEMBER_WORDS + 48 * MAX_ATTENDANCE_MEMBERS;
+const _: () = assert!(WIDE_WINDOW_BYTES <= MAX_ATTENDANCE_STATE_RECORD_BYTES);
+
+fn decode_mask(decoder: &mut Decoder<'_>, wide: bool) -> Result<MemberBits, AttendanceError> {
+    let mut words = [0; MEMBER_WORDS];
+    for word in &mut words[..if wide { MEMBER_WORDS } else { 1 }] {
+        *word = decoder.u64()?;
+    }
+    Ok(MemberBits::from_words(words))
+}
+
+fn encode_mask(encoder: &mut Encoder, bits: MemberBits, wide: bool) {
+    for word in &bits.words()[..if wide { MEMBER_WORDS } else { 1 }] {
+        encoder.u64(*word);
+    }
+}
 
 pub const ATTENDANCE_STATE_UPDATE_LIMITS: OverlayLimits = OverlayLimits {
     max_nodes: 64,
@@ -31,7 +50,7 @@ pub const ATTENDANCE_STATE_UPDATE_LIMITS: OverlayLimits = OverlayLimits {
 };
 
 const _: () = assert!(MIN_ATTENDANCE_SLOTS_PER_EPOCH <= ATTENDANCE_SLOTS_PER_EPOCH);
-const _: () = assert!(MAX_ATTENDANCE_MEMBERS <= u64::BITS as usize);
+const _: () = assert!(MAX_ATTENDANCE_MEMBERS <= u8::MAX as usize + 1);
 const _: () = assert!(ATTENDANCE_WINDOW_RECORD_BYTES <= MAX_ATTENDANCE_STATE_RECORD_BYTES);
 
 const ACTIVE_WINDOW_KEY_TAG: &[u8] = b"active-window";
@@ -155,8 +174,8 @@ pub struct AttendanceWindow {
     epoch: u64,
     validator_set_id: Hash384,
     committee_members_root: Hash384,
-    member_count: u8,
-    slot_claims: [u64; ATTENDANCE_SLOTS_PER_EPOCH],
+    member_count: u16,
+    slot_claims: [MemberBits; ATTENDANCE_SLOTS_PER_EPOCH],
 }
 
 impl AttendanceWindow {
@@ -164,7 +183,7 @@ impl AttendanceWindow {
         epoch: u64,
         validator_set_id: Hash384,
         committee_members_root: Hash384,
-        member_count: u8,
+        member_count: u16,
     ) -> Result<Self, AttendanceError> {
         validate_committee(validator_set_id, committee_members_root, member_count)?;
         Ok(Self {
@@ -172,25 +191,40 @@ impl AttendanceWindow {
             validator_set_id,
             committee_members_root,
             member_count,
-            slot_claims: [0; ATTENDANCE_SLOTS_PER_EPOCH],
+            slot_claims: [MemberBits::EMPTY; ATTENDANCE_SLOTS_PER_EPOCH],
         })
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AttendanceError> {
-        let bytes: [u8; ATTENDANCE_WINDOW_RECORD_BYTES] = bytes
-            .try_into()
-            .map_err(|_| AttendanceError::WindowRecordLength)?;
-        let mut decoder = Decoder::new(&bytes);
-        if decoder.u16()? != ATTENDANCE_WINDOW_RECORD_VERSION {
+        let wide = match bytes.len() {
+            ATTENDANCE_WINDOW_RECORD_BYTES => false,
+            WIDE_WINDOW_BYTES => true,
+            _ => return Err(AttendanceError::WindowRecordLength),
+        };
+        let mut decoder = Decoder::new(bytes);
+        if decoder.u16()?
+            != if wide {
+                WIDE_VERSION
+            } else {
+                ATTENDANCE_WINDOW_RECORD_VERSION
+            }
+        {
             return Err(AttendanceError::WindowRecordVersion);
         }
         let epoch = decoder.u64()?;
         let validator_set_id = decoder.hash384()?;
         let committee_members_root = decoder.hash384()?;
-        let member_count = decoder.u8()?;
-        let mut slot_claims = [0_u64; ATTENDANCE_SLOTS_PER_EPOCH];
+        let member_count = if wide {
+            decoder.u16()?
+        } else {
+            u16::from(decoder.u8()?)
+        };
+        if wide != (member_count > 64) || member_count as usize > MAX_ATTENDANCE_MEMBERS {
+            return Err(AttendanceError::MemberLimit);
+        }
+        let mut slot_claims = [MemberBits::EMPTY; ATTENDANCE_SLOTS_PER_EPOCH];
         for claims in &mut slot_claims {
-            *claims = decoder.u64()?;
+            *claims = decode_mask(&mut decoder, wide)?;
         }
         decoder.ensure_finished()?;
 
@@ -205,20 +239,26 @@ impl AttendanceWindow {
         Ok(window)
     }
 
-    pub fn to_bytes(&self) -> [u8; ATTENDANCE_WINDOW_RECORD_BYTES] {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let wide = self.member_count > 64;
         let mut encoder = Encoder::default();
-        encoder.u16(ATTENDANCE_WINDOW_RECORD_VERSION);
+        encoder.u16(if wide {
+            WIDE_VERSION
+        } else {
+            ATTENDANCE_WINDOW_RECORD_VERSION
+        });
         encoder.u64(self.epoch);
         encoder.hash384(self.validator_set_id);
         encoder.hash384(self.committee_members_root);
-        encoder.u8(self.member_count);
-        for claims in self.slot_claims {
-            encoder.u64(claims);
+        if wide {
+            encoder.u16(self.member_count);
+        } else {
+            encoder.u8(self.member_count as u8);
         }
-        encoder
-            .finish()
-            .try_into()
-            .expect("fixed attendance window encoding length")
+        for claims in self.slot_claims {
+            encode_mask(&mut encoder, claims, wide);
+        }
+        encoder.finish()
     }
 
     pub const fn epoch(&self) -> u64 {
@@ -233,11 +273,11 @@ impl AttendanceWindow {
         self.committee_members_root
     }
 
-    pub const fn member_count(&self) -> u8 {
+    pub const fn member_count(&self) -> u16 {
         self.member_count
     }
 
-    pub const fn slot_claims(&self) -> &[u64; ATTENDANCE_SLOTS_PER_EPOCH] {
+    pub const fn slot_claims(&self) -> &[MemberBits; ATTENDANCE_SLOTS_PER_EPOCH] {
         &self.slot_claims
     }
 
@@ -246,7 +286,7 @@ impl AttendanceWindow {
         epoch: u64,
         validator_set_id: Hash384,
         committee_members_root: Hash384,
-        member_count: u8,
+        member_count: u16,
     ) -> bool {
         self.epoch == epoch
             && self.validator_set_id == validator_set_id
@@ -260,38 +300,38 @@ impl AttendanceWindow {
         member_index: u8,
         slot: u8,
     ) -> Result<AttendanceClaim, AttendanceError> {
-        let bit = self.member_bit(member_index)?;
+        let index = self.checked_index(member_index)?;
         let claims = self
             .slot_claims
             .get_mut(slot as usize)
             .ok_or(AttendanceError::Slot)?;
-        if *claims & bit != 0 {
+        if claims.contains(index) {
             return Ok(AttendanceClaim::Duplicate);
         }
-        *claims |= bit;
+        claims.insert(index);
         Ok(AttendanceClaim::Recorded)
     }
 
     pub fn claimed(&self, member_index: u8, slot: u8) -> Result<bool, AttendanceError> {
-        let bit = self.member_bit(member_index)?;
+        let index = self.checked_index(member_index)?;
         let claims = self
             .slot_claims
             .get(slot as usize)
             .ok_or(AttendanceError::Slot)?;
-        Ok(*claims & bit != 0)
+        Ok(claims.contains(index))
     }
 
-    pub fn qualified_members(&self) -> u64 {
-        let mut qualified = 0_u64;
+    pub fn qualified_members(&self) -> MemberBits {
+        let mut qualified = MemberBits::EMPTY;
         for member_index in 0..self.member_count {
-            let bit = 1_u64 << member_index;
+            let index = usize::from(member_index);
             let claims = self
                 .slot_claims
                 .iter()
-                .filter(|slot| **slot & bit != 0)
+                .filter(|slot| slot.contains(index))
                 .count();
             if claims >= MIN_ATTENDANCE_SLOTS_PER_EPOCH {
-                qualified |= bit;
+                qualified.insert(index);
             }
         }
         qualified
@@ -312,11 +352,11 @@ impl AttendanceWindow {
         })
     }
 
-    fn member_bit(&self, member_index: u8) -> Result<u64, AttendanceError> {
-        if member_index >= self.member_count {
+    fn checked_index(&self, member_index: u8) -> Result<usize, AttendanceError> {
+        if u16::from(member_index) >= self.member_count {
             return Err(AttendanceError::Member);
         }
-        Ok(1_u64 << member_index)
+        Ok(usize::from(member_index))
     }
 
     fn validate(&self) -> Result<(), AttendanceError> {
@@ -325,11 +365,11 @@ impl AttendanceWindow {
             self.committee_members_root,
             self.member_count,
         )?;
-        if self
-            .slot_claims
-            .iter()
-            .any(|claims| *claims & !member_mask(self.member_count) != 0)
-        {
+        if self.slot_claims.iter().any(|claims| {
+            !claims
+                .without(MemberBits::below(self.member_count as usize))
+                .is_empty()
+        }) {
             return Err(AttendanceError::ClaimBits);
         }
         Ok(())
@@ -342,27 +382,42 @@ pub struct EpochAttendanceSummary {
     epoch: u64,
     validator_set_id: Hash384,
     committee_members_root: Hash384,
-    member_count: u8,
-    qualified_members: u64,
+    member_count: u16,
+    qualified_members: MemberBits,
     member_ids: [Hash384; MAX_ATTENDANCE_MEMBERS],
 }
 
 impl EpochAttendanceSummary {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AttendanceError> {
-        let bytes: [u8; EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES] = bytes
-            .try_into()
-            .map_err(|_| AttendanceError::SummaryRecordLength)?;
-        let mut decoder = Decoder::new(&bytes);
-        if decoder.u16()? != EPOCH_ATTENDANCE_SUMMARY_RECORD_VERSION {
+        let wide = match bytes.len() {
+            EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES => false,
+            MAX_ATTENDANCE_STATE_RECORD_BYTES => true,
+            _ => return Err(AttendanceError::SummaryRecordLength),
+        };
+        let mut decoder = Decoder::new(bytes);
+        if decoder.u16()?
+            != if wide {
+                WIDE_VERSION
+            } else {
+                EPOCH_ATTENDANCE_SUMMARY_RECORD_VERSION
+            }
+        {
             return Err(AttendanceError::SummaryRecordVersion);
         }
         let epoch = decoder.u64()?;
         let validator_set_id = decoder.hash384()?;
         let committee_members_root = decoder.hash384()?;
-        let member_count = decoder.u8()?;
-        let qualified_members = decoder.u64()?;
+        let member_count = if wide {
+            decoder.u16()?
+        } else {
+            u16::from(decoder.u8()?)
+        };
+        if wide != (member_count > 64) || member_count as usize > MAX_ATTENDANCE_MEMBERS {
+            return Err(AttendanceError::MemberLimit);
+        }
+        let qualified_members = decode_mask(&mut decoder, wide)?;
         let mut member_ids = [Hash384::ZERO; MAX_ATTENDANCE_MEMBERS];
-        for member_id in &mut member_ids {
+        for member_id in &mut member_ids[..if wide { MAX_ATTENDANCE_MEMBERS } else { 64 }] {
             *member_id = decoder.hash384()?;
         }
         decoder.ensure_finished()?;
@@ -379,21 +434,27 @@ impl EpochAttendanceSummary {
         Ok(summary)
     }
 
-    pub fn to_bytes(&self) -> [u8; EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES] {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let wide = self.member_count > 64;
         let mut encoder = Encoder::default();
-        encoder.u16(EPOCH_ATTENDANCE_SUMMARY_RECORD_VERSION);
+        encoder.u16(if wide {
+            WIDE_VERSION
+        } else {
+            EPOCH_ATTENDANCE_SUMMARY_RECORD_VERSION
+        });
         encoder.u64(self.epoch);
         encoder.hash384(self.validator_set_id);
         encoder.hash384(self.committee_members_root);
-        encoder.u8(self.member_count);
-        encoder.u64(self.qualified_members);
-        for member_id in self.member_ids {
-            encoder.hash384(member_id);
+        if wide {
+            encoder.u16(self.member_count);
+        } else {
+            encoder.u8(self.member_count as u8);
         }
-        encoder
-            .finish()
-            .try_into()
-            .expect("fixed attendance summary encoding length")
+        encode_mask(&mut encoder, self.qualified_members, wide);
+        for member_id in &self.member_ids[..if wide { MAX_ATTENDANCE_MEMBERS } else { 64 }] {
+            encoder.hash384(*member_id);
+        }
+        encoder.finish()
     }
 
     pub const fn epoch(&self) -> u64 {
@@ -408,20 +469,20 @@ impl EpochAttendanceSummary {
         self.committee_members_root
     }
 
-    pub const fn member_count(&self) -> u8 {
+    pub const fn member_count(&self) -> u16 {
         self.member_count
     }
 
-    pub const fn qualified_members(&self) -> u64 {
+    pub const fn qualified_members(&self) -> MemberBits {
         self.qualified_members
     }
 
-    pub fn qualified_member_count(&self) -> u8 {
-        self.qualified_members.count_ones() as u8
+    pub fn qualified_member_count(&self) -> u16 {
+        self.qualified_members.len() as u16
     }
 
     pub fn is_qualified(&self, member_index: u8) -> bool {
-        member_index < self.member_count && self.qualified_members & (1_u64 << member_index) != 0
+        self.qualified_members.contains(usize::from(member_index))
     }
 
     pub fn member_ids(&self) -> &[Hash384] {
@@ -447,7 +508,11 @@ impl EpochAttendanceSummary {
             self.committee_members_root,
             self.member_count,
         )?;
-        if self.qualified_members & !member_mask(self.member_count) != 0 {
+        if !self
+            .qualified_members
+            .without(MemberBits::below(self.member_count as usize))
+            .is_empty()
+        {
             return Err(AttendanceError::QualifiedBits);
         }
         validate_member_ids(self.member_count, &self.member_ids)
@@ -562,7 +627,7 @@ impl AttendanceState {
                 .slot_claims()
                 .iter()
                 .zip(window.slot_claims())
-                .any(|(before, after)| *before & !*after != 0)
+                .any(|(before, after)| !before.without(*after).is_empty())
             {
                 return Err(AttendanceError::ClaimRegression);
             }
@@ -595,7 +660,11 @@ impl AttendanceState {
         if next_window.epoch() != successor_epoch {
             return Err(AttendanceError::SuccessorEpoch);
         }
-        if next_window.slot_claims().iter().any(|claims| *claims != 0) {
+        if next_window
+            .slot_claims()
+            .iter()
+            .any(|claims| !claims.is_empty())
+        {
             return Err(AttendanceError::SuccessorClaims);
         }
         let summary = active.summarize(member_ids)?;
@@ -653,11 +722,11 @@ fn latest_summary_key() -> Key {
 }
 
 fn window_value(window: &AttendanceWindow) -> MapValue {
-    MapValue::new(window.to_bytes().to_vec(), 0)
+    MapValue::new(window.to_bytes(), 0)
 }
 
 fn summary_value(summary: &EpochAttendanceSummary) -> MapValue {
-    MapValue::new(summary.to_bytes().to_vec(), 0)
+    MapValue::new(summary.to_bytes(), 0)
 }
 
 fn decode_window_value(value: &MapValue) -> Result<AttendanceWindow, AttendanceError> {
@@ -674,18 +743,10 @@ fn decode_summary_value(value: &MapValue) -> Result<EpochAttendanceSummary, Atte
     EpochAttendanceSummary::from_bytes(value.bytes())
 }
 
-fn member_mask(member_count: u8) -> u64 {
-    if member_count as usize == MAX_ATTENDANCE_MEMBERS {
-        u64::MAX
-    } else {
-        (1_u64 << member_count) - 1
-    }
-}
-
 fn validate_committee(
     validator_set_id: Hash384,
     committee_members_root: Hash384,
-    member_count: u8,
+    member_count: u16,
 ) -> Result<(), AttendanceError> {
     if validator_set_id == Hash384::ZERO {
         return Err(AttendanceError::ZeroValidatorSet);
@@ -703,7 +764,7 @@ fn validate_committee(
 }
 
 fn validate_member_ids(
-    member_count: u8,
+    member_count: u16,
     member_ids: &[Hash384; MAX_ATTENDANCE_MEMBERS],
 ) -> Result<(), AttendanceError> {
     let count = member_count as usize;

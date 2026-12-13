@@ -212,7 +212,7 @@ fn reports_cannot_name_members_outside_the_committee() {
         1,
         RouteState {
             reach: vec![1, 0],
-            wants: Members::from_bits(u64::MAX),
+            wants: Members::below(MAX_ROUTED_MEMBERS),
             aggregates: true,
         },
     );

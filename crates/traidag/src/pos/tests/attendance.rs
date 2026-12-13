@@ -7,12 +7,12 @@ fn hash(byte: u8) -> Hash384 {
 fn member_ids(count: usize) -> [Hash384; MAX_ATTENDANCE_MEMBERS] {
     let mut ids = [Hash384::ZERO; MAX_ATTENDANCE_MEMBERS];
     for (index, id) in ids.iter_mut().take(count).enumerate() {
-        *id = hash((index + 1) as u8);
+        id.0[..2].copy_from_slice(&((index + 1) as u16).to_be_bytes());
     }
     ids
 }
 
-fn window(member_count: u8) -> AttendanceWindow {
+fn window(member_count: u16) -> AttendanceWindow {
     AttendanceWindow::new(7, hash(91), hash(92), member_count).unwrap()
 }
 
@@ -97,7 +97,7 @@ fn summary_uses_the_fixed_threshold_and_preserves_committee_binding() {
     let ids = member_ids(3);
     let summary = window.summarize(ids).unwrap();
 
-    assert_eq!(summary.qualified_members(), 1);
+    assert_eq!(summary.qualified_members(), MemberBits::below(1));
     assert_eq!(summary.qualified_member_count(), 1);
     assert!(summary.is_qualified(0));
     assert!(!summary.is_qualified(1));
@@ -213,7 +213,7 @@ fn close_replaces_the_summary_and_opens_an_empty_successor() {
     assert_eq!(summary.epoch(), 7);
     assert!(summary.is_qualified(0));
     assert_eq!(records.active_window(), Some(&next));
-    assert!(next.slot_claims().iter().all(|claims| *claims == 0));
+    assert!(next.slot_claims().iter().all(|claims| claims.is_empty()));
     assert_eq!(AttendanceState::from_root(root).load(&store), Ok(records));
 }
 
@@ -233,4 +233,62 @@ fn attendance_state_rejects_a_summary_without_an_active_window() {
         state.load(&store),
         Err(AttendanceError::MissingActiveWindow)
     );
+}
+
+#[test]
+fn committee_resizes_keep_exact_counts_and_canonical_masks() {
+    for size in [1_u16, 64, 65, 128, 129, 205, 255, 256, 64, 1] {
+        let mut active = window(size);
+        for index in 0..size {
+            for slot in 0..MIN_ATTENDANCE_SLOTS_PER_EPOCH as u8 {
+                assert_eq!(
+                    active.claim(index as u8, slot),
+                    Ok(AttendanceClaim::Recorded)
+                );
+            }
+        }
+        let bytes = active.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            if size <= 64 {
+                ATTENDANCE_WINDOW_RECORD_BYTES
+            } else {
+                WIDE_WINDOW_BYTES
+            }
+        );
+        assert_eq!(AttendanceWindow::from_bytes(&bytes).unwrap(), active);
+        let summary = active.summarize(member_ids(size as usize)).unwrap();
+        assert_eq!(summary.qualified_member_count(), size);
+        let bytes = summary.to_bytes();
+        assert_eq!(EpochAttendanceSummary::from_bytes(&bytes).unwrap(), summary);
+        assert!(summary.is_qualified((size - 1) as u8));
+    }
+    assert_eq!(
+        AttendanceWindow::new(1, hash(1), hash(2), 257),
+        Err(AttendanceError::MemberLimit)
+    );
+}
+
+#[test]
+fn wide_records_reject_aliases_and_padding() {
+    let mut bytes = window(65).to_bytes();
+    bytes[WIDE_HEADER_BYTES + 8] = 0x80;
+    assert_eq!(
+        AttendanceWindow::from_bytes(&bytes),
+        Err(AttendanceError::ClaimBits)
+    );
+    bytes[WIDE_HEADER_BYTES + 8] = 0;
+    bytes[WIDE_HEADER_BYTES - 1] = 64;
+    assert_eq!(
+        AttendanceWindow::from_bytes(&bytes),
+        Err(AttendanceError::MemberLimit)
+    );
+    let mut bytes = window(129).summarize(member_ids(129)).unwrap().to_bytes();
+    bytes[WIDE_HEADER_BYTES + 24] = 1;
+    assert_eq!(
+        EpochAttendanceSummary::from_bytes(&bytes),
+        Err(AttendanceError::QualifiedBits)
+    );
+    bytes.truncate(EPOCH_ATTENDANCE_SUMMARY_RECORD_BYTES);
+    assert!(EpochAttendanceSummary::from_bytes(&bytes).is_err());
 }

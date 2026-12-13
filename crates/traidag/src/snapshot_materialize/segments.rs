@@ -505,7 +505,7 @@ pub(super) fn validate_retained_attendance_summaries<R: NodeReader>(
             let committee = members
                 .get(&historical.committee_members_root())
                 .ok_or(SnapshotSemanticError::CommitteeFrames)?;
-            let member_count = u8::try_from(committee.len())
+            let member_count = u16::try_from(committee.len())
                 .map_err(|_| SnapshotSemanticError::CommitteeFrames)?;
             if !active.matches_committee(
                 active.epoch(),

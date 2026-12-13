@@ -16,7 +16,7 @@ fn update(size: usize) -> RouteUpdate {
 
 #[test]
 fn updates_round_trip_up_to_the_largest_committee() {
-    for size in [1, 4, MAX_ROUTED_MEMBERS] {
+    for size in [1, 4, 64, 65, 128, 205, 255, MAX_ROUTED_MEMBERS] {
         let update = update(size);
         let bytes = update.encode();
         assert!(bytes.len() <= MAX_ROUTE_UPDATE_BYTES);
@@ -42,5 +42,21 @@ fn malformed_updates_are_rejected() {
         [bytes.as_slice(), &[0]].concat(),
     ] {
         assert!(RouteUpdate::decode(&bytes).is_err());
+    }
+}
+
+#[test]
+fn wide_route_masks_reject_non_members_and_truncation() {
+    let bytes = update(129).encode();
+    for size in [0u16, 64, 257, u16::MAX] {
+        let mut bad = bytes.clone();
+        bad[57..59].copy_from_slice(&size.to_be_bytes());
+        assert!(RouteUpdate::decode(&bad).is_err());
+    }
+    let mut bad = bytes.clone();
+    bad[HEADER_BYTES + 1 + 129 + 24] = 0x80;
+    assert!(RouteUpdate::decode(&bad).is_err());
+    for end in 0..bytes.len() {
+        assert!(RouteUpdate::decode(&bytes[..end]).is_err());
     }
 }

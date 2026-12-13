@@ -140,10 +140,10 @@ impl PeerMessage {
             (_, true, 26) => private_ids(MAX_PRIVATE_FETCH_IDS),
             (PeerLane::Relay, false, 17) => MAX_TRANSACTION_RESPONSE_BYTES,
             (PeerLane::Relay, false, 24) => TAG + 1 + size_of::<u32>() + MAX_SNAPSHOT_BRIDGE_BYTES,
-            (PeerLane::Sync, false, 3 | 6)
-            | (PeerLane::Relay, true, 4)
-            | (PeerLane::Relay, false, 19 | 21)
-            | (_, false, 27) => MAX_FRAME_BYTES,
+            (PeerLane::Sync, false, 3) | (PeerLane::Relay, true, 4) => MAX_FRAME_BYTES,
+            (PeerLane::Sync, false, 6) | (PeerLane::Relay, false, 19 | 21) | (_, false, 27) => {
+                MAX_WORK_FRAME_BYTES
+            }
             _ => return None,
         };
         Some(maximum.min(MAX_FRAME_BYTES))
@@ -413,7 +413,7 @@ impl PeerMessage {
                 }
                 let votes = SnapshotBridgeCertificate::decode(
                     reader.bytes(length)?,
-                    MAX_CERTIFICATE_SIGNERS,
+                    limits.max_availability_signers,
                 )
                 .map_err(|_| DecodeError::InvalidField("snapshot bridge votes"))?;
                 Self::SnapshotBridgeVotes(Box::new(votes))

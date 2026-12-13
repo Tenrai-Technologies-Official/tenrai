@@ -41,7 +41,7 @@ pub(super) const DIRECT_MAX_NEGOTIATING_INBOUND_STREAMS: usize = 32;
 // Every relay and sync request both peers may have open, see the behaviour's limits.
 pub(super) const DIRECT_MAX_MULTIPLEXED_STREAMS: usize = 64;
 pub(super) const DIRECT_QUIC_MAX_CONCURRENT_STREAMS: u32 = DIRECT_MAX_MULTIPLEXED_STREAMS as u32;
-pub(super) const DIRECT_QUIC_MAX_STREAM_DATA: u32 = 2 * 1024 * 1024;
+pub(super) const DIRECT_QUIC_MAX_STREAM_DATA: u32 = super::wire::MAX_FRAME_BYTES as u32;
 pub(super) const DIRECT_QUIC_MAX_CONNECTION_DATA: u32 = 8 * 1024 * 1024;
 pub(super) const DIRECT_QUIC_IDLE_TIMEOUT_MILLIS: u32 = 30_000;
 pub(super) const DIRECT_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);

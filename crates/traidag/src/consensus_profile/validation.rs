@@ -379,12 +379,18 @@ fn required_work_batch_capacity(
 
 pub(super) fn validate_public_committee(
     network: crate::Network,
+    version: u16,
     committee: CommitteeLimits,
 ) -> Result<(), ConsensusProfileError> {
     if network == crate::Network::Development {
         return Ok(());
     }
-    if committee.max_active_validators != network.params().max_active_validators {
+    let known_upgrade = version > crate::GENESIS_PROTOCOL_VERSION
+        && network
+            .known_params()
+            .iter()
+            .any(|params| params.max_active_validators == committee.max_active_validators);
+    if !known_upgrade && committee.max_active_validators != network.params().max_active_validators {
         return Err(ConsensusProfileError::PublicCommitteeSize);
     }
     if committee.required_coverage_bps != consensus::REQUIRED_COVERAGE_BPS {

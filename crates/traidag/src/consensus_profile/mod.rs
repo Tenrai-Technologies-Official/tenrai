@@ -174,7 +174,7 @@ impl ConsensusProfile {
             committee,
             emission,
             StakeAdmissionPolicy::tenrai(),
-            RuleSetParameters::v1(),
+            RuleSetParameters::v1().for_committee(committee.max_active_validators),
             registration_window_version,
             controller_segment_id,
         )
@@ -204,7 +204,7 @@ impl ConsensusProfile {
             committee,
             emission,
             stake_admission,
-            RuleSetParameters::v1(),
+            RuleSetParameters::v1().for_committee(committee.max_active_validators),
             registration_window_version,
             controller_segment_id,
         )
@@ -257,6 +257,9 @@ impl ConsensusProfile {
         controller_segment_id: Hash384,
     ) -> Result<Self, ConsensusProfileError> {
         rule_set.validate()?;
+        if rule_set != RuleSetParameters::v1().for_committee(committee.max_active_validators) {
+            return Err(ConsensusProfileError::CommitteeSnapshotLimit);
+        }
         if rule_set.format() != RuleSetFormat::V1 {
             return Err(ConsensusProfileError::RuleSetFormat);
         }
@@ -320,7 +323,7 @@ impl ConsensusProfile {
         if committee.required_coverage_bps == 0 || committee.required_coverage_bps > 10_000 {
             return Err(ConsensusProfileError::CommitteeCoverage);
         }
-        validate_public_committee(network, committee)?;
+        validate_public_committee(network, execution_rules.protocol_version(), committee)?;
         if registration_window_version != REGISTRATION_WINDOW_VERSION {
             return Err(ConsensusProfileError::RegistrationWindowVersion);
         }

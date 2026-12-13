@@ -29,13 +29,11 @@ use tenrai_traidag::{ExecutionSet, FinalizedCutProof, tsp2::chain::private_execu
 use super::PrivateScan;
 use crate::{error::ApiError, text::parse_json};
 
-// At 64 members, a link is at most 682,131 bytes with both ML-DSA quorums,
-// committee endpoints and the epoch-state proof. JSON stays below 1.4 MB.
-// A cut proof is smaller. Fetch one link at a time to bound response size.
 mod registration;
 
-const MAX_FINALITY_JSON_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FINALITY_BYTES: usize = 1024 * 1024;
+// The signed response contains a hex-encoded bridge plus its metadata.
+const MAX_FINALITY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_FINALITY_JSON_BYTES: usize = 2 * MAX_FINALITY_BYTES + 64 * 1024;
 const MAX_CUT_JSON_BYTES: usize = 1024 * 1024;
 const MAX_ITEMS_JSON_BYTES: usize = 256 * 1024;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
