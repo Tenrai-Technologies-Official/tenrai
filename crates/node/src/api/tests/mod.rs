@@ -206,7 +206,7 @@ fn cut_intervals_average_the_finalization_times() {
     let mut meter = RateMeter::default();
     assert_eq!(meter.average_cut_interval_millis(), None);
     for index in 0..5 {
-        meter.record_cut(index + 1, 10_000 + index * 2_500, 3, 2);
+        meter.record_cut(index + 1, 10_000 + index * 2_500, 3, 2, None);
     }
     assert_eq!(meter.average_cut_interval_millis(), Some(2_500.0));
 }
@@ -224,7 +224,7 @@ fn block_rates_use_whole_cuts_across_wall_clock_boundaries() {
     .into_iter()
     .enumerate()
     {
-        meter.record_cut(index as u64 + 78_814, time, registered, executed);
+        meter.record_cut(index as u64 + 78_814, time, registered, executed, None);
     }
     let rate = |now| {
         meter
@@ -241,15 +241,80 @@ fn block_rates_use_whole_cuts_across_wall_clock_boundaries() {
 #[test]
 fn block_rates_do_not_bridge_missing_cuts_or_recount_duplicates() {
     let mut meter = RateMeter::default();
-    meter.record_cut(1, 10_000, 10, 5);
-    meter.record_cut(3, 15_000, 10, 5);
+    meter.record_cut(1, 10_000, 10, 5, Some(100.0));
+    meter.record_cut(3, 15_000, 10, 5, Some(100.0));
+    assert_eq!(meter.network_hashrate(15_000), 0.0);
     assert_eq!(meter.windows(15_000)[1].registered_blocks_per_second, 0.0);
-    meter.record_cut(4, 17_500, 20, 10);
-    meter.record_cut(4, 18_000, 100, 100);
+    meter.record_cut(4, 17_500, 20, 10, Some(200.0));
+    meter.record_cut(4, 18_000, 100, 100, Some(1_000.0));
+    assert_eq!(meter.network_hashrate(18_000), 80.0);
     assert_eq!(meter.windows(18_000)[1].registered_blocks_per_second, 8.0);
     assert_eq!(meter.average_cut_interval_millis(), Some(2_500.0));
-    meter.record_cut(5, 17_499, 10, 5);
+    meter.record_cut(5, 17_499, 10, 5, Some(100.0));
+    assert_eq!(meter.network_hashrate(17_500), 0.0);
     assert_eq!(meter.average_cut_interval_millis(), None);
+}
+
+#[test]
+fn hashrate_prices_each_registration_at_its_own_anchor() {
+    use super::feed_task::anchor_hashes;
+    use tenrai_primitives::Hash384;
+
+    let a = Hash384([1; 48]);
+    let b = Hash384([2; 48]);
+    let registrations = [(7, a), (8, b), (7, a)];
+    let mut lookups = 0;
+    let hashes = anchor_hashes(registrations.into_iter(), |height| {
+        lookups += 1;
+        let mut target = [255; 32];
+        target[0] = if height == 7 { 127 } else { 31 };
+        Some((if height == 7 { a } else { b }, target))
+    });
+    assert_eq!(hashes, Some(2.0 + 8.0 + 2.0));
+    assert_eq!(lookups, 2);
+    assert_eq!(anchor_hashes(registrations.into_iter(), |_| None), None);
+    assert_eq!(
+        anchor_hashes(registrations.into_iter(), |_| Some((a, [255; 32]))),
+        None
+    );
+
+    let mut meter = RateMeter::default();
+    meter.record_cut(9, 1_000, 1, 0, Some(100.0));
+    meter.record_cut(10, 3_000, 3, 1, hashes);
+    meter.record_cut(11, 5_000, 1, 3, Some(16.0));
+    assert_eq!(meter.network_hashrate(5_000), 7.0);
+    meter.record_cut(12, 6_000, 0, 1, Some(0.0));
+    assert_eq!(meter.network_hashrate(6_000), 5.6);
+    meter.record_cut(13, 7_000, 1, 0, None);
+    assert_eq!(meter.network_hashrate(7_000), 0.0);
+    meter.record_cut(14, 8_000, 1, 1, Some(4.0));
+    assert_eq!(meter.network_hashrate(8_000), 4.0);
+    assert_eq!(meter.network_hashrate(69_000), 0.0);
+}
+
+#[test]
+fn hashrate_recovers_the_same_work_from_a_reopened_store() {
+    use super::{block_routes::stored_summary, feed_task::registered_hashes};
+    use crate::chain::engine::tests::{directory, engine, mine_to};
+
+    let path = directory("api-historical-hashrate");
+    let mut node = engine(&path);
+    node.advance().unwrap();
+    let target = node.work_anchor().unwrap().daa_target().to_be_bytes();
+    mine_to(&mut node, 2, [7; 40], 0);
+    mine_to(&mut node, 2, [8; 40], 1);
+    node.advance().unwrap();
+    let summary = stored_summary(node.chain(), 2).unwrap();
+    assert_eq!(summary.registered_blocks, 2);
+    let expected = Some(2.0 * snapshot::expected_hashes(target));
+    assert_eq!(registered_hashes(node.chain(), summary.cut, 2), expected);
+    assert_eq!(registered_hashes(node.chain(), summary.cut, 1), None);
+    drop(node);
+    let reopened = engine(&path);
+    assert_eq!(
+        registered_hashes(reopened.chain(), summary.cut, 2),
+        expected
+    );
 }
 
 #[test]

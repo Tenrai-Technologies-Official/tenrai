@@ -207,25 +207,25 @@ impl Feed {
 
     pub(crate) fn rates(&self) -> ChainRates {
         let now = now_millis();
-        let (windows, average) = self
-            .with_meter(|meter| (meter.windows(now), meter.average_cut_interval_millis()))
+        let (windows, average, network_hashes_per_second) = self
+            .with_meter(|meter| {
+                (
+                    meter.windows(now),
+                    meter.average_cut_interval_millis(),
+                    meter.network_hashrate(now),
+                )
+            })
             .unwrap_or_default();
-        let expected = self
-            .snapshot()
-            .map_or(0.0, |snapshot| snapshot.daa.expected_hashes_per_block);
-        let registered = windows
-            .last()
-            .map_or(0.0, |window| window.registered_blocks_per_second);
         ChainRates {
             api_version: ApiVersion::V1,
             sampled_at_millis: now,
             windows,
-            network_hashes_per_second: registered * expected,
+            network_hashes_per_second,
             average_cut_interval_millis: average,
         }
     }
 
-    pub(crate) fn push_cut(&self, cut: CutSummary) {
+    pub(crate) fn push_cut(&self, cut: CutSummary, hashes: Option<f64>) {
         if let Some(finalized_at) = cut.finalized_at_millis {
             self.with_meter(|meter| {
                 meter.record_cut(
@@ -233,6 +233,7 @@ impl Feed {
                     finalized_at,
                     cut.registered_blocks,
                     cut.executed_blocks,
+                    hashes,
                 );
             });
         }

@@ -12,13 +12,14 @@ use crate::chain::{
     transaction_status::{finalized_status, finalized_status_from_store},
 };
 use crate::p2p::host::NodeHost;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tenrai_client_api::{
-    AtomAmount, BlockSummary, CutFinalizedEvent, CutSummary, Hash384Hex, MempoolInfo, MinerTag,
-    SocketEvent, SyncStatus, TransactionLifecycle, TransactionSummary, WorkTally,
+    AtomAmount, BlockSummary, CutFinalizedEvent, CutSummary, FinalizedCut, Hash384Hex, MempoolInfo,
+    MinerTag, SocketEvent, SyncStatus, TransactionLifecycle, TransactionSummary, WorkTally,
 };
 use tenrai_primitives::{Address, Hash384};
 use tenrai_traidag::{FinalizedAnchorDescriptor, miner_tag};
+use tenrai_traidag_storage::CutRegistrationRecord;
 use tokio::{
     sync::broadcast::{self, error::RecvError},
     time::{MissedTickBehavior, interval},
@@ -130,7 +131,8 @@ async fn backfill(node: &NodeHost, feed: &Arc<Feed>) {
             .saturating_sub(BACKFILL_CUTS.saturating_sub(1))
             .max(1);
         for summary in (first..=head.height()).filter_map(|height| stored_summary(&chain, height)) {
-            feed.push_cut(summary);
+            let hashes = registered_hashes(&chain, summary.cut, summary.registered_blocks);
+            feed.push_cut(summary, hashes);
         }
     })
     .await;
@@ -162,22 +164,76 @@ fn stored_work(chain: &ChainStore, newest: u64) -> WorkTally {
     }))
 }
 
+pub(super) fn registered_hashes(chain: &ChainStore, cut: FinalizedCut, count: u32) -> Option<f64> {
+    if count == 0 {
+        return Some(0.0);
+    }
+    let id = Hash384::from(cut.cut_id);
+    let raw = chain.store().raw_registration_record(id).ok()??;
+    let limits = chain
+        .rules()
+        .at(cut.height)
+        .admission()
+        .registration_limits();
+    let record = CutRegistrationRecord::decode(&raw, limits, limits.blocks).ok()?;
+    if record.finalized_cut_id() != id
+        || record.finalized_height() != cut.height
+        || record.entries().len() != count as usize
+    {
+        return None;
+    }
+    let anchors = record.entries().iter().map(|entry| {
+        let work = entry.registered();
+        (work.anchor_height(), work.work_ref())
+    });
+    anchor_hashes(anchors, |height| {
+        let (_, anchor) = chain
+            .store()
+            .finalized_anchor_at(chain.genesis(), chain.rules(), height)
+            .ok()?;
+        Some((anchor.work_ref(), anchor.daa_target().to_be_bytes()))
+    })
+}
+
+// Several mining anchors can contribute to one cut. Resolve each distinct anchor once.
+pub(super) fn anchor_hashes(
+    registrations: impl Iterator<Item = (u64, Hash384)>,
+    mut resolve: impl FnMut(u64) -> Option<(Hash384, [u8; 32])>,
+) -> Option<f64> {
+    let mut groups = BTreeMap::new();
+    for (height, work_ref) in registrations {
+        *groups.entry((height, work_ref)).or_insert(0_u32) += 1;
+    }
+    let mut hashes = 0.0;
+    for ((height, work_ref), count) in groups {
+        let (reference, target) = resolve(height)?;
+        if reference != work_ref {
+            return None;
+        }
+        hashes += f64::from(count) * snapshot::expected_hashes(target);
+    }
+    Some(hashes)
+}
+
 /// Stored commit time, so it survives a restart.
 async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: CutFinalizedEvent) {
     let now = now_millis();
     let (store, height) = (chain.clone(), event.cut.height);
-    let committed = tokio::task::spawn_blocking(move || {
-        store
+    let (committed, hashes) = tokio::task::spawn_blocking(move || {
+        let committed = store
             .store()
             .cut_summary(height)
             .ok()
             .flatten()
             .map(|summary| summary.finalized_at_millis())
+            .unwrap_or(now);
+        (
+            committed,
+            registered_hashes(&store, event.cut, event.registered_work),
+        )
     })
     .await
-    .ok()
-    .flatten()
-    .unwrap_or(now);
+    .unwrap_or((now, None));
     let rewards = event.rewards.iter().fold(0_u128, |total, reward| {
         total.saturating_add(reward.amount.atoms())
     });
@@ -189,7 +245,7 @@ async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: Cu
         stake_rewards: event.stake_rewards,
         finalized_at_millis: Some(committed),
     };
-    feed.push_cut(summary.clone());
+    feed.push_cut(summary.clone(), hashes);
     feed.push_rewards(event.cut.height, event.rewards);
     refresh(node, feed).await;
     feed.publish(SocketEvent::CutFinalized(summary));

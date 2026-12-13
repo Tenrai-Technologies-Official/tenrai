@@ -18,6 +18,7 @@ struct CutRate {
     finalized_at_millis: u64,
     registered: u32,
     executed: u32,
+    hashes: Option<f64>,
 }
 
 /// Arrival counters use wall-clock seconds. Finalized work uses completed cut intervals.
@@ -51,6 +52,7 @@ impl RateMeter {
         finalized_at_millis: u64,
         registered: u32,
         executed: u32,
+        hashes: Option<f64>,
     ) {
         if let Some(last) = self.cuts.back() {
             if height <= last.height {
@@ -68,6 +70,7 @@ impl RateMeter {
             finalized_at_millis,
             registered,
             executed,
+            hashes,
         });
     }
 
@@ -106,7 +109,30 @@ impl RateMeter {
         (last > first).then(|| (last - first) as f64 / (self.cuts.len() - 1) as f64)
     }
 
-    fn cut_rates(&self, now_millis: u64, target: u64) -> Option<(f64, f64, f64)> {
+    pub(crate) fn network_hashrate(&self, now_millis: u64) -> f64 {
+        let target = u64::from(WINDOWS[WINDOWS.len() - 1]) * 1_000;
+        let Some((mut start, _)) = self.cut_window(now_millis, target) else {
+            return 0.0;
+        };
+        // A missing anchor ends the usable history. Keep complete intervals after it.
+        let mut hashes = 0.0;
+        for i in (start + 1..self.cuts.len()).rev() {
+            let Some(work) = self.cuts[i].hashes else {
+                start = i;
+                break;
+            };
+            hashes += work;
+        }
+        let elapsed =
+            self.cuts.back().unwrap().finalized_at_millis - self.cuts[start].finalized_at_millis;
+        if elapsed == 0 {
+            0.0
+        } else {
+            hashes * 1_000.0 / elapsed as f64
+        }
+    }
+
+    fn cut_window(&self, now_millis: u64, target: u64) -> Option<(usize, u64)> {
         let end = self.cuts.len().checked_sub(1)?;
         let newest = self.cuts[end].finalized_at_millis;
         let previous = self.cuts.get(end.checked_sub(1)?)?.finalized_at_millis;
@@ -114,14 +140,18 @@ impl RateMeter {
             return None;
         }
         // Use the nearest whole cut interval, even if it ends up just shorter than the window.
-        let (start, elapsed) = self
-            .cuts
+        self.cuts
             .iter()
             .take(end)
             .enumerate()
             .map(|(index, cut)| (index, newest - cut.finalized_at_millis))
             .filter(|&(_, elapsed)| elapsed > 0)
-            .min_by_key(|&(_, elapsed)| elapsed.abs_diff(target))?;
+            .min_by_key(|&(_, elapsed)| elapsed.abs_diff(target))
+    }
+
+    fn cut_rates(&self, now_millis: u64, target: u64) -> Option<(f64, f64, f64)> {
+        let (start, elapsed) = self.cut_window(now_millis, target)?;
+        let end = self.cuts.len() - 1;
         let (registered, executed) =
             self.cuts
                 .iter()
