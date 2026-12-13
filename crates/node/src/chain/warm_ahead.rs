@@ -250,15 +250,16 @@ impl Shared {
                     break;
                 }
                 with_read_purpose(ReadPurpose::WarmAhead, || {
-                    super::warm_paths::warm_outputs_on(&reader, state, chunk.to_vec(), READERS);
+                    super::warm_paths::warm_ordered_outputs(&reader, state, chunk, READERS);
                 });
             }
+            let blocks = super::warm_paths::unique_blocks(blocks);
             for chunk in blocks.chunks(CHUNK) {
                 if self.lock().closed {
                     break;
                 }
                 with_read_purpose(ReadPurpose::WarmAhead, || {
-                    super::warm_paths::warm_blocks_on(&reader, state, chunk.to_vec(), READERS);
+                    super::warm_paths::warm_ordered_blocks(&reader, state, chunk, READERS);
                 });
             }
         }

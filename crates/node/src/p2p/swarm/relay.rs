@@ -11,6 +11,7 @@ use super::super::wire::{MAX_LIVE_WORK_IDS, MAX_TRANSACTION_FETCH_IDS};
 
 mod fetch;
 use fetch::*;
+mod order;
 mod reminders;
 
 const MAX_QUEUED_WORK: usize = 1_024;
@@ -19,6 +20,10 @@ const MAX_TRANSACTION_BATCH_SCAN: usize = 64;
 
 const MAX_WORK_FETCH_IDS: usize = MAX_LIVE_WORK_IDS;
 const MAX_WORK_BATCH_SCAN: usize = 128;
+/// Queued blocks one dispatch looks at. The queue turns, so later dispatches reach the rest; a
+/// node that takes no live block now (far behind, or a full live queue) would otherwise walk the
+/// whole queue on every runner event and leave its sync waiting.
+const MAX_WORK_FETCH_SCAN: usize = 64;
 const MAX_LOCAL_WORK_ANNOUNCEMENTS: usize = 1_024;
 const MAX_LOCAL_TRANSACTION_ANNOUNCEMENTS: usize = 8_192;
 /// Ignore late admission notices for recently evicted transactions.
@@ -94,6 +99,7 @@ impl FetchClass {
 
 /// Live-relay state, kept separate from header sync.
 pub(super) struct RelayState {
+    ranking: std::collections::hash_map::RandomState,
     inventory: ObjectInventory,
     direct_cuts: HashSet<Hash384>,
     queued: HashSet<InventoryId>,
@@ -162,6 +168,7 @@ pub(super) struct TransactionScan {
 impl RelayState {
     pub(super) fn new() -> Self {
         Self {
+            ranking: Default::default(),
             inventory: ObjectInventory::default(),
             direct_cuts: HashSet::new(),
             queued: HashSet::new(),
@@ -435,7 +442,8 @@ impl RelayState {
         self.greetings.remove(&peer);
         let now = Instant::now();
         for object in self.inventory.forget_peer(peer) {
-            if self.inventory.next_provider(object, now).is_some() {
+            // An alternate source may still be on backoff.
+            if self.inventory.has_provider(object, now) {
                 self.enqueue(object);
             }
         }

@@ -190,7 +190,7 @@ pub(crate) fn persistence_mask_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(NETWORK_DIRECTORY).join(KEY_FILE)
 }
 
-fn load_persistence_mask_key(path: &Path) -> io::Result<PersistenceMaskKey> {
+pub(crate) fn load_persistence_mask_key(path: &Path) -> io::Result<PersistenceMaskKey> {
     validate_private_metadata(&fs::symlink_metadata(path)?, "local persistence mask key")?;
     let mut file = open_private_file(path)?;
     let metadata = file.metadata()?;

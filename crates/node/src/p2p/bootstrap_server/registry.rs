@@ -190,7 +190,13 @@ pub(crate) struct CheckLimits {
 #[derive(Debug)]
 pub(crate) enum PackageCheck {
     /// The package is verified and eligible to serve.
-    Checked { height: u64 },
+    Checked {
+        height: u64,
+        manifest: tenrai_primitives::Hash384,
+        continuation: tenrai_primitives::Hash384,
+    },
+    /// The registry changed while this package was being checked.
+    Changed,
     /// Verification could not start or finish yet.
     Later,
     /// Verification failed. The package was moved out of the registry.
@@ -228,11 +234,7 @@ pub(crate) fn check_waiting_package(
         return Ok(PackageCheck::Later);
     };
     let target = trusted.head();
-    if package.is_checked_for(target) {
-        return Ok(PackageCheck::Checked {
-            height: target.height(),
-        });
-    }
+    // A check marker alone cannot replace a missing installation record.
     match check_package(
         &scratch,
         &package,
@@ -243,6 +245,8 @@ pub(crate) fn check_waiting_package(
     ) {
         Ok(()) => Ok(PackageCheck::Checked {
             height: target.height(),
+            manifest: package.manifest_commitment(),
+            continuation: package.continuation().commitment(),
         }),
         Err(BootstrapPackageCheckError::MetadataBusy | BootstrapPackageCheckError::Stopped) => {
             Ok(PackageCheck::Later)
@@ -300,10 +304,17 @@ fn check_package(
         RocksSnapshotStateNodeSinkLimits::default().writing_at_most(CHECK_WRITE_BYTES_PER_SECOND),
     )?
     .stopping_with(Arc::clone(stop));
+    let read_failed = sink.local_read_failure();
     let checked = package.verify_into_sink(trusted, committees, limits, sink);
     let result = match checked {
-        // Shutdown can interrupt verification without invalidating the package.
-        _ if stop.load(Ordering::Acquire) => Err(BootstrapPackageCheckError::Stopped),
+        result if stop.load(Ordering::Acquire) => {
+            drop(result);
+            Err(BootstrapPackageCheckError::Stopped)
+        }
+        result if read_failed.load(Ordering::Acquire) => {
+            drop(result);
+            Err(tenrai_traidag_storage::RocksSnapshotStateNodeSinkError::LocalReadFailure.into())
+        }
         Ok(recovered) if recovered.head() == trusted.head() => package
             .record_checked(trusted.head())
             .map_err(BootstrapPackageCheckError::Record),
@@ -313,10 +324,32 @@ fn check_package(
         {
             Err(BootstrapPackageCheckError::MetadataBusy)
         }
-        Err(error) => Err(BootstrapPackageCheckError::Verify(error.to_string())),
+        Err(error) => Err(verification_error(error)),
     };
     fs::remove_dir_all(scratch)?;
     result
+}
+
+fn verification_error(
+    error: tenrai_traidag_storage::BootstrapBundlePackageSinkVerificationError<
+        tenrai_traidag_storage::RocksSnapshotStateNodeSinkError,
+    >,
+) -> BootstrapPackageCheckError {
+    use tenrai_traidag::{DirectBootstrapSinkError::Snapshot, SnapshotPayloadSinkError::*};
+    use tenrai_traidag_storage::{
+        BootstrapBundlePackageError::Io, BootstrapBundlePackageSinkVerificationError::*,
+        BootstrapRecoveryStreamError::Direct,
+    };
+
+    match error {
+        Package(Io(error)) => error.into(),
+        Recovery(Direct(Snapshot(Insert(error) | BeginClosure(error) | Closure(error))))
+            if error.is_local_failure() =>
+        {
+            error.into()
+        }
+        error => BootstrapPackageCheckError::Verify(error.to_string()),
+    }
 }
 
 #[derive(Debug, Error)]

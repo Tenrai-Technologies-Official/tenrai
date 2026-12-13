@@ -25,13 +25,20 @@ impl RocksSnapshotStateNodeSink {
     }
 
     pub(super) fn note_local_error(&self, error: &RocksSnapshotStateNodeSinkError) {
-        use RocksSnapshotStateNodeSinkError::*;
-        if !matches!(
-            error,
-            DuplicateNode | DuplicatePrivateRecovery | ClosureMismatch | NodeBytes
-        ) {
+        if error.is_local_failure() {
             self.read_failures.0.store(true, Ordering::Release);
         }
+    }
+}
+
+impl RocksSnapshotStateNodeSinkError {
+    /// Local storage failures do not establish that the package is invalid.
+    pub fn is_local_failure(&self) -> bool {
+        use RocksSnapshotStateNodeSinkError::*;
+        !matches!(
+            self,
+            DuplicateNode | DuplicatePrivateRecovery | ClosureMismatch | NodeBytes
+        )
     }
 }
 

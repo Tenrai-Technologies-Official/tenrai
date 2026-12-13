@@ -71,7 +71,11 @@ async fn request_frames_round_trip() {
     let mut output = Cursor::new(Vec::new());
 
     codec
-        .write_request(&protocol, &mut output, WireRequest(PeerMessage::Ping(42)))
+        .write_request(
+            &protocol,
+            &mut output,
+            WireRequest::from(PeerMessage::Ping(42)),
+        )
         .await
         .unwrap();
     let encoded = output.into_inner();
@@ -129,7 +133,7 @@ async fn a_frame_tag_must_match_the_lane_and_direction() {
     let mut sync_codec = TenraiCodec::new(test_wire_limits(), SwarmMetrics::new());
     let mut relay_codec = TenraiCodec::relay(test_wire_limits(), SwarmMetrics::new());
 
-    let message = WireRequest(PeerMessage::TransactionInventory(vec![Hash384([1; 48])]));
+    let message = WireRequest::from(PeerMessage::TransactionInventory(vec![Hash384([1; 48])]));
     let mut output = Cursor::new(Vec::new());
     relay_codec
         .write_request(&relay, &mut output, message)
@@ -166,7 +170,7 @@ async fn a_frame_tag_must_match_the_lane_and_direction() {
 async fn an_announcement_reply_cannot_use_a_body_response_budget() {
     let relay = relay_protocol_for_chain(Hash384([5; 48]));
     let mut codec = TenraiCodec::relay(test_wire_limits(), SwarmMetrics::new());
-    let request = WireRequest(PeerMessage::TransactionInventory(vec![Hash384([1; 48])]));
+    let request = WireRequest::from(PeerMessage::TransactionInventory(vec![Hash384([1; 48])]));
     codec
         .write_request(&relay, &mut Cursor::new(Vec::new()), request)
         .await
@@ -438,4 +442,90 @@ fn declared_frame_lengths_do_not_preallocate_the_protocol_ceiling() {
         initial_frame_capacity(MAX_FRAME_BYTES),
         FRAME_READ_CHUNK_BYTES
     );
+}
+
+#[tokio::test]
+async fn relay_cancellation_wakes_a_stalled_read_without_changing_request_bytes() {
+    struct Silent;
+    impl AsyncRead for Silent {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut [u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    let protocol = relay_protocol_for_chain(Hash384([5; 48]));
+    let mut codec = TenraiCodec::relay(test_wire_limits(), SwarmMetrics::new());
+    let ask = || PeerMessage::GetTransactions {
+        ids: vec![Hash384([8; 48])],
+    };
+    let mut plain = Cursor::new(Vec::new());
+    codec
+        .write_request(&protocol, &mut plain, ask().into())
+        .await
+        .unwrap();
+    let download = Arc::new(Download::default());
+    let mut output = Cursor::new(Vec::new());
+    codec
+        .write_request(
+            &protocol,
+            &mut output,
+            WireRequest(ask(), Some(download.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.into_inner(), plain.into_inner());
+    let mut silent = Silent;
+    let read = codec.read_response(&protocol, &mut silent);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(download.cancel(0));
+    let err = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(download.cancelled());
+}
+
+#[tokio::test]
+async fn a_cancelled_stream_never_starts_and_a_complete_frame_wins() {
+    let protocol = relay_protocol_for_chain(Hash384([5; 48]));
+    let mut codec = TenraiCodec::relay(test_wire_limits(), SwarmMetrics::new());
+    let ask = || PeerMessage::GetCompactWork {
+        ids: vec![Hash384([8; 48])],
+    };
+    let download = Arc::new(Download::default());
+    let mut output = Cursor::new(Vec::new());
+    assert!(download.cancel(0));
+    assert!(
+        codec
+            .write_request(&protocol, &mut output, WireRequest(ask(), Some(download)))
+            .await
+            .is_err()
+    );
+    assert_eq!(output.position(), 0);
+    let next = Arc::new(Download::default());
+    codec
+        .write_request(
+            &protocol,
+            &mut output,
+            WireRequest(ask(), Some(next.clone())),
+        )
+        .await
+        .unwrap();
+    let mut answer = Cursor::new(Vec::new());
+    codec
+        .write_response(&protocol, &mut answer, PeerMessage::Reject(3).into())
+        .await
+        .unwrap();
+    answer.set_position(0);
+    let reply = codec.read_response(&protocol, &mut answer).await.unwrap();
+    assert!(matches!(reply.0, PeerMessage::Reject(3)));
+    assert!(next.progress().is_none());
+    assert!(!next.cancel(0));
+    assert!(!next.cancelled());
 }

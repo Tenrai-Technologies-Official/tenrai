@@ -217,8 +217,7 @@ fn user_directory() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("HOME is not set; pass --data-dir"))
 }
 
-pub(crate) fn print_head(label: &str, chain: &TraiDagChainStore) -> Result<()> {
-    let head = chain.finalized_head()?;
+pub(crate) fn print_head(label: &str, head: tenrai_traidag::FinalizedHead) {
     println!(
         "{label} chain={} height={} cut={} root={}",
         hex::encode(head.chain_id().as_bytes()),
@@ -226,7 +225,6 @@ pub(crate) fn print_head(label: &str, chain: &TraiDagChainStore) -> Result<()> {
         hex::encode(head.cut_id().as_bytes()),
         hex::encode(head.state_root().as_bytes()),
     );
-    Ok(())
 }
 
 pub(crate) fn print_genesis(chain: &Chain) -> Result<()> {

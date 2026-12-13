@@ -63,6 +63,7 @@ async fn moving_utxos_and_finite_history_continue_while_pinned_pages_still_refus
     let signer = Arc::new(ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([7; 32])));
     let (router, feed) = build(node.clone(), signer, RpcLimits::default()).unwrap();
     feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+    feed.set_address_index_height(1);
     let base = format!("/v1/address/{address}");
     let (status, first_page) = get(&router, &format!("{base}/utxos?limit=1")).await;
     assert_eq!(status, StatusCode::OK);

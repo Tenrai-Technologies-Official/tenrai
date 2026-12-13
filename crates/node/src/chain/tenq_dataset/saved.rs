@@ -19,12 +19,17 @@ const CHUNK_WORDS: usize = 1 << 20;
 const SPARE_DISK_BYTES: u64 = 4 << 30;
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Stores datasets beside the node's primary database.
+/// Stores datasets in the node's data directory: beside the primary database, or beside the slot
+/// folder when a snapshot start activated a slot store. Any other store keeps none.
 pub(super) fn directory(database: &Path) -> Option<PathBuf> {
-    if database.file_name()? != crate::chain::bootstrap::CHAIN_DATABASE_DIRECTORY {
-        return None;
+    let parent = database.parent()?;
+    if database.file_name()? == crate::chain::bootstrap::CHAIN_DATABASE_DIRECTORY {
+        return Some(parent.join(DIRECTORY));
     }
-    Some(database.parent()?.join(DIRECTORY))
+    if parent.file_name()? == crate::chain::snapshot_slot::SLOT_DIRECTORY {
+        return Some(parent.parent()?.join(DIRECTORY));
+    }
+    None
 }
 
 fn file(directory: &Path, key: TenQCacheKey) -> PathBuf {
@@ -52,7 +57,14 @@ fn bytes_of(words: &[u32]) -> Vec<u8> {
 
 /// Checks the saved length and digest. Attaching the dataset also checks it against the light cache.
 pub(super) fn load(directory: &Path, key: TenQCacheKey, words: usize) -> Option<Vec<u32>> {
-    let mut reader = BufReader::with_capacity(1 << 22, File::open(file(directory, key)).ok()?);
+    let source = File::open(file(directory, key)).ok()?;
+    let length = (words as u64)
+        .checked_mul(4)?
+        .checked_add(HEADER_BYTES as u64)?;
+    if source.metadata().ok()?.len() != length {
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(1 << 22, source);
     let mut stored = [0_u8; HEADER_BYTES];
     reader.read_exact(&mut stored).ok()?;
     let digest: [u8; 32] = stored[HEADER_BYTES - 32..].try_into().ok()?;
@@ -93,6 +105,8 @@ pub(super) fn save(
     // Cleanup must wait for other writes to finish.
     let _saving = SAVE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     fs::create_dir_all(directory)?;
+    // A previous interrupted write may occupy the space needed for its replacement.
+    remove_files(directory, PARTIAL, |_| true)?;
     let needed = (dataset.len() as u64)
         .saturating_mul(4)
         .saturating_add(SPARE_DISK_BYTES);
@@ -106,20 +120,34 @@ pub(super) fn save(
     let digest: [u8; 32] = hasher.finalize().into();
     let target = file(directory, key);
     let partial = target.with_extension(PARTIAL);
-    let mut writer = BufWriter::with_capacity(1 << 22, File::create(&partial)?);
-    writer.write_all(&header(key, dataset.len(), &digest))?;
-    for chunk in dataset.chunks(CHUNK_WORDS) {
-        writer.write_all(&bytes_of(chunk))?;
+    let output = File::create_new(&partial)?;
+    let written = (|| {
+        let mut writer = BufWriter::with_capacity(1 << 22, output);
+        writer.write_all(&header(key, dataset.len(), &digest))?;
+        for chunk in dataset.chunks(CHUNK_WORDS) {
+            writer.write_all(&bytes_of(chunk))?;
+        }
+        writer.flush()?;
+        drop(writer);
+        fs::rename(&partial, &target)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
     }
-    writer
-        .into_inner()
-        .map_err(io::IntoInnerError::into_error)?;
-    fs::rename(&partial, &target)?;
     let oldest = kept
         .iter()
         .fold(key.epoch(), |oldest, key| oldest.min(key.epoch()));
+    remove_files(directory, EXTENSION, |epoch| epoch < oldest)
+}
+
+fn remove_files(directory: &Path, extension: &str, remove: impl Fn(u32) -> bool) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != extension) || !entry.file_type()?.is_file() {
+            continue;
+        }
         let Some((epoch, profile)) = path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -131,10 +159,7 @@ pub(super) fn save(
         let (Ok(epoch), Ok(_)) = (epoch.parse::<u32>(), profile.parse::<u32>()) else {
             continue;
         };
-        let remove = path.extension().is_some_and(|extension| {
-            extension == PARTIAL || (extension == EXTENSION && epoch < oldest)
-        });
-        if remove {
+        if remove(epoch) {
             fs::remove_file(&path)?;
         }
     }

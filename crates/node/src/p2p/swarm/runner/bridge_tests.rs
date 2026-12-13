@@ -90,12 +90,14 @@ fn a_bad_bridge_quarantines_its_sender_and_a_local_fault_nobody() {
         state.sessions.contains_key(&honest),
         "a local fault blames no peer"
     );
+    assert_eq!(state.metrics.disconnects(), (0, 0));
     let bad = Err(SnapshotBridgeRelayError::NoQuorum);
     completed(node, &mut swarm, &mut state, &work, Some(cheat), bad);
     assert!(
         !state.sessions.contains_key(&cheat),
         "a bridge without a quorum is misconduct"
     );
+    assert_eq!(state.metrics.disconnects(), (1, 1));
     let foreign = Err(SnapshotBridgeRelayError::Gather(
         SnapshotBridgeGatherError::ForeignRange,
     ));
@@ -104,6 +106,7 @@ fn a_bad_bridge_quarantines_its_sender_and_a_local_fault_nobody() {
         !state.sessions.contains_key(&honest),
         "so is a range nobody finalized"
     );
+    assert_eq!(state.metrics.disconnects(), (2, 2));
     drop(state);
     fixture.close();
 }

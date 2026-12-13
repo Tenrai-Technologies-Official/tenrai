@@ -165,7 +165,9 @@ fn health(state: &ApiState) -> String {
             .find(|window| window.seconds == seconds)
     };
     let stalled = window(60).is_some_and(|window| window.cuts_per_second == 0.0);
-    let status = if !sync.synced {
+    let status = if !sync.synced && sync.behind_by == 0 && sync.peers > 0 {
+        "Catching up".to_owned()
+    } else if !sync.synced {
         format!("Syncing, {} behind", grouped(sync.behind_by))
     } else if stalled {
         "Stalled".to_owned()

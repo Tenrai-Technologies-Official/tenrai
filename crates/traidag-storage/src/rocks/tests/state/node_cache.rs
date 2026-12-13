@@ -183,6 +183,17 @@ fn a_cache_split_into_shards_keeps_finds_and_forgets_every_node() {
 }
 
 #[test]
+fn shallow_capacity_is_checked_per_shard_before_preloading() {
+    let cache = NodeCache::new(1 << 22, 1 << 30, 0).with_shallow_part(32_000, SHALLOW_NODE_DEPTH);
+    let spread_out = [spread(0), spread(1)];
+    let together = [spread(0), spread(32)];
+    assert!(cache.shallow_room_for(&spread_out, 900, 90));
+    assert!(cache.shallow_room_for(&together, 450, 90));
+    assert!(!cache.shallow_room_for(&together, 451, 90));
+    assert!(!cache.shallow_room_for(&together, usize::MAX, 90));
+}
+
+#[test]
 fn a_shallow_part_split_into_shards_holds_what_one_part_would() {
     let cache = NodeCache::new(1 << 22, 1 << 30, 0).with_shallow_part(1 << 26, SHALLOW_NODE_DEPTH);
     let nodes = (0..4_096_u32).map(|index| (spread(index), branch_at(3).as_ref().clone()));

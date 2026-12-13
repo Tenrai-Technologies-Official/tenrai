@@ -5,6 +5,10 @@ impl PeerSession {
         self.remote.as_ref().map(|hello| hello.height)
     }
 
+    pub(in crate::p2p::swarm) fn remote_head(&self) -> Option<(u64, Hash384)> {
+        self.remote.as_ref().map(|hello| (hello.height, hello.tip))
+    }
+
     pub(in crate::p2p::swarm) fn remote_history_capability(
         &self,
     ) -> Option<(u64, u64, StorageCapability)> {

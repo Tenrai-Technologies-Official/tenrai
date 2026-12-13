@@ -147,6 +147,40 @@ fn holds_upper_nodes(store: &TraiDagStore, nodes: &HashMap<Hash384, Vec<u8>>, de
 }
 
 #[test]
+fn an_empty_map_does_not_stop_preloading_the_next_map() {
+    let Maps {
+        path, store, roots, ..
+    } = store_with_maps("empty-first-map", 0, 64);
+    store.nodes().reshape_shallow_for_test(64 * 1024 * 1024, 6);
+    assert_eq!(roots[0].1, UTXO_MAP.empty_root());
+    let read = store.preload_shallow_trie(&roots, &unchanged(&roots), &AtomicBool::new(false));
+    assert!(read.complete && read.nodes > 0, "{read:?}");
+    assert!(store.nodes().holds_shallow(roots[1].1));
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn a_released_root_can_become_empty_but_a_missing_current_root_still_stops_the_walk() {
+    let Maps {
+        path,
+        store,
+        mut roots,
+        ..
+    } = store_with_maps("released-first-map", 0, 64);
+    store.nodes().reshape_shallow_for_test(64 * 1024 * 1024, 6);
+    let latest = roots;
+    roots[0].1 = Hash384([19; 48]);
+    let stop = AtomicBool::new(false);
+    let missing = store.preload_shallow_trie(&roots, &unchanged(&roots), &stop);
+    assert!(!missing.complete);
+    let released = store.preload_shallow_trie(&roots, &unchanged(&latest), &stop);
+    assert!(released.complete && released.nodes > 0, "{released:?}");
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn every_map_is_read_down_to_the_shallow_depth_and_no_deeper() {
     let Maps {
         path,

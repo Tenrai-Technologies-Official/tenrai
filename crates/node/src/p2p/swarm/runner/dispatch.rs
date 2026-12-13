@@ -42,7 +42,11 @@ pub(super) fn announce_cut(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState
     let now = std::time::Instant::now();
     let object = InventoryId::Cut(id);
     state.relay.mark_known(object, now);
-    for peer in relay_targets(state, id) {
+    let mut sent = 0;
+    for peer in relay_order(state, id, 0) {
+        if sent == state.relay_fanout {
+            break;
+        }
         if !state.requests.has_relay_slot(RelaySlot::Announcement, peer)
             || !state.relay.should_announce(peer, object, now)
         {
@@ -68,6 +72,8 @@ pub(super) fn announce_cut(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState
         .is_err()
         {
             state.relay.cancel_announcement(peer, object, now);
+        } else {
+            sent += 1;
         }
     }
 }
@@ -255,14 +261,10 @@ fn remind_of_lingering_work(node: &NodeHost, state: &mut RunnerState) {
     if lingering.is_empty() {
         return;
     }
-    let mut peers = authenticated_peers(&state.sessions);
-    peers.sort_unstable();
-    if peers.len() > state.relay_fanout {
-        let start = round % peers.len();
-        peers.rotate_left(start);
-        peers.truncate(state.relay_fanout);
-    }
-    for peer in peers {
+    for peer in relay_order(state, lingering[0], round)
+        .into_iter()
+        .take(state.relay_fanout)
+    {
         state.relay.remind(peer, &lingering, now);
     }
 }
@@ -328,6 +330,21 @@ pub(super) fn flush_greetings(
     }
 }
 
+// A peer may already know part of the batch. Retry only IDs that went to no peer.
+fn mark_sent(batch: &[Hash384], announced: &[Hash384], sent: &mut [bool]) {
+    if batch.len() == announced.len() {
+        sent[..batch.len()].fill(true);
+        return;
+    }
+    // Filtering preserves the order of the batch.
+    let mut remaining = batch.iter().zip(sent);
+    for id in announced {
+        if let Some((_, flag)) = remaining.find(|(candidate, _)| *candidate == id) {
+            *flag = true;
+        }
+    }
+}
+
 /// Coalesces local work identifiers so WAN relay does not consume one stream per block.
 pub(super) fn flush_work_announcements(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState) {
     if state.sessions.is_empty() {
@@ -342,10 +359,15 @@ pub(super) fn flush_work_announcements(swarm: &mut Swarm<Behaviour>, state: &mut
             return;
         };
         waiting -= ids.len();
-        let peers = relay_targets(state, first);
+        let peers = relay_order(state, first, 0);
         let now = std::time::Instant::now();
         let mut retry = peers.is_empty();
+        let mut delivered = 0;
+        let mut sent_ids = [false; MAX_WORK_INVENTORY_IDS];
         for peer in peers {
+            if delivered == state.relay_fanout {
+                break;
+            }
             if !state.requests.has_relay_slot(RelaySlot::Announcement, peer) {
                 state.metrics.record_suppressed();
                 retry = true;
@@ -373,7 +395,10 @@ pub(super) fn flush_work_announcements(swarm: &mut Swarm<Behaviour>, state: &mut
                 )
                 .is_ok()
             });
-            if !sent {
+            if sent {
+                delivered += 1;
+                mark_sent(&ids, &announced, &mut sent_ids);
+            } else {
                 retry = true;
                 for id in announced {
                     state
@@ -383,8 +408,10 @@ pub(super) fn flush_work_announcements(swarm: &mut Swarm<Behaviour>, state: &mut
             }
         }
         if retry {
-            for id in ids {
-                state.relay.queue_local_work(id);
+            for (id, sent) in ids.into_iter().zip(sent_ids) {
+                if !sent {
+                    state.relay.queue_local_work(id);
+                }
             }
         }
     }
@@ -406,10 +433,15 @@ pub(super) fn flush_transaction_announcements(
             return;
         };
         waiting -= ids.len();
-        let peers = relay_targets(state, first);
+        let peers = relay_order(state, first, state.relay.transaction_round());
         let now = std::time::Instant::now();
         let mut retry = peers.is_empty();
+        let mut delivered = 0;
+        let mut sent_ids = [false; MAX_TRANSACTION_INVENTORY_IDS];
         for peer in peers {
+            if delivered == state.relay_fanout {
+                break;
+            }
             if !state.requests.has_relay_slot(RelaySlot::Announcement, peer) {
                 state.metrics.record_suppressed();
                 state.request_stats.peer(peer).transactions_held_back += ids.len() as u64;
@@ -454,20 +486,24 @@ pub(super) fn flush_transaction_announcements(
                     )
                     .is_ok()
                 });
-            if !sent {
+            if sent {
+                delivered += 1;
+                mark_sent(&ids, &announced, &mut sent_ids);
+                state.request_stats.peer(peer).transactions_announced += announced.len() as u64;
+            } else {
                 retry = true;
                 for id in announced {
                     state
                         .relay
                         .cancel_announcement(peer, InventoryId::Transaction(id), now);
                 }
-            } else {
-                state.request_stats.peer(peer).transactions_announced += announced.len() as u64;
             }
         }
         if retry {
-            for id in ids {
-                state.relay.queue_local_transaction(id);
+            for (id, sent) in ids.into_iter().zip(sent_ids) {
+                if !sent {
+                    state.relay.queue_local_transaction(id);
+                }
             }
         }
     }
@@ -501,27 +537,47 @@ pub(super) fn dispatch_relay(
         }
     }
     let transaction_room = state.relay.has_transaction_room(std::time::Instant::now());
-    for _ in 0..MAX_RELAY_DISPATCHES_PER_TICK {
+    for turn in 0..MAX_RELAY_DISPATCHES_PER_TICK {
         let now = std::time::Instant::now();
-        let sessions = &state.sessions;
-        let requests = &state.requests;
-        let waiting = &state.waiting_transactions;
-        let silence = &state.silence;
-        let (live_work, partial_work) = (&state.live_work, &state.partial_work);
-        let Some(fetch) = state.relay.next_fetch(now, |peer, slot| {
-            // A full pool would only throw the bodies away; they stay queued instead.
+        let readiness = |requests: &RequestTracker, peer, slot| {
             if !transaction_room && matches!(slot, RelaySlot::Transactions) {
                 return FetchReadiness::Deferred;
             }
-            // Blocks are asked for only while a whole batch finds its place in the live queue
-            // when it arrives, so none is turned away and asked for again.
+            // Leave room for a full response even when replacing a stalled download.
             if matches!(slot, RelaySlot::Work)
-                && live_room(live_work, partial_work, requests, peer)
+                && live_room(&state.live_work, &state.partial_work, requests, peer)
                     < crate::p2p::wire::MAX_LIVE_WORK_IDS
             {
                 return FetchReadiness::Deferred;
             }
-            relay_fetch_readiness(node, sessions, requests, waiting, silence, peer, slot)
+            relay_fetch_readiness(
+                node,
+                &state.sessions,
+                requests,
+                &state.waiting_transactions,
+                &state.silence,
+                peer,
+                slot,
+            )
+        };
+        let replacement = if turn == 0 {
+            state
+                .requests
+                .switch_stalled(&mut state.relay, now, |requests, peer, slot| {
+                    let allowed = match slot {
+                        RelaySlot::Work => !far_for_work,
+                        RelaySlot::Transactions => !behind_for_transactions,
+                        _ => false,
+                    };
+                    allowed && readiness(requests, peer, slot) == FetchReadiness::Ready
+                })
+        } else {
+            None
+        };
+        let Some(fetch) = replacement.or_else(|| {
+            state
+                .relay
+                .next_fetch(now, |peer, slot| readiness(&state.requests, peer, slot))
         }) else {
             return;
         };

@@ -8,6 +8,11 @@ description = "Prometheus text exposition and a listener that serves only /metri
 
 [dependencies]
 axum.workspace = true
+hyper-util = { workspace = true, features = ["server", "http1", "service"] }
 tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

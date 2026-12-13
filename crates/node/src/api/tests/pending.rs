@@ -148,6 +148,51 @@ fn a_watched_address_hears_a_pooled_payment_until_it_finalizes() {
 }
 
 #[test]
+fn retry_only_requeues_outstanding_lookups_once() {
+    let (node, pooled_id, path) = pooled("pending-retry");
+    let feed = Feed::new(AddressNetwork::Development);
+    feed.listen_mempool();
+    let mut tracker = PendingTracker::default();
+    let mut events = feed.subscribe();
+    let missing = Hash384([0x71; 48]);
+    let settled = Hash384([0x72; 48]);
+    for id in [pooled_id, missing, settled] {
+        tracker.announce(&feed, id, &[], 1);
+    }
+    drain(&mut events);
+    assert_eq!(tracker.settle(&node, &feed, &[]), [missing, settled]);
+    tracker.settle_durable(
+        &node,
+        &feed,
+        [(
+            settled,
+            Some((settled, MempoolRemovalReason::Finalized, Some(2))),
+        )],
+    );
+    tracker.retry([missing, missing, pooled_id, settled]);
+    assert_eq!(tracker.settle(&node, &feed, &[]), [missing]);
+    let shared = node.shared_engine();
+    let busy = shared.write().unwrap();
+    tracker.settle_durable(&node, &feed, [(missing, None)]);
+    drop(busy);
+    assert_eq!(tracker.settle(&node, &feed, &[]), [missing]);
+    tracker.retry([missing]);
+    assert!(
+        tracker
+            .settle(
+                &node,
+                &feed,
+                &[(missing, MempoolRemovalReason::Expired, None)]
+            )
+            .is_empty()
+    );
+    assert_eq!(drain(&mut events).len(), 2);
+    assert!(!tracker.is_idle());
+    drop((node, shared));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn the_pool_stream_carries_every_output_and_nothing_runs_without_listeners() {
     let (node, id, path) = pooled("pending-stream");
     let feed = Feed::new(AddressNetwork::Development);

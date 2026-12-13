@@ -103,3 +103,6 @@ fn expected_sync_peer_error<T>(result: SyncResult<T>) -> io::Error {
         Err(SyncFault::Local(error)) => panic!("local node fault blamed on a peer: {error}"),
     }
 }
+
+#[path = "role_matrix.rs"]
+mod role_matrix;

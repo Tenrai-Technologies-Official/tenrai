@@ -41,8 +41,10 @@ sudo scripts/linux/install-node.sh --commit "$COMMIT" --role validator --node-js
 
 The installer checks the checkout, binary version, build freshness and the
 pinned chain and genesis IDs. Stop the service before replacing a binary.
-The node configuration must match the role, include `tenq.full_dataset` and
-restrict validator keys to the service account.
+Set `storage.disk_pressure.mode` to `enforce` and use the thresholds in
+[`node.example.json`](../../config/node.example.json) as a starting point.
+Validators require `tenq.full_dataset` and keys readable only by the service account.
+Non-voting nodes can use `tenq.light` in place of the dataset.
 
 | Path | Purpose |
 | --- | --- |
@@ -54,7 +56,7 @@ restrict validator keys to the service account.
 
 A new full or pruned node gets a `node.json` with P2P port 28700, the chosen
 storage mode and the TenQ dataset. Set `--p2p-role bootstrap` for a seed and
-`--tenq-threads N` to set the build thread count. The default is at most eight.
+`--tenq-threads N` to set the build thread count from 1 to 64. The default is at most eight.
 The installer keeps existing settings and leaves service startup to the operator.
 
 ## Validators

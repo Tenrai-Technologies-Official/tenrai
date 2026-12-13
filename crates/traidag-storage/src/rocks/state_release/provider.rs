@@ -71,10 +71,21 @@ impl TraiDagStore {
         height: u64,
         manifest: Hash384,
     ) -> Result<bool, StoreError> {
-        Ok(self
-            .db
+        Ok(self.installed_retention_manifest(height)? == Some(manifest))
+    }
+
+    /// A missing binding can be recovered after a full check. A conflicting one must stay intact.
+    pub fn installed_retention_manifest(&self, height: u64) -> Result<Option<Hash384>, StoreError> {
+        self.db
             .get_cf(&self.cf(schema::CF_RETENTION)?, installed_key(height))?
-            .is_some_and(|bytes| bytes.as_slice() == manifest.as_bytes()))
+            .map(|bytes| {
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map(Hash384)
+                    .map_err(|_| corrupt())
+            })
+            .transpose()
     }
 
     /// Called only after package verification, genesis bridge verification and responder install.

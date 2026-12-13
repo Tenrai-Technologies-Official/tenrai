@@ -68,8 +68,14 @@ fn a_retention_snapshot_reopens_after_later_finality() {
         recovery,
     )
     .unwrap();
-    assert_eq!(restored.finalized_head().unwrap().height(), 1);
+    let head = restored.finalized_head().unwrap();
+    assert_eq!(head.height(), 1);
     drop(restored);
+    assert_eq!(
+        ChainStore::inspect_head(&target_root, &source_manifest).unwrap(),
+        head
+    );
+    assert!(!target_root.join(crate::CHAIN_DATABASE_DIRECTORY).exists());
     let _ = std::fs::remove_dir_all(source_path);
     let _ = std::fs::remove_dir_all(target_root);
 }

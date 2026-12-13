@@ -789,5 +789,10 @@ pub(super) fn handle_completion(
         WorkCompletion::ExportCheckpointReleased { height, result } => {
             packages::released(state, height, result);
         }
+        WorkCompletion::AheadCheck {
+            peer,
+            probe,
+            result,
+        } => ahead_checked(node, state, peer, probe, result),
     }
 }

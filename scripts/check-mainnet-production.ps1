@@ -56,7 +56,10 @@ $settings = switch ($Suite) {
         package = 'tenrai-node'; target = 'tenrai_node'
         filters = @(
             'api::', 'chain::admission_tests::', 'chain::duplicate_execution_tests::', 'chain::fees::',
-            'chain::engine::tests::anchor_publication::',
+            'chain::engine::tests::anchor_publication::', 'chain::engine::tests::signing::',
+            'chain::engine::engine_lock::', 'chain::tenq_dataset::tests::settings_', 'disk_pressure::',
+            'chain::history::', 'chain::payment_checks::', 'chain::stake::',
+            'chain::bootstrap::tests::', 'chain::snapshot_recovery_tests::',
             'chain::finality::', 'chain::holdings::', 'chain::mempool::', 'chain::mining::',
             'chain::native_lock_tests::', 'chain::private_tests::', 'chain::transaction_admission::',
             'chain::transaction_status::', 'chain::transaction_status_events::', 'chain::upgrade_tests::',
@@ -67,6 +70,12 @@ $settings = switch ($Suite) {
         required = @(
             'api::tests::signing::a_nonce_turns_on_a_verifiable_ml_dsa_signature',
             'api::tests::finality::a_client_verifies_a_served_cut_from_its_genesis',
+            'chain::engine::tests::signing::a_local_signer_refuses_a_second_vote_for_the_same_slot',
+            'chain::bootstrap::tests::a_masked_store_does_not_replace_a_missing_local_mask_key',
+            'chain::snapshot_recovery_tests::rolling::a_retention_snapshot_reopens_after_later_finality',
+            'chain::tenq_dataset::tests::settings_cap_dataset_workers',
+            'chain::tenq_dataset::tests::settings_reject_an_unbounded_prefetch',
+            'disk_pressure::tests::probe_failure_is_fail_closed_only_in_enforcement_mode',
             'api::tests::finality::the_largest_bridge_response_fits_the_current_client_json_budget',
             'api::bulk_response::tests::ordinary_and_private_body_readers_share_a_global_bound_without_blocking_empty_proofs',
             'api::bulk_response::tests::four_nonempty_readers_share_an_ipv6_prefix_and_release_it_after_cancellation',

@@ -34,6 +34,22 @@ fn only_more_kept_free_heap_than_the_setting_is_trimmed() {
 }
 
 #[test]
+fn a_missing_sample_preserves_the_next_heap_check() {
+    let mut schedule = TrimSchedule::new(1024);
+    schedule.looked(4096, None);
+    assert_eq!(
+        schedule.due_sample(ProcessMemory::default(), LOOK_AT_LEAST_EVERY),
+        None
+    );
+    assert_eq!(schedule.peak, Some(4096));
+    let memory = parse_status("RssAnon: 6 kB\n");
+    assert_eq!(
+        schedule.due_sample(memory, Duration::from_secs(60)),
+        Some(6144)
+    );
+}
+
+#[test]
 fn the_allocator_is_read_after_growth_past_the_peak_or_after_a_long_while() {
     let gib = 1 << 30;
     let minute = Duration::from_secs(60);

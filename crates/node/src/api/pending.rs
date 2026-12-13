@@ -1,5 +1,4 @@
 use super::feed::{Feed, now_millis};
-use crate::chain::{bootstrap::ChainStore, transaction_status::finalized_status};
 use crate::p2p::host::NodeHost;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tenrai_client_api::{
@@ -13,13 +12,13 @@ const MAX_QUEUED: usize = 65_536;
 const MAX_TRACKED: usize = 100_000;
 const MAX_SCANS_PER_TICK: usize = 1_024;
 const MAX_CHECKS_PER_CUT: usize = 1_024;
-const FINALIZED_PAGE: usize = 256;
 
 pub(crate) type Output = (u32, SpendLock, u128);
 
 struct Tracked {
     announced: Vec<SpendLock>,
     streamed: bool,
+    awaiting_lookup: bool,
 }
 
 /// Mempool transactions the node has told someone about, until they finalize or leave.
@@ -125,6 +124,7 @@ impl PendingTracker {
             Tracked {
                 announced,
                 streamed,
+                awaiting_lookup: false,
             },
         );
     }
@@ -143,8 +143,9 @@ impl PendingTracker {
             self.order.clear();
             return Vec::new();
         }
-        let tracked = &self.tracked;
-        self.order.retain(|id| tracked.contains_key(id));
+        if self.order.len() > self.tracked.len() {
+            self.order.retain(|id| self.tracked.contains_key(id));
+        }
         let candidates = self
             .order
             .iter()
@@ -170,9 +171,9 @@ impl PendingTracker {
         for (id, in_mempool, status) in checked {
             let front = self.order.pop_front();
             debug_assert_eq!(front, Some(id));
-            if !self.tracked.contains_key(&id) {
+            let Some(entry) = self.tracked.get_mut(&id) else {
                 continue;
-            }
+            };
             if in_mempool {
                 self.order.push_back(id);
                 continue;
@@ -182,6 +183,7 @@ impl PendingTracker {
             } else if status.is_some() {
                 self.order.push_back(id);
             } else {
+                entry.awaiting_lookup = true;
                 unresolved.push(id);
             }
         }
@@ -247,7 +249,9 @@ impl PendingTracker {
 
     pub(crate) fn retry(&mut self, transaction_ids: impl IntoIterator<Item = Hash384>) {
         for transaction_id in transaction_ids {
-            if self.tracked.contains_key(&transaction_id) && !self.order.contains(&transaction_id) {
+            if let Some(entry) = self.tracked.get_mut(&transaction_id)
+                && std::mem::take(&mut entry.awaiting_lookup)
+            {
                 self.order.push_back(transaction_id);
             }
         }
@@ -323,30 +327,5 @@ pub(crate) fn removal(status: &TransactionStatus) -> Option<(MempoolRemovalReaso
             height,
         )),
         _ => None,
-    }
-}
-
-/// Every transaction the cut finalized, with how it ended; read from storage, not the engine.
-pub(crate) fn finalized_outcomes(chain: &ChainStore, height: u64) -> Vec<Outcome> {
-    let mut outcomes = Vec::new();
-    let mut after = None;
-    loop {
-        let Ok(page) =
-            chain
-                .store()
-                .finalized_transaction_locations_at_height(height, after, FINALIZED_PAGE)
-        else {
-            return outcomes;
-        };
-        for record in page.records() {
-            let status = finalized_status(*record, None);
-            if let Some((reason, _)) = removal(&status) {
-                outcomes.push((record.transaction_id(), reason, Some(height)));
-            }
-        }
-        match page.next_after() {
-            Some(next) => after = Some(next),
-            None => return outcomes,
-        }
     }
 }

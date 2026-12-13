@@ -158,6 +158,7 @@ impl PendingCapacity {
 /// Tracks only outbound requests. Inbound work is bounded independently by each lane.
 pub(in crate::p2p::swarm) struct RequestTracker {
     pub(super) pending: HashMap<TrackedRequestId, PendingRequest>,
+    pub(super) downloads: downloads::Downloads,
     /// When each open request went out.
     pub(super) sent: HashMap<TrackedRequestId, std::time::Instant>,
     /// When each open sync body request is late, from its peer's measured rate.
@@ -182,6 +183,7 @@ impl RequestTracker {
     pub(in crate::p2p::swarm) fn new(live_body_limits: LiveWorkLimits) -> Self {
         Self {
             pending: HashMap::new(),
+            downloads: Default::default(),
             sent: HashMap::new(),
             due: HashMap::new(),
             capacity: PendingCapacity::default(),
@@ -411,7 +413,7 @@ impl RequestTracker {
     ) -> Option<std::time::Instant> {
         self.pending
             .iter()
-            .filter(|(_, request)| request.peer == peer)
+            .filter(|(key, request)| request.peer == peer && !self.downloads.cancelled(**key))
             .filter_map(|(key, _)| self.sent.get(key).copied())
             .min()
     }
@@ -514,12 +516,12 @@ impl RequestTracker {
             .count()
     }
 
-    /// The blocks the open relay requests to `peer` are still to bring.
+    /// The blocks the open sync requests to `peer` are still to bring.
     pub(in crate::p2p::swarm) fn owed_work(&self, peer: PeerId) -> Vec<Hash384> {
         self.pending
-            .values()
-            .filter(|request| request.peer == peer)
-            .flat_map(|request| match &request.expected_relay_response {
+            .iter()
+            .filter(|(key, request)| request.peer == peer && key.lane == ProtocolLane::Sync)
+            .flat_map(|(_, request)| match &request.expected_relay_response {
                 ExpectedRelayResponse::Work(ids) => ids.clone(),
                 ExpectedRelayResponse::WorkTransactions(partials) => {
                     partials.iter().map(PartialWork::block_id).collect()
@@ -537,6 +539,7 @@ impl RequestTracker {
         let key = TrackedRequestId { lane, id };
         let request = self.pending.remove(&key)?;
         self.sent.remove(&key);
+        self.downloads.remove(key);
         self.due.remove(&key);
         self.capacity
             .release(request.kind.capacity_class(lane), request.peer);
@@ -547,7 +550,10 @@ impl RequestTracker {
         Some(request)
     }
 
-    /// Verifies the sender before consuming its response slot.
+    pub(in crate::p2p::swarm) fn tracks(&self, lane: ProtocolLane, id: OutboundRequestId) -> bool {
+        self.pending.contains_key(&TrackedRequestId { lane, id })
+    }
+
     /// How long the open request `id` has been on its way, for the logs.
     pub(in crate::p2p::swarm) fn waited(
         &self,
@@ -559,6 +565,7 @@ impl RequestTracker {
             .map(std::time::Instant::elapsed)
     }
 
+    /// Verifies the sender before consuming its response slot.
     pub(in crate::p2p::swarm) fn take_response(
         &mut self,
         lane: ProtocolLane,
@@ -570,7 +577,10 @@ impl RequestTracker {
         if request.peer != peer {
             return Err(ResponseLookupError::WrongPeer);
         }
-        self.remove(lane, id).ok_or(ResponseLookupError::Missing)
+        let cancelled = self.downloads.cancelled(key);
+        self.remove(lane, id)
+            .filter(|_| !cancelled)
+            .ok_or(ResponseLookupError::Missing)
     }
 
     /// Drops what `peer` still owes and returns it, so that bodies it served for another

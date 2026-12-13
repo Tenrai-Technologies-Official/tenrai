@@ -240,13 +240,30 @@ where
         sink,
     )
     .map_err(BootstrapPackageSinkStreamError::Recovery)?;
-    for descriptor in manifest.segments() {
+    let total = manifest.segments().len();
+    let started = std::time::Instant::now();
+    let mut reported = started;
+    for (done, descriptor) in manifest.segments().iter().enumerate() {
         let segment =
             load_segment(*descriptor).map_err(BootstrapPackageSinkStreamError::Package)?;
         verifier = verifier
             .accept_segment(&segment)
             .map_err(BootstrapPackageSinkStreamError::Recovery)?;
+        if reported.elapsed() >= std::time::Duration::from_secs(60) {
+            reported = std::time::Instant::now();
+            tracing::info!(
+                checked = done + 1,
+                segments = total,
+                seconds = started.elapsed().as_secs(),
+                "snapshot package: segments checked"
+            );
+        }
     }
+    tracing::info!(
+        segments = total,
+        seconds = started.elapsed().as_secs(),
+        "snapshot package: all segments checked"
+    );
     verifier
         .finish()
         .map_err(BootstrapPackageSinkStreamError::Recovery)

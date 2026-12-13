@@ -76,6 +76,33 @@ fn a_seeded_index_answers_balances_utxos_and_history() {
 }
 
 #[test]
+fn address_read_keeps_one_head_balance_and_history_floor_across_a_rebuild() {
+    let (path, store) = store("lock-index-read");
+    let first = record(1, 0, 10, 0, 7);
+    store.seed_lock_index(head(0), &[first], true).unwrap();
+    let old = store.lock_index_read().unwrap();
+    store.reset_lock_index().unwrap();
+    store
+        .seed_lock_index(head(4), &[record(2, 0, 40, 4, 7)], true)
+        .unwrap();
+    assert_eq!(old.head(), Some(head(0)));
+    assert_eq!(old.changes_from().unwrap(), Some(0));
+    assert_eq!(old.balance(lock(7)).unwrap().atoms, 10);
+    let page = old.history(lock(7), None, 1).unwrap();
+    assert_eq!(page.head, old.head());
+    assert_eq!(page.items[0].record, first);
+    drop(old);
+    let new = store.lock_index_read().unwrap();
+    assert_eq!(new.head(), Some(head(4)));
+    assert_eq!(new.changes_from().unwrap(), Some(5));
+    assert_eq!(new.balance(lock(7)).unwrap().atoms, 40);
+    assert_eq!(new.history(lock(7), None, 1).unwrap().items[0].height, 4);
+    drop(new);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn applying_a_cut_moves_value_and_records_the_spender() {
     let (path, store) = store("lock-index-apply");
     let first = record(1, 0, 10, 1, 7);
@@ -128,6 +155,28 @@ fn applying_a_cut_moves_value_and_records_the_spender() {
     assert_eq!(older.items.len(), 1);
     assert_eq!(older.items[0].kind, LockEventKind::Received);
     assert!(older.more);
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
+fn an_overflow_does_not_commit_a_partial_cut() {
+    let (path, store) = store("lock-index-overflow");
+    store
+        .seed_lock_index(head(1), &[record(1, 0, u128::MAX, 1, 7)], true)
+        .unwrap();
+    let update = LockIndexUpdate {
+        spent: vec![],
+        created: vec![record(2, 0, 1, 2, 8), record(2, 1, 1, 2, 7)],
+    };
+    assert!(matches!(
+        store.apply_lock_index(head(2), &update),
+        Err(LockIndexError::BalanceOverflow)
+    ));
+    assert_eq!(store.lock_index_head().unwrap(), Some(head(1)));
+    assert_eq!(store.lock_balance(lock(7)).unwrap().1.utxos, 1);
+    assert_eq!(store.lock_balance(lock(8)).unwrap().1.atoms, 0);
+    assert!(store.lock_utxos(lock(8), None, 1).unwrap().items.is_empty());
     drop(store);
     remove_test_directory(path);
 }

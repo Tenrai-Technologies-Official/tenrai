@@ -54,7 +54,7 @@ pub(crate) struct BootstrapPackageResponder {
     /// The local store: every bridge it holds is offered and served as it is asked for.
     stored_bridges: Option<ChainStore>,
     metadata_deferred: bool,
-    /// Packages from elsewhere that are not served before their check, newest first.
+    /// Packages awaiting a full local check.
     waiting: Vec<PathBuf>,
 }
 
@@ -397,18 +397,30 @@ impl BootstrapPackageResponder {
         self.metadata_deferred
     }
 
-    /// Packages from elsewhere that wait for their check, newest first.
+    /// Packages awaiting a full local check.
     pub(crate) fn waiting_packages(&self) -> &[PathBuf] {
         &self.waiting
     }
 
-    pub(crate) fn retaining_packages(
+    pub(crate) fn require_installations(
         mut self,
-        keep: impl Fn(FinalizedHead, tenrai_primitives::Hash384) -> bool,
-    ) -> Self {
-        self.packages
-            .retain(|package| keep(package.target, package.package.manifest_commitment()));
-        self
+        store: &tenrai_traidag_storage::TraiDagStore,
+    ) -> Result<Self, tenrai_traidag_storage::StoreError> {
+        let _lifecycle = store.retention_package_lifecycle()?;
+        for served in std::mem::take(&mut self.packages) {
+            let height = served.target.height();
+            let manifest = served.package.manifest_commitment();
+            if store.retention_provider_rejected(height, manifest)? {
+                continue;
+            }
+            match store.installed_retention_manifest(height)? {
+                Some(id) if id == manifest => self.packages.push(served),
+                Some(_) => {}
+                // A restart can fall between directory publication and the database write.
+                None => self.waiting.push(served.package.root().to_path_buf()),
+            }
+        }
+        Ok(self)
     }
 
     /// Returns only the exact range bound by the request descriptor.

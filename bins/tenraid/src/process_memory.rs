@@ -100,6 +100,11 @@ impl TrimSchedule {
         }
     }
 
+    fn due_sample(&mut self, memory: ProcessMemory, since_look: Duration) -> Option<u64> {
+        let rss = memory.anonymous_rss_bytes?;
+        self.due(rss, since_look).then_some(rss)
+    }
+
     fn due(&mut self, anonymous_rss: u64, since_look: Duration) -> bool {
         let peak = *self.peak.get_or_insert(anonymous_rss);
         if let Some((before, after)) = self.trimmed
@@ -182,17 +187,13 @@ pub(crate) fn start_trimming(above: Option<u64>) {
         let started = std::thread::Builder::new()
             .name("heap-trim".into())
             .spawn(move || {
-                let anonymous_rss = || sample().anonymous_rss_bytes;
                 let mut schedule = TrimSchedule::new(above);
                 let mut looked = Instant::now();
                 LOOK_EVERY_SECONDS.store(schedule.look_every.as_secs(), Ordering::Relaxed);
                 loop {
                     std::thread::sleep(CHECK_EVERY);
-                    let Some(rss) = anonymous_rss() else {
-                        return;
-                    };
                     let waited = schedule.look_every;
-                    let due = schedule.due(rss, looked.elapsed());
+                    let due = schedule.due_sample(sample(), looked.elapsed());
                     if schedule.look_every != waited {
                         LOOK_EVERY_SECONDS.store(schedule.look_every.as_secs(), Ordering::Relaxed);
                         tracing::debug!(
@@ -200,12 +201,12 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                             "periodic heap look interval changed"
                         );
                     }
-                    if !due {
+                    let Some(rss) = due else {
                         continue;
-                    }
+                    };
                     looked = Instant::now();
                     let Some(heap) = glibc::sample() else {
-                        return;
+                        break;
                     };
                     let look_took = looked.elapsed();
                     *LAST_HEAP.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -224,7 +225,7 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                     }
                     let began = Instant::now();
                     if !glibc::trim() {
-                        return;
+                        break;
                     }
                     let took = began.elapsed();
                     TRIMS.fetch_add(1, Ordering::Relaxed);
@@ -232,7 +233,7 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                         u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
                         Ordering::Relaxed,
                     );
-                    let rss_after = anonymous_rss().unwrap_or(rss);
+                    let rss_after = sample().anonymous_rss_bytes.unwrap_or(rss);
                     schedule.looked(rss, Some(rss_after));
                     tracing::debug!(
                         kept,
@@ -240,9 +241,10 @@ pub(crate) fn start_trimming(above: Option<u64>) {
                         rss_after,
                         look_millis = look_took.as_millis(),
                         millis = took.as_millis(),
-                        "free heap given back to the system"
+                        "heap trim completed"
                     );
                 }
+                LOOK_EVERY_SECONDS.store(0, Ordering::Relaxed);
             });
         if let Err(error) = started {
             tracing::warn!(%error, "the heap is not trimmed");

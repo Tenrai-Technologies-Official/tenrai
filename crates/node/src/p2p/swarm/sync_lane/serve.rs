@@ -204,11 +204,12 @@ impl SyncServeBudget {
             self.entries.insert(
                 identity,
                 Entry {
-                    response_bytes: ByteBudget::with_refill(
+                    response_bytes: ByteBudget::with_refill_at(
                         self.response_bytes,
                         self.response_refill_bytes,
+                        now,
                     ),
-                    requests: ByteBudget::new(self.requests),
+                    requests: ByteBudget::with_refill_at(self.requests, self.requests, now),
                     in_flight: 0,
                     touched_at: now,
                 },

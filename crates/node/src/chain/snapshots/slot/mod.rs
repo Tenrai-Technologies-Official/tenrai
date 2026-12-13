@@ -24,7 +24,7 @@ use selector::*;
 
 const DATA_DIRECTORY_LOCK: &str = "traidag.node.lock";
 const ACTIVE_SLOT_FILE: &str = "traidag.active";
-const SLOT_DIRECTORY: &str = "traidag.slots";
+pub(crate) const SLOT_DIRECTORY: &str = "traidag.slots";
 const STORE_RETIREMENT_FILE: &str = "traidag.store-retirement";
 const STORE_RETIREMENT_TEMPORARY_FILE: &str = ".traidag.store-retirement.tmp";
 const RESET_MARKER_FILE: &str = "traidag.reset-in-progress";

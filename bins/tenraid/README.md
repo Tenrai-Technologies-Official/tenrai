@@ -93,8 +93,8 @@ docker compose -f compose.yaml -f compose.validator.yaml up --build -d
 | `run` | Starts the node |
 | `genesis` | Prints the selected network's identity and rule schedule |
 | `init` | Creates the chain database from genesis and prints the head |
-| `inspect` | Prints the finalized head |
-| `verify-store` | Opens the database, checks it against the manifest and prints the head |
+| `inspect` | Reads the finalized head from the existing database while the node is stopped |
+| `verify-store` | Opens the existing database read-only, checks it against the manifest and prints the finalized head |
 | `reset-db --yes` | Deletes the chain database. The node identity and the peer book stay |
 | `reset-peers --yes` | Forgets every learned peer. Peers from `--peer` and the settings file stay |
 | `reset-identity --yes` | Deletes the node identity; the next start creates a new one. Others need the new `--peer` value, wallets have to trust the new signing identity. Validator overlay keys stay |

@@ -31,6 +31,10 @@ pub(super) fn handle_sync_response(
             return;
         }
     };
+    if pending.kind == PendingKind::AheadProbe {
+        ahead_probe_answered(node, swarm, state, work, peer, request_id, response);
+        return;
+    }
     let shared = pending.owner.is_some_and(|owner| owner != peer);
     if pending.kind == PendingKind::WantedWork {
         note_body_delivery(state, peer, Some(&response));
@@ -712,6 +716,11 @@ pub(super) fn handle_sync_failure(
         PendingKind::WorkBody | PendingKind::WantedWork
     ) {
         note_body_delivery(state, peer, None);
+    }
+    if pending.kind == PendingKind::AheadProbe {
+        debug!(peer = %peer, %error, "a peer did not answer the ahead probe");
+        ahead_probe_failed(state, request_id);
+        return;
     }
     if pending.kind == PendingKind::WantedWork {
         debug!(peer = %peer, %error, "a peer did not answer for blocks the finality waits for");

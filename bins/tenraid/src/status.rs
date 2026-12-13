@@ -108,12 +108,14 @@ impl Monitor {
                 )));
                 None
             }
-            (sync, None) => {
-                self.sync = sync;
+            (Some(mut sync), None) => {
+                sync.elapsed += elapsed;
+                self.sync = Some(sync);
                 None
             }
+            (None, None) => None,
         };
-        let status = line(sample, progress);
+        let status = line(sample, progress, elapsed);
         lines.push(match sample.peers {
             Some(peers) if peers.connected == 0 => Line::Warn(status),
             _ => Line::Info(status),
@@ -178,6 +180,7 @@ pub(crate) async fn log_status(node: NodeHost, engine: SharedCutEngine, epochs: 
     let mut monitor = Monitor::new(epochs);
     let mut blocks = 0;
     let mut last = Instant::now();
+    let mut last_tally = last;
     loop {
         tokio::select! {
             _ = status.tick() => {
@@ -195,9 +198,12 @@ pub(crate) async fn log_status(node: NodeHost, engine: SharedCutEngine, epochs: 
             _ = submissions.tick() => {
                 let counts = node.submissions();
                 let (transactions, blocks) = counts.take();
-                log(submitted("transaction", &transactions)
+                let now = Instant::now();
+                let elapsed = now - last_tally;
+                last_tally = now;
+                log(submitted("transaction", &transactions, elapsed)
                     .into_iter()
-                    .chain(submitted("block", &blocks))
+                    .chain(submitted("block", &blocks, elapsed))
                     .collect());
                 counts.log_mining_busy();
             }
@@ -284,7 +290,11 @@ fn connected(sample: Sample) -> bool {
     sample.peers.is_some_and(|peers| peers.connected > 0)
 }
 
-pub(crate) fn line(sample: Sample, progress: Option<Progress>) -> String {
+fn interval_seconds(elapsed: Duration) -> u64 {
+    (elapsed.as_secs_f64().round() as u64).max(1)
+}
+
+fn line(sample: Sample, progress: Option<Progress>, elapsed: Duration) -> String {
     let mut parts = vec![match (behind(sample), progress) {
         (Some(best), Some(progress)) => {
             let mut head = format!(
@@ -303,7 +313,7 @@ pub(crate) fn line(sample: Sample, progress: Option<Progress>) -> String {
         "{} and {} in the last {}s",
         count(sample.new_cuts, "new cut"),
         count(sample.blocks, "block"),
-        STATUS_LOG_INTERVAL.as_secs()
+        interval_seconds(elapsed)
     ));
     if let Some(progress) = progress.filter(|progress| progress.bytes_per_second > 0) {
         parts.push(format!(
@@ -337,7 +347,7 @@ pub(crate) fn line(sample: Sample, progress: Option<Progress>) -> String {
 }
 
 /// Silent when nothing came in; a warning when something was turned away.
-pub(crate) fn submitted(noun: &str, counts: &Submitted) -> Option<Line> {
+fn submitted(noun: &str, counts: &Submitted, elapsed: Duration) -> Option<Line> {
     let total = counts.accepted + counts.known + counts.rejected;
     if total == 0 {
         return None;
@@ -356,7 +366,7 @@ pub(crate) fn submitted(noun: &str, counts: &Submitted) -> Option<Line> {
     let text = format!(
         "{} submitted in the last {}s: {}",
         count(total, noun),
-        TALLY_EVERY.as_secs(),
+        interval_seconds(elapsed),
         parts.join(", ")
     );
     Some(match counts.rejected {

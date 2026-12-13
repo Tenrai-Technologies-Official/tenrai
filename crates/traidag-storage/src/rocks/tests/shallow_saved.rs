@@ -113,6 +113,59 @@ fn load(cached: &Cached, configs: &[PatriciaConfig], height: u64, saved: &Saved)
 }
 
 #[test]
+fn a_failed_cache_replace_leaves_no_partial_file() {
+    let saved = Saved::new("shallow-replace");
+    let source = Cached::new("shallow-replace-source", 1, &[]);
+    fs::create_dir(saved.file()).unwrap();
+    assert!(
+        source
+            .store()
+            .save_shallow_trie(&[], HEIGHT, &saved.file(), &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(saved.file().is_dir());
+    assert!(!saved.file().with_extension("partial").exists());
+}
+
+#[test]
+fn another_save_cannot_remove_an_active_writer_or_replace_a_cache_after_stop() {
+    let saved = Saved::new("shallow-stop");
+    let source = Cached::new("shallow-stop-source", 1, &[]);
+    let file = saved.file();
+    let partial = file.with_extension("partial");
+    fs::write(&file, b"saved").unwrap();
+    fs::write(&partial, b"writing").unwrap();
+    let lock = File::create_new(file.with_added_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let write = |stop| {
+        source
+            .store()
+            .save_shallow_trie(&[], HEIGHT, &file, &AtomicBool::new(stop))
+    };
+    assert!(write(false).is_err());
+    assert_eq!(fs::read(&partial).unwrap(), b"writing");
+    drop(lock);
+    assert!(!write(true).unwrap().complete);
+    assert_eq!(fs::read(&file).unwrap(), b"saved");
+    assert!(write(false).unwrap().complete);
+    assert!(load(&source, &[], HEIGHT, &saved).complete);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn trailing_bytes_and_truncation_are_not_a_complete_cache() {
+    let saved = Saved::new("shallow-end");
+    let source = Cached::new("shallow-end-source", 1, &[]);
+    assert!(save(&source, &[], &saved).complete);
+    let mut bytes = fs::read(saved.file()).unwrap();
+    bytes.push(1);
+    fs::write(saved.file(), &bytes).unwrap();
+    assert!(!load(&source, &[], HEIGHT, &saved).complete);
+    fs::write(saved.file(), &bytes[..bytes.len() - 2]).unwrap();
+    assert!(!load(&source, &[], HEIGHT, &saved).complete);
+}
+
+#[test]
 fn a_saved_shallow_part_comes_back_into_a_restarted_store_of_the_same_chain() {
     let (utxo_root, utxos) = map(UTXO_MAP, 2_000);
     let (status_root, statuses) = map(BLOCK_STATUS_MAP, 300);
@@ -220,8 +273,7 @@ fn a_damaged_chunk_or_a_node_that_does_not_match_its_hash_puts_back_none_of_its_
         SavedShallow::default()
     );
 
-    // Changes with a digest made to match: a node's own hash, or a count no chunk of this size
-    // can hold, still refuse the chunk, the count before anything is allocated for it.
+    // A correct chunk digest cannot replace node hash and record count checks.
     let head = records - CHUNK_HEAD;
     let length = u32::from_be_bytes(intact[head + 5..head + 9].try_into().unwrap()) as usize;
     let forge = |change: &dyn Fn(&mut Vec<u8>)| {
@@ -236,10 +288,12 @@ fn a_damaged_chunk_or_a_node_that_does_not_match_its_hash_puts_back_none_of_its_
         forge(&|forged| forged[records + RECORD_HEAD + 5] ^= 1),
         SavedShallow::default()
     );
-    assert_eq!(
-        forge(&|forged| forged[head + 1..head + 5].copy_from_slice(&u32::MAX.to_be_bytes())),
-        SavedShallow::default()
-    );
+    for count in [0, 1, u32::MAX] {
+        assert_eq!(
+            forge(&|forged| forged[head + 1..head + 5].copy_from_slice(&count.to_be_bytes())),
+            SavedShallow::default()
+        );
+    }
     assert!(
         shallow(&nodes, source.store().nodes().shallow_depth())
             .iter()

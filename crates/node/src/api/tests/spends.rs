@@ -488,6 +488,27 @@ async fn the_install_hands_the_index_the_spenders_it_would_read_from_the_blocks(
     assert_eq!(held.get(&reward.outpoint), Some(&payment.transaction_id()));
     let read = indexer::transparent_spenders_at(&chain, height).unwrap();
     assert_eq!(*held, read);
+    let feed = Feed::new(AddressNetwork::Development);
+    let id = payment.transaction_id();
+    for tracking in [false, true] {
+        let outcomes = crate::api::feed_task::record_finalized(&chain, &feed, height, 1, tracking);
+        if tracking {
+            assert_eq!(
+                outcomes,
+                [(
+                    id,
+                    tenrai_client_api::MempoolRemovalReason::Finalized,
+                    Some(height)
+                )]
+            );
+        } else {
+            assert!(outcomes.is_empty());
+        }
+        let recent = feed.recent_transactions(2);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].transaction_id.hash(), id);
+        assert_eq!(recent[0].finalized_height, Some(height));
+    }
     drop(node);
     let _ = std::fs::remove_dir_all(path);
 }

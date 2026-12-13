@@ -173,7 +173,7 @@ pub(crate) async fn mining_template(
         .map_err(Failure::from)?;
     // A cached head is enough for the sync check during a concurrent install.
     let height = state.node.try_head().map_err(Failure::from)?.height();
-    let sync = live::sync_status(&state.node, height);
+    let sync = live::verified_sync_status(&state.node, height);
     let synced_ago = state.node.synced_ago(sync.synced);
     if let Some(refusal) =
         live::mining_refusal(&sync, state.node.mines_when_not_synced(), synced_ago)

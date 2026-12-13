@@ -142,3 +142,31 @@ fn probe_failure_is_fail_closed_only_in_enforcement_mode() {
     assert!(observe.allows_durable_commit());
     assert!(!observe.pauses_optional_background_work());
 }
+
+#[test]
+fn an_export_stops_above_the_soft_level_while_ingress_is_still_allowed() {
+    let monitor = DiskPressureMonitor::new(".", config());
+    assert!(monitor.export_short_of_room());
+    assert_eq!(monitor.observe_probe_result(Ok(224)), DiskPressure::Healthy);
+    assert!(monitor.allows_optional_ingress());
+    assert!(!monitor.pauses_optional_background_work());
+    assert!(monitor.export_short_of_room());
+    assert_eq!(monitor.observe_probe_result(Ok(225)), DiskPressure::Healthy);
+    assert!(!monitor.export_short_of_room());
+    assert_eq!(monitor.observe_probe_result(Ok(200)), DiskPressure::Soft);
+    assert!(monitor.export_short_of_room());
+
+    let observe = DiskPressureMonitor::new(
+        ".",
+        DiskPressureConfig::new(
+            DiskPressureMode::Observe,
+            100,
+            200,
+            300,
+            Duration::from_secs(1),
+        )
+        .unwrap(),
+    );
+    assert_eq!(observe.observe_probe_result(Ok(150)), DiskPressure::Soft);
+    assert!(!observe.export_short_of_room());
+}

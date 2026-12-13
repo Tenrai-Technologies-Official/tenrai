@@ -55,11 +55,20 @@ impl VerifiedSnapshotBridgeRecovery {
     }
 }
 
+/// A bridge that peers offered from the asked head, with the peers that offered exactly it. Each
+/// validator builds its bridge from the signatures it gathered, so another peer may hold other
+/// bytes for the same epoch end and would refuse the chunks of this one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OfferedBridge {
+    pub(super) request: BootstrapSnapshotBridgeRequest,
+    pub(super) peers: Vec<libp2p::PeerId>,
+}
+
 pub(super) async fn request_bridge_offers<T: BootstrapTransport>(
     transport: &T,
     peers: &[libp2p::PeerId],
     query: BootstrapSnapshotBridgeOffersRequest,
-) -> Result<Vec<BootstrapSnapshotBridgeRequest>, SnapshotBridgeRecoveryError> {
+) -> Result<Vec<OfferedBridge>, SnapshotBridgeRecoveryError> {
     let mut candidates = Vec::new();
     let mut pending = FuturesUnordered::new();
     for peer in peers.iter().copied() {
@@ -140,7 +149,7 @@ pub(super) async fn request_bridge_offers<T: BootstrapTransport>(
             .collect::<Result<Vec<BootstrapSnapshotBridgeRequest>, BootstrapWireError>>();
         match offers {
             Ok(offers) => {
-                candidates.extend(offers);
+                candidates.extend(offers.into_iter().map(|offer| (offer, peer)));
                 grace_end.get_or_insert_with(|| tokio::time::Instant::now() + BRIDGE_OFFER_GRACE);
             }
             Err(error) => {
@@ -148,7 +157,7 @@ pub(super) async fn request_bridge_offers<T: BootstrapTransport>(
             }
         }
     }
-    candidates.sort_unstable_by(|left, right| {
+    candidates.sort_unstable_by(|(left, _), (right, _)| {
         compare_snapshot_bridge_descriptors(
             left.target_head(),
             left.commitment(),
@@ -158,10 +167,26 @@ pub(super) async fn request_bridge_offers<T: BootstrapTransport>(
             right.encoded_bytes(),
         )
     });
-    candidates.dedup();
-    candidates.truncate(MAX_BOOTSTRAP_BRIDGE_OFFERS);
-    if !candidates.is_empty() {
-        Ok(candidates)
+    let mut offered = Vec::<OfferedBridge>::new();
+    for (request, _) in &candidates {
+        if offered.last().is_some_and(|last| last.request == *request) {
+            continue;
+        }
+        if offered.len() == MAX_BOOTSTRAP_BRIDGE_OFFERS {
+            break;
+        }
+        let offering = peers
+            .iter()
+            .copied()
+            .filter(|peer| candidates.contains(&(*request, *peer)))
+            .collect();
+        offered.push(OfferedBridge {
+            request: *request,
+            peers: offering,
+        });
+    }
+    if !offered.is_empty() {
+        Ok(offered)
     } else if silent && !answered {
         Err(SnapshotBridgeRecoveryError::Unreachable)
     } else {

@@ -62,7 +62,7 @@ pub(crate) fn resolve(
     Ok(StoreCacheChoice {
         caches,
         configured,
-        preload: settings.shallow_trie_preload.unwrap_or(true),
+        preload: shallow > 0 && settings.shallow_trie_preload.unwrap_or(true),
     })
 }
 

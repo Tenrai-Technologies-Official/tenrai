@@ -30,7 +30,6 @@ use forward::HistoryQuery;
 pub(crate) use history_ranges::history_ranges;
 
 const DEFAULT_HISTORY_PAGE: u16 = 100;
-const CHANGE_READ_ATTEMPTS: usize = 3;
 
 /// Cursor pages are pinned; after pages continue a moving keyset without holding a DB snapshot.
 #[derive(Deserialize)]
@@ -94,7 +93,7 @@ pub(crate) async fn utxos(
     let requested_anchor = cursor.map(UtxoPageCursor::anchor);
     let network = state.snapshot()?.network;
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let page = chain
                 .store()
                 .lock_utxos(lock, after, limit)
@@ -128,7 +127,7 @@ pub(crate) async fn balance(
 ) -> Result<Json<AddressBalance>, Failure> {
     let (text, lock) = parse_address(&state, &address)?;
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let (head, balance) = chain
                 .store()
                 .lock_balance(lock)
@@ -164,7 +163,7 @@ pub(crate) async fn balances(
 ) -> Result<Json<AddressBalances>, Failure> {
     let targets = parse_batch(&state, &request.addresses)?;
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let locks = targets.iter().map(|(_, lock)| *lock).collect::<Vec<_>>();
             let (head, rows) = chain
                 .store()
@@ -195,7 +194,7 @@ pub(crate) async fn utxo_batch(
 ) -> Result<Json<AddressUtxoBatch>, Failure> {
     let targets = parse_batch(&state, &request.addresses)?;
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let locks = targets.iter().map(|(_, lock)| *lock).collect::<Vec<_>>();
             let (head, pages) = chain
                 .store()
@@ -241,21 +240,23 @@ pub(crate) async fn history(
         .map(decode_event_cursor)
         .transpose()?;
     state
-        .query(move |chain| {
-            let page = chain
+        .address_query(move |chain| {
+            let index = chain
                 .store()
-                .lock_history(lock, before, limit)
+                .lock_index_read()
                 .map_err(|error| Failure::of_address_index(&error))?;
-            let head = indexed(page.head)?;
+            let head = indexed(index.head())?;
+            let page = index
+                .history(lock, before, limit)
+                .map_err(|error| Failure::of_address_index(&error))?;
             let next_cursor = page
                 .more
                 .then(|| page.items.last().map(event_cursor))
                 .flatten();
-            let history_from = chain
-                .store()
-                .lock_changes_from()
+            let history_from = index
+                .changes_from()
                 .map_err(|error| Failure::of_address_index(&error))?
-                .unwrap_or(0);
+                .unwrap_or_else(|| head.height.saturating_add(1));
             Ok(Json(AddressHistoryPage {
                 api_version: ApiVersion::V1,
                 address: text,
@@ -275,76 +276,69 @@ pub(crate) async fn changes(
     let targets = parse_batch(&state, &request.addresses)?;
     let after = request.after_height;
     state
-        .query(move |chain| {
-            for _ in 0..CHANGE_READ_ATTEMPTS {
-                if let Some(changes) = read_changes(&chain, &targets, after)? {
-                    return Ok(Json(changes));
-                }
-            }
-            Err(Failure::busy())
-        })
+        .address_query(move |chain| read_changes(&chain, &targets, after).map(Json))
         .await
 }
 
-/// Balances and histories are separate snapshots; a moved index head means reading again.
 fn read_changes(
     chain: &ChainStore,
     targets: &[(String, SpendLock)],
     after: u64,
-) -> Result<Option<AddressChanges>, Failure> {
-    let mut indexed_height = None;
-    let mut changes = Vec::new();
-    let mut resync = Vec::new();
-    let mut held = Vec::with_capacity(targets.len());
+) -> Result<AddressChanges, Failure> {
+    let index = chain
+        .store()
+        .lock_index_read()
+        .map_err(|error| Failure::of_address_index(&error))?;
+    let indexed_height = indexed(index.head())?.height;
+    let mut answer = AddressChanges {
+        api_version: ApiVersion::V1,
+        after_height: after,
+        indexed_height,
+        changes: Vec::new(),
+        resync: Vec::new(),
+    };
+    if indexed_height <= after {
+        return Ok(answer);
+    }
+    let from = index
+        .changes_from()
+        .map_err(|error| Failure::of_address_index(&error))?;
+    if from.is_none_or(|first| first > after + 1) {
+        let held = targets
+            .iter()
+            .map(|(_, lock)| index.balance(*lock).map(|balance| balance.utxos > 0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| Failure::of_address_index(&error))?;
+        drop(index);
+        answer.resync = used_addresses(chain, targets, &held)?;
+        return Ok(answer);
+    }
     for (address, lock) in targets {
-        let (head, balance) = chain
-            .store()
-            .lock_balance(*lock)
+        let page = index
+            .history(*lock, None, MAX_CHANGE_EVENTS_PER_ADDRESS + 1)
             .map_err(|error| Failure::of_address_index(&error))?;
-        held.push(balance.utxos > 0);
-        let height = indexed(head)?.height;
-        if *indexed_height.get_or_insert(height) != height {
-            return Ok(None);
-        }
-        if height <= after {
-            continue;
-        }
-        let page = chain
-            .store()
-            .lock_history(*lock, None, MAX_CHANGE_EVENTS_PER_ADDRESS + 1)
-            .map_err(|error| Failure::of_address_index(&error))?;
-        if indexed(page.head)?.height != height {
-            return Ok(None);
-        }
         let recent = page
             .items
             .iter()
             .take_while(|event| event.height > after)
             .count();
-        if recent > MAX_CHANGE_EVENTS_PER_ADDRESS {
-            resync.push(address.clone());
+        if recent == 0 {
             continue;
         }
-        changes.extend(address_changes(address, &page.items[..recent], balance));
+        if recent > MAX_CHANGE_EVENTS_PER_ADDRESS {
+            answer.resync.push(address.clone());
+            continue;
+        }
+        let balance = index
+            .balance(*lock)
+            .map_err(|error| Failure::of_address_index(&error))?;
+        answer
+            .changes
+            .extend(address_changes(address, &page.items[..recent], balance)?);
     }
-    // Recheck the history floor in case pruning advanced during the query.
-    let from = chain
-        .store()
-        .lock_changes_from()
-        .map_err(|error| Failure::of_address_index(&error))?
-        .unwrap_or(0);
-    if after.saturating_add(1) < from && indexed_height.is_some_and(|height| height > after) {
-        changes.clear();
-        resync = used_addresses(chain, targets, &held)?;
-    }
-    changes.sort_by_key(|change| change.finalized_height);
-    Ok(Some(AddressChanges {
-        api_version: ApiVersion::V1,
-        after_height: after,
-        indexed_height: indexed_height.unwrap_or(after),
-        changes,
-        resync,
-    }))
+    drop(index);
+    answer.changes.sort_by_key(|change| change.finalized_height);
+    Ok(answer)
 }
 
 /// The addresses something ever happened on, which a node knows without their history: an address
@@ -378,7 +372,7 @@ fn address_changes(
     address: &str,
     events: &[LockEvent],
     balance: LockBalance,
-) -> Vec<AddressChange> {
+) -> Result<Vec<AddressChange>, Failure> {
     let (mut atoms, mut utxos) = (balance.atoms, balance.utxos);
     let mut changes = Vec::new();
     for group in events.chunk_by(|left, right| left.height == right.height) {
@@ -390,23 +384,32 @@ fn address_changes(
             balance: AtomAmount::new(atoms),
             utxos,
         };
+        // Undo receipts before restoring spends, even when spends sort first.
+        let mut spent = 0u128;
         for event in group {
             match event.kind {
                 LockEventKind::Received => {
                     change.received.push(utxo_dto(&event.record));
-                    atoms = atoms.saturating_sub(event.record.amount());
-                    utxos = utxos.saturating_sub(1);
+                    atoms = atoms
+                        .checked_sub(event.record.amount())
+                        .ok_or_else(Failure::internal)?;
+                    utxos = utxos.checked_sub(1).ok_or_else(Failure::internal)?;
                 }
                 LockEventKind::Spent => {
                     change.spent.push(outpoint_dto(event.record.outpoint()));
-                    atoms = atoms.saturating_add(event.record.amount());
-                    utxos = utxos.saturating_add(1);
+                    spent = spent
+                        .checked_add(event.record.amount())
+                        .ok_or_else(Failure::internal)?;
                 }
             }
         }
+        atoms = atoms.checked_add(spent).ok_or_else(Failure::internal)?;
+        utxos = utxos
+            .checked_add(change.spent.len() as u64)
+            .ok_or_else(Failure::internal)?;
         changes.push(change);
     }
-    changes
+    Ok(changes)
 }
 
 pub(super) fn parse_address(state: &ApiState, text: &str) -> Result<(String, SpendLock), Failure> {

@@ -45,6 +45,7 @@ fn a_lone_development_node_shows_height_cuts_blocks_and_transactions() {
             peers: None,
         },
         None,
+        TICK,
     );
     assert_eq!(
         line,
@@ -63,6 +64,7 @@ fn a_synced_node_shows_its_peers() {
             peers: peers(8, true, Some(120)),
         },
         None,
+        TICK,
     );
     assert_eq!(
         line,
@@ -140,6 +142,19 @@ fn sync_progress_is_scoped_to_verified_cuts() {
 }
 
 #[test]
+fn elapsed_time_includes_missed_ticks_and_disconnects() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000).unwrap());
+    monitor.observe(syncing(10, 90, 0), TICK);
+    let lines = monitor.observe(at(20, None), TICK * 2);
+    assert!(matches!(&lines[0], Line::Info(text) if text.contains("in the last 20s")));
+    let lines = monitor.observe(at(90, peers(2, true, Some(90))), TICK);
+    assert_eq!(
+        lines[0],
+        Line::Info("applied verified cuts through height 90, 80 cuts in 30 s".into())
+    );
+}
+
+#[test]
 fn a_node_without_peers_warns() {
     let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000).unwrap());
     let lines = monitor.observe(at(7, peers(0, false, None)), TICK);
@@ -154,7 +169,10 @@ fn a_node_without_peers_warns() {
 
 #[test]
 fn submissions_are_summed_up_and_silent_when_there_were_none() {
-    assert_eq!(submitted("transaction", &Submitted::default()), None);
+    assert_eq!(
+        submitted("transaction", &Submitted::default(), TALLY_EVERY),
+        None
+    );
     assert_eq!(
         submitted(
             "block",
@@ -162,10 +180,11 @@ fn submissions_are_summed_up_and_silent_when_there_were_none() {
                 accepted: 13,
                 known: 1,
                 ..Submitted::default()
-            }
+            },
+            TALLY_EVERY * 2
         ),
         Some(Line::Info(
-            "14 blocks submitted in the last 5s: 13 accepted, 1 already known".into()
+            "14 blocks submitted in the last 10s: 13 accepted, 1 already known".into()
         ))
     );
     assert_eq!(
@@ -176,7 +195,8 @@ fn submissions_are_summed_up_and_silent_when_there_were_none() {
                 rejected: 1,
                 last_rejection: Some("the fee is too low"),
                 ..Submitted::default()
-            }
+            },
+            TALLY_EVERY
         ),
         Some(Line::Warn(
             "3 transactions submitted in the last 5s: 2 accepted, 1 rejected (the fee is too low)"

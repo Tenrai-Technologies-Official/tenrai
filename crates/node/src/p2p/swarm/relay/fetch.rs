@@ -24,6 +24,61 @@ impl RelayState {
         fetch
     }
 
+    /// One replacement must cover the whole batch. Never split a stalled request into a fan-out.
+    pub(in crate::p2p::swarm) fn alternate_batch(
+        &mut self,
+        owner: PeerId,
+        objects: &[InventoryId],
+        sent: Instant,
+        now: Instant,
+        mut ready: impl FnMut(PeerId, RelaySlot) -> bool,
+    ) -> Option<RelayFetch> {
+        let slot = match objects.first()? {
+            InventoryId::Work(_)
+                if self.pool_room && self.work_queue.len() + objects.len() <= MAX_QUEUED_WORK =>
+            {
+                RelaySlot::Work
+            }
+            InventoryId::Transaction(_)
+                if self.transactions.len() + objects.len() <= MAX_QUEUED_TRANSACTIONS =>
+            {
+                RelaySlot::Transactions
+            }
+            _ => return None,
+        };
+        let mut common = Vec::new();
+        for (index, &object) in objects.iter().enumerate() {
+            if matches!(object, InventoryId::Work(id) if self.wants(&id)) {
+                return None;
+            }
+            let candidates = self.inventory.alternatives(object, owner, sent, now);
+            if index == 0 {
+                common = candidates;
+            } else {
+                common.retain(|p| candidates.contains(p));
+            }
+            if common.is_empty() {
+                return None;
+            }
+        }
+        let peer = common.into_iter().find(|peer| ready(*peer, slot))?;
+        let ids = objects.iter().map(|object| object.hash()).collect();
+        Some(match slot {
+            RelaySlot::Work => RelayFetch::Work { peer, ids },
+            _ => RelayFetch::Transactions { peer, ids },
+        })
+    }
+
+    pub(in crate::p2p::swarm) fn retry_from_another_peer(
+        &mut self,
+        object: InventoryId,
+        peer: PeerId,
+        now: Instant,
+    ) {
+        self.inventory.provider_failed(object, peer, now);
+        self.enqueue(object);
+    }
+
     /// Reserves the inventory entry only at the point an outbound request is about to be sent.
     pub(in crate::p2p::swarm) fn reserve_fetch(
         &mut self,
@@ -144,7 +199,7 @@ impl RelayState {
         if !self.pool_room {
             return None;
         }
-        let attempts = self.work_queue.len();
+        let attempts = self.work_queue.len().min(MAX_WORK_FETCH_SCAN);
         for _ in 0..attempts {
             let id = self.work_queue.pop_front()?;
             self.work_queue.push_back(id);

@@ -9,10 +9,10 @@ use super::{
     },
     runner::{
         REJECT_BUSY, REJECT_INCOMPATIBLE, REJECT_PROTOCOL, REJECT_UNAVAILABLE, Refused,
-        RunnerState, WorkQueues, disconnect_peer, handle_sync_fault,
-        maybe_emit_history_recovery_after_empty_range, protocol_violation, refusal_of,
-        request_alternate_sync, request_peer_list, request_preferred_range, reserve_sync_response,
-        send_response,
+        RunnerState, WorkQueues, ahead_probe_answered, ahead_probe_failed, disconnect_peer,
+        handle_sync_fault, maybe_emit_history_recovery_after_empty_range, protocol_violation,
+        refusal_of, request_alternate_sync, request_peer_list, request_preferred_range,
+        reserve_sync_response, send_response,
     },
     session::{
         CONFLICTING_FINALIZED_HEAD, CutRangeAcceptance, Deferred, PeerSession, WorkResponse,

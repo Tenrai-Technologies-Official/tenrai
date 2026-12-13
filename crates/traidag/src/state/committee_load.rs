@@ -111,7 +111,9 @@ fn run_round(
     }
     let votes = channel
         .send(&data)
-        .chunks_exact(AVAILABILITY_VOTE_BYTES)
+        .as_chunks::<AVAILABILITY_VOTE_BYTES>()
+        .0
+        .iter()
         .map(|bytes| {
             let v = AvailabilityVote::from_bytes(bytes).unwrap();
             v.verify(members).unwrap();
@@ -154,7 +156,7 @@ fn run_round(
                     .encode(),
             );
         }
-        for bytes in channel.send(&data).chunks_exact(VOTE_BYTES) {
+        for bytes in channel.send(&data).as_chunks::<VOTE_BYTES>().0 {
             round.admit_vote(Vote::from_bytes(bytes).unwrap()).unwrap();
         }
     }
@@ -199,7 +201,7 @@ fn committee_loopback_load() {
         let keys = &keys[..n];
         let members = committee(keys);
         let mut channel = Channel::new();
-        for (run, chunk) in txs.chunks_exact(PAYMENTS).enumerate() {
+        for (run, chunk) in txs.as_chunks::<PAYMENTS>().0.iter().enumerate() {
             let start = Instant::now();
             let before = channel.bytes;
             let mut batch = payment_batch(
@@ -212,7 +214,7 @@ fn committee_loopback_load() {
                 &stake_store,
             );
             let mut bytes = Vec::new();
-            for block in chunk.chunks_exact(TX_PER_BLOCK) {
+            for block in chunk.as_chunks::<TX_PER_BLOCK>().0 {
                 let wire = channel.send(&block.concat());
                 let mut offset = 0;
                 for item in block {

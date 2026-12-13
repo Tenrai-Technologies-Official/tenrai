@@ -213,10 +213,10 @@ fn an_answer_on_a_replaced_connection_costs_the_peer_nothing() {
         .sessions
         .insert(peer, authenticated_session(&fixture, height, 1));
     let ids = [Hash384([3; 48])];
-    let request_id = swarm
-        .behaviour_mut()
-        .relay
-        .send_request(&peer, WireRequest(PeerMessage::WorkInventory(ids.to_vec())));
+    let request_id = swarm.behaviour_mut().relay.send_request(
+        &peer,
+        WireRequest::from(PeerMessage::WorkInventory(ids.to_vec())),
+    );
     assert!(runner.requests.insert(
         ProtocolLane::Relay,
         request_id,

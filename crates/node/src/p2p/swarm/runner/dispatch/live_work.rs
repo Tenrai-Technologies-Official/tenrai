@@ -577,35 +577,17 @@ pub(super) fn authenticated_peers(sessions: &HashMap<PeerId, PeerSession>) -> Ve
         .collect()
 }
 
-/// A spread, not security material: a different cut takes different first hops.
-fn affinity(object: Hash384, peer: PeerId) -> u64 {
-    let mut value = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in object.as_bytes().iter().chain(peer.to_bytes().iter()) {
-        value ^= u64::from(*byte);
-        value = value.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    value
-}
-
-/// The rest hear it a hop later, which stops the echo.
-pub(super) fn relay_targets(state: &RunnerState, object: Hash384) -> Vec<PeerId> {
-    let mut peers = authenticated_peers(&state.sessions);
-    if peers.len() <= state.relay_fanout {
-        return peers;
-    }
-    peers.sort_unstable_by_key(|peer| affinity(object, *peer));
-    peers.truncate(state.relay_fanout);
-    peers
-}
-
-/// Every authenticated peer, in the order `object` spreads to them.
 pub(in crate::p2p::swarm::runner) fn relay_order(
     state: &RunnerState,
     object: Hash384,
+    round: usize,
 ) -> Vec<PeerId> {
-    let mut peers = authenticated_peers(&state.sessions);
-    peers.sort_unstable_by_key(|peer| affinity(object, *peer));
-    peers
+    state.relay.ranked_peers(
+        authenticated_peers(&state.sessions),
+        object,
+        round,
+        state.relay_fanout,
+    )
 }
 
 #[cfg(test)]

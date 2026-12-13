@@ -100,6 +100,24 @@ fn a_busy_response_still_spends_a_request_token() {
 }
 
 #[test]
+fn first_admission_starts_both_refill_clocks() {
+    let mut budget = SyncServeBudget::with_limits(100, 100, 1, 4, 1, Duration::from_secs(120));
+    let now = Instant::now() - Duration::from_secs(1);
+    let peer = identity(1);
+    assert!(budget.admit_at(peer, now));
+    assert!(budget.reserve_at(peer, now, 100));
+    assert!(budget.settle_at(peer, now, 100, 100));
+
+    let due = now + Duration::from_secs(60);
+    let early = due - Duration::from_millis(1);
+    assert!(!budget.admit_at(peer, early));
+    assert!(!budget.reserve_at(peer, early, 100));
+    assert!(budget.admit_at(peer, due));
+    assert!(budget.reserve_at(peer, due, 100));
+    assert!(!budget.admit_at(peer, due));
+}
+
+#[test]
 fn idle_entries_expire_but_active_reservations_are_kept() {
     let now = Instant::now();
     let mut budget = SyncServeBudget::with_limits(100, 100, 8, 2, 1, Duration::from_secs(10));

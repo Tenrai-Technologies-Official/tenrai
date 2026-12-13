@@ -19,6 +19,7 @@ use tenrai_primitives::Hash384;
 use tenrai_traidag::FinalizedHead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+mod downloads;
 mod requests;
 pub(in crate::p2p::swarm) use requests::*;
 
@@ -185,6 +186,7 @@ pub(super) enum PendingKind {
     SnapshotBridgeFetch,
     PrivateInventory,
     PrivateFetch,
+    AheadProbe,
 }
 
 impl PendingKind {
@@ -269,6 +271,18 @@ impl PendingRequest {
             transaction_response_bytes: 0,
             owner: None,
         })
+    }
+
+    pub(super) fn ahead_probe(peer: PeerId) -> Self {
+        Self {
+            peer,
+            kind: PendingKind::AheadProbe,
+            work_tickets: Vec::new(),
+            expected_relay_response: ExpectedRelayResponse::None,
+            live_response_bytes: 0,
+            transaction_response_bytes: 0,
+            owner: None,
+        }
     }
 
     pub(super) fn work_sync(peer: PeerId, tickets: Vec<WorkTicket>) -> Self {

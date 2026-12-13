@@ -34,11 +34,30 @@ fn each_output_is_warmed_once_in_the_order_of_its_trie_key() {
     }
 }
 
-/// Holds every place among the speculative readers.
-fn all_speculative_places() -> Vec<AheadReader> {
-    (0..SPECULATIVE_READERS)
+#[test]
+fn repeated_paths_across_chunks_match_the_original_order() {
+    let outputs = (0..1_200).rev().map(|n| outpoint(7, n)).collect::<Vec<_>>();
+    let mut repeated = outputs.repeat(2);
+    let actual = unique_in_trie_order(repeated.clone());
+    repeated.sort_unstable_by_key(|outpoint| (utxo_map_key(*outpoint), *outpoint));
+    repeated.dedup();
+    assert_eq!(actual, repeated);
+
+    let blocks = [Hash384([2; 48]), Hash384([1; 48])];
+    assert_eq!(
+        unique_blocks(blocks.repeat(1_200)),
+        vec![blocks[1], blocks[0]]
+    );
+}
+
+/// Only one test at a time may reserve the entire reader pool.
+fn all_speculative_places() -> (Vec<AheadReader>, std::sync::MutexGuard<'static, ()>) {
+    static RESERVE: Mutex<()> = Mutex::new(());
+    let held = RESERVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let readers = (0..SPECULATIVE_READERS)
         .map(|_| AheadReader::take())
-        .collect()
+        .collect();
+    (readers, held)
 }
 
 #[test]

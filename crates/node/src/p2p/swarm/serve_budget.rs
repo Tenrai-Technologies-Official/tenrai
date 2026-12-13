@@ -6,7 +6,7 @@ pub(super) const REFILL_WINDOW: Duration = Duration::from_secs(60);
 pub(super) struct ByteBudget {
     capacity: u64,
     refill_per_window: u64,
-    available: u64,
+    credit: u128,
     reserved: u64,
     refilled_at: Instant,
 }
@@ -17,36 +17,38 @@ impl ByteBudget {
     }
 
     pub(super) fn with_refill(capacity: usize, refill_per_window: usize) -> Self {
+        Self::with_refill_at(capacity, refill_per_window, Instant::now())
+    }
+
+    pub(super) fn with_refill_at(capacity: usize, refill_per_window: usize, now: Instant) -> Self {
         let capacity = capacity as u64;
         Self {
             capacity,
             refill_per_window: refill_per_window as u64,
-            available: capacity,
+            credit: Self::cost(capacity),
             reserved: 0,
-            refilled_at: Instant::now(),
+            refilled_at: now,
         }
     }
 
     pub(super) fn can_take_at(&self, now: Instant, bytes: usize) -> bool {
-        bytes as u64 <= self.capacity && bytes as u64 <= self.available_at(now)
+        Self::cost(bytes as u64) <= self.credit_at(now)
     }
 
     pub(super) fn take_at(&mut self, now: Instant, bytes: usize) -> bool {
-        if !self.can_take_at(now, bytes) {
+        let Some(left) = self.credit_at(now).checked_sub(Self::cost(bytes as u64)) else {
             return false;
-        }
-        self.available = self.available_at(now) - bytes as u64;
-        self.refilled_at = now;
+        };
+        self.credit = left;
+        self.refilled_at = now.max(self.refilled_at);
         true
     }
 
     /// Returns bytes taken for something that turned out not to count.
     pub(super) fn give_back_at(&mut self, now: Instant, bytes: usize) {
-        self.available = self
-            .available_at(now)
-            .saturating_add(bytes as u64)
-            .min(self.capacity.saturating_sub(self.reserved));
-        self.refilled_at = now;
+        self.credit = (self.credit_at(now) + Self::cost(bytes as u64))
+            .min(Self::cost(self.capacity - self.reserved));
+        self.refilled_at = now.max(self.refilled_at);
     }
 
     /// Holds bytes for work that has not built its response yet.
@@ -70,12 +72,10 @@ impl ByteBudget {
         if bytes > self.reserved {
             return false;
         }
-        let available = self.available_at(now);
+        let credit = self.credit_at(now);
         self.reserved -= bytes;
-        self.available = available
-            .saturating_add(bytes)
-            .min(self.capacity.saturating_sub(self.reserved));
-        self.refilled_at = now;
+        self.credit = credit + Self::cost(bytes);
+        self.refilled_at = now.max(self.refilled_at);
         true
     }
 
@@ -89,13 +89,16 @@ impl ByteBudget {
         self.release_at(now, reserved) && self.take_at(now, actual)
     }
 
-    fn available_at(&self, now: Instant) -> u64 {
+    fn cost(bytes: u64) -> u128 {
+        u128::from(bytes) * REFILL_WINDOW.as_nanos()
+    }
+
+    fn credit_at(&self, now: Instant) -> u128 {
         let elapsed = now.saturating_duration_since(self.refilled_at);
-        let gained = u128::from(self.refill_per_window).saturating_mul(elapsed.as_nanos())
-            / REFILL_WINDOW.as_nanos();
-        self.available
-            .saturating_add(u64::try_from(gained).unwrap_or(u64::MAX))
-            .min(self.capacity.saturating_sub(self.reserved))
+        let gained = u128::from(self.refill_per_window).saturating_mul(elapsed.as_nanos());
+        self.credit
+            .saturating_add(gained)
+            .min(Self::cost(self.capacity - self.reserved))
     }
 }
 

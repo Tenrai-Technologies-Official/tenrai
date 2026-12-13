@@ -184,6 +184,36 @@ impl ObjectInventory {
         lane.providers(hash, now, &self.round_trips)
     }
 
+    /// Only the current owner can hand off an outstanding request.
+    pub(super) fn alternatives(
+        &mut self,
+        id: InventoryId,
+        owner: PeerId,
+        sent: Instant,
+        now: Instant,
+    ) -> Vec<PeerId> {
+        let ttl = self.provider_request_ttl(id);
+        let (lane, hash) = match id {
+            InventoryId::Cut(_) => return Vec::new(),
+            InventoryId::Work(hash) => (&mut self.work, hash),
+            InventoryId::Transaction(hash) => (&mut self.transactions, hash),
+        };
+        let Some((peer, until)) = lane.reservations.get_with_expiry(hash, now) else {
+            return Vec::new();
+        };
+        if peer != owner
+            || until.checked_sub(ttl).is_some_and(|start| start > sent)
+            || lane.objects.get(hash, now) != Some(InventoryState::Requested)
+        {
+            return Vec::new();
+        }
+        lane.providers
+            .ordered(hash, now, &self.round_trips)
+            .into_iter()
+            .filter(|p| *p != peer && lane.providers.announced_by(hash, *p, now))
+            .collect()
+    }
+
     /// Selection hint only; it does not authenticate the object or a finalized height.
     pub(super) fn work_announced_by(&mut self, id: Hash384, peer: PeerId, now: Instant) -> bool {
         self.work.providers.announced_by(id, peer, now)

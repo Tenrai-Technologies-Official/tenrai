@@ -148,7 +148,7 @@ fn an_answer_a_refusal_and_a_timeout_settle_what_the_peer_offered() {
                 let refused = matches!(response, PeerMessage::Reject(_));
                 let request = network.behaviour_mut().relay.send_request(
                     &peer,
-                    WireRequest(PeerMessage::GetPrivateItems { ids: vec![id] }),
+                    WireRequest::from(PeerMessage::GetPrivateItems { ids: vec![id] }),
                 );
                 assert!(
                     runner
@@ -235,7 +235,7 @@ fn a_retired_private_response_cannot_borrow_the_current_fetch_or_punish_its_peer
         let old = lease(&mut runner.private_relay, origin(peer, 17), now, id);
         let request = network.behaviour_mut().relay.send_request(
             &peer,
-            WireRequest(PeerMessage::GetPrivateItems { ids: vec![id] }),
+            WireRequest::from(PeerMessage::GetPrivateItems { ids: vec![id] }),
         );
         assert!(runner.requests.insert(
             ProtocolLane::Relay,
@@ -275,7 +275,7 @@ fn a_retired_private_response_cannot_borrow_the_current_fetch_or_punish_its_peer
         assert_eq!(work.private_items.available_permits(), initial_worker_slots);
         let request = network.behaviour_mut().relay.send_request(
             &peer,
-            WireRequest(PeerMessage::GetPrivateItems { ids: vec![id] }),
+            WireRequest::from(PeerMessage::GetPrivateItems { ids: vec![id] }),
         );
         assert!(runner.requests.insert(
             ProtocolLane::Relay,

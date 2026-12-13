@@ -4,17 +4,22 @@ use crate::{
     FinalizedTransactionRecordError,
 };
 use rocksdb::{Direction, IteratorMode, WriteBatch};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tenrai_primitives::Hash384;
 use tenrai_traidag::DecodedFinalizedHeadRecord;
 #[cfg(test)]
 use tenrai_traidag::FinalizedHead;
 use thiserror::Error;
 
-use super::install::CertifiedCutInstallError;
+use super::install::{CertifiedCutInstallError, FINALIZED_HEAD_KEY};
 
 pub const MAX_FINALIZED_TRANSACTION_LOCATION_PAGE: usize = 256;
 pub const MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS: usize = 4_096;
 const HEIGHT_INDEX_KEY_BYTES: usize = 8 + 48;
+const LOCATION_SCAN_BUDGET: Duration = Duration::from_millis(200);
+const MIN_SCANNED_LOCATIONS: usize = 64;
+const LOCKED_SCAN_AFTER_COLLISIONS: usize = 4;
 
 mod codec;
 
@@ -96,16 +101,29 @@ impl FinalizedTransactionLocationPage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FinalizedTransactionPruneOutcome {
     pruned_records: usize,
+    complete: bool,
 }
 
-struct PreparedTransactionLocationPrune {
+pub(super) struct PreparedTransactionLocationPrune {
     batch: WriteBatch,
+    query_floor: u64,
+    scanned_head: Option<Vec<u8>>,
     outcome: FinalizedTransactionPruneOutcome,
 }
 
 impl FinalizedTransactionPruneOutcome {
+    const NOTHING_LEFT: Self = Self {
+        pruned_records: 0,
+        complete: true,
+    };
+
     pub const fn pruned_records(self) -> usize {
         self.pruned_records
+    }
+
+    /// No location below the requested height is left.
+    pub const fn complete(self) -> bool {
+        self.complete
     }
 }
 
@@ -227,17 +245,18 @@ impl TraiDagStore {
     ) -> Result<FinalizedTransactionPruneOutcome, FinalizedTransactionLocationStoreError> {
         validate_prune_limit(maximum_records)?;
         if exclusive_height == 0 {
-            return Ok(FinalizedTransactionPruneOutcome { pruned_records: 0 });
+            return Ok(FinalizedTransactionPruneOutcome::NOTHING_LEFT);
         }
         let _guard = self
             .install_lock
             .lock()
             .map_err(|_| FinalizedTransactionLocationStoreError::LockPoisoned)?;
-        let Some(plan) =
-            self.prepare_transaction_location_prune(exclusive_height, maximum_records)?
+        let Some(mut plan) =
+            self.prepare_transaction_location_prune(exclusive_height, maximum_records, None)?
         else {
-            return Ok(FinalizedTransactionPruneOutcome { pruned_records: 0 });
+            return Ok(FinalizedTransactionPruneOutcome::NOTHING_LEFT);
         };
+        self.stage_compact_history_floor(&mut plan.batch, plan.query_floor)?;
         self.write_sync(plan.batch)?;
         Ok(plan.outcome)
     }
@@ -250,34 +269,88 @@ impl TraiDagStore {
     {
         validate_prune_limit(maximum_records)?;
         if exclusive_height == 0 {
-            return Ok(Some(FinalizedTransactionPruneOutcome { pruned_records: 0 }));
+            return Ok(Some(FinalizedTransactionPruneOutcome::NOTHING_LEFT));
         }
+        if self.location_scan_collisions.load(Ordering::Acquire) >= LOCKED_SCAN_AFTER_COLLISIONS {
+            let Some(_guard) = self
+                .try_history_retirement_lock()
+                .map_err(|_| FinalizedTransactionLocationStoreError::LockPoisoned)?
+            else {
+                return Ok(None);
+            };
+            let Some(plan) = self.prepare_transaction_location_prune(
+                exclusive_height,
+                maximum_records,
+                Some(LOCATION_SCAN_BUDGET),
+            )?
+            else {
+                self.location_scan_collisions.store(0, Ordering::Release);
+                return Ok(Some(FinalizedTransactionPruneOutcome::NOTHING_LEFT));
+            };
+            return self.write_location_prune(plan);
+        }
+        let Some(plan) = self.prepare_transaction_location_prune(
+            exclusive_height,
+            maximum_records,
+            Some(LOCATION_SCAN_BUDGET),
+        )?
+        else {
+            return Ok(Some(FinalizedTransactionPruneOutcome::NOTHING_LEFT));
+        };
+        self.try_apply_transaction_location_prune(plan)
+    }
+
+    pub(super) fn try_apply_transaction_location_prune(
+        &self,
+        plan: PreparedTransactionLocationPrune,
+    ) -> Result<Option<FinalizedTransactionPruneOutcome>, FinalizedTransactionLocationStoreError>
+    {
         let Some(_guard) = self
             .try_history_retirement_lock()
             .map_err(|_| FinalizedTransactionLocationStoreError::LockPoisoned)?
         else {
+            self.location_scan_collisions.fetch_add(1, Ordering::AcqRel);
             return Ok(None);
         };
-        let Some(plan) =
-            self.prepare_transaction_location_prune(exclusive_height, maximum_records)?
-        else {
-            return Ok(Some(FinalizedTransactionPruneOutcome { pruned_records: 0 }));
-        };
+        let head = self
+            .db
+            .get_cf(&self.cf(schema::CF_META)?, FINALIZED_HEAD_KEY)
+            .map_err(StoreError::from)?;
+        // Only installs add or replace locations, and each one moves the finalized head.
+        if head != plan.scanned_head {
+            self.location_scan_collisions.fetch_add(1, Ordering::AcqRel);
+            return Ok(None);
+        }
+        self.write_location_prune(plan)
+    }
+
+    // The caller holds the install lock.
+    fn write_location_prune(
+        &self,
+        mut plan: PreparedTransactionLocationPrune,
+    ) -> Result<Option<FinalizedTransactionPruneOutcome>, FinalizedTransactionLocationStoreError>
+    {
+        self.stage_compact_history_floor(&mut plan.batch, plan.query_floor)?;
         if self.cut_store_busy() || !self.try_write_sync(plan.batch)? {
             return Ok(None);
         }
+        self.location_scan_collisions.store(0, Ordering::Release);
         Ok(Some(plan.outcome))
     }
 
-    fn prepare_transaction_location_prune(
+    pub(super) fn prepare_transaction_location_prune(
         &self,
         exclusive_height: u64,
         maximum_records: usize,
+        budget: Option<Duration>,
     ) -> Result<Option<PreparedTransactionLocationPrune>, FinalizedTransactionLocationStoreError>
     {
+        let started = Instant::now();
         let index = self.cf(schema::CF_TX_LOCATION_HEIGHT)?;
         let mut reader = codec::Reader::new(self);
+        let scanned_head = reader.value(schema::CF_META, FINALIZED_HEAD_KEY)?;
         let mut selected = Vec::with_capacity(maximum_records);
+        let mut complete = true;
         {
             for item in self
                 .db
@@ -288,12 +361,17 @@ impl TraiDagStore {
                 if height >= exclusive_height {
                     break;
                 }
+                if selected.len() == maximum_records
+                    || budget.is_some_and(|budget| {
+                        selected.len() >= MIN_SCANNED_LOCATIONS && started.elapsed() >= budget
+                    })
+                {
+                    complete = false;
+                    break;
+                }
                 let record =
                     self.require_indexed_location(&mut reader, transaction_id, height, &value)?;
                 selected.push((transaction_id, height_key(height, transaction_id), record));
-                if selected.len() == maximum_records {
-                    break;
-                }
             }
         }
 
@@ -311,11 +389,13 @@ impl TraiDagStore {
             .map(|(_, _, record)| record.location().finalized_height().saturating_add(1))
             .max()
             .expect("a nonempty deletion batch");
-        self.stage_compact_history_floor(&mut batch, query_floor)?;
         Ok(Some(PreparedTransactionLocationPrune {
             batch,
+            query_floor,
+            scanned_head,
             outcome: FinalizedTransactionPruneOutcome {
                 pruned_records: selected.len(),
+                complete,
             },
         }))
     }

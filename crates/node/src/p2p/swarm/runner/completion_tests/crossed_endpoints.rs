@@ -289,7 +289,7 @@ fn a_status_response_during_a_local_install_schedules_its_own_retry() {
         let request_id = swarm
             .behaviour_mut()
             .sync
-            .send_request(&peer, WireRequest(PeerMessage::Hello(remote)));
+            .send_request(&peer, WireRequest::from(PeerMessage::Hello(remote)));
         assert!(runner.requests.insert(
             ProtocolLane::Sync,
             request_id,

@@ -52,7 +52,7 @@ pub(super) async fn history(
     limit: usize,
 ) -> Result<Json<AddressHistoryPage>, Failure> {
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let (page, history_from) = chain
                 .store()
                 .lock_history_range(

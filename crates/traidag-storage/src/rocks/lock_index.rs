@@ -81,6 +81,13 @@ pub struct LockPage<T> {
     pub more: bool,
 }
 
+/// One short read of the address index, including its history boundary.
+pub struct LockIndexRead<'a> {
+    store: &'a TraiDagStore,
+    snapshot: rocksdb::SnapshotWithThreadMode<'a, rocksdb::DB>,
+    head: Option<LockIndexHead>,
+}
+
 #[derive(Debug, Error)]
 pub enum LockIndexError {
     #[error("the address index is turned off on this node")]
@@ -99,6 +106,8 @@ pub enum LockIndexError {
     Malformed,
     #[error("a lock balance would underflow, so the index must be rebuilt")]
     BalanceUnderflow,
+    #[error("a lock balance would overflow, so the index must be rebuilt")]
+    BalanceOverflow,
     #[error("the page size is outside the supported range")]
     PageLimit,
     #[error(transparent)]
@@ -402,23 +411,26 @@ impl TraiDagStore {
         Ok(())
     }
 
+    pub fn lock_index_read(&self) -> Result<LockIndexRead<'_>, LockIndexError> {
+        self.require_address_index()?;
+        let snapshot = self.db.snapshot();
+        let head = snapshot
+            .get_cf(&self.cf(schema::CF_INDEX_META)?, HEAD_KEY)?
+            .map(|bytes| decode_head(&bytes))
+            .transpose()?;
+        Ok(LockIndexRead {
+            store: self,
+            snapshot,
+            head,
+        })
+    }
+
     pub fn lock_balance(
         &self,
         lock: SpendLock,
     ) -> Result<(Option<LockIndexHead>, LockBalance), LockIndexError> {
-        self.require_address_index()?;
-        let snapshot = self.db.snapshot();
-        let meta = self.cf(schema::CF_INDEX_META)?;
-        let head = snapshot
-            .get_cf(&meta, HEAD_KEY)?
-            .map(|bytes| decode_head(&bytes))
-            .transpose()?;
-        let balance = snapshot
-            .get_cf(&meta, balance_key(lock))?
-            .map(|bytes| decode_balance(&bytes))
-            .transpose()?
-            .unwrap_or_default();
-        Ok((head, balance))
+        let view = self.lock_index_read()?;
+        Ok((view.head(), view.balance(lock)?))
     }
 
     /// Unspent outputs of one lock in outpoint order, after `after` when given.
@@ -522,15 +534,40 @@ impl TraiDagStore {
         before: Option<LockEventCursor>,
         limit: usize,
     ) -> Result<LockPage<LockEvent>, LockIndexError> {
-        self.require_address_index()?;
+        self.lock_index_read()?.history(lock, before, limit)
+    }
+}
+
+impl LockIndexRead<'_> {
+    pub fn head(&self) -> Option<LockIndexHead> {
+        self.head
+    }
+
+    pub fn changes_from(&self) -> Result<Option<u64>, LockIndexError> {
+        self.snapshot
+            .get_cf(&self.store.cf(schema::CF_INDEX_META)?, CHANGES_FROM_KEY)?
+            .map(|bytes| decode_height(&bytes))
+            .transpose()
+    }
+
+    pub fn balance(&self, lock: SpendLock) -> Result<LockBalance, LockIndexError> {
+        Ok(self
+            .snapshot
+            .get_cf(&self.store.cf(schema::CF_INDEX_META)?, balance_key(lock))?
+            .map(|bytes| decode_balance(&bytes))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn history(
+        &self,
+        lock: SpendLock,
+        before: Option<LockEventCursor>,
+        limit: usize,
+    ) -> Result<LockPage<LockEvent>, LockIndexError> {
         if limit == 0 || limit > MAX_LOCK_INDEX_PAGE {
             return Err(LockIndexError::PageLimit);
         }
-        let snapshot = self.db.snapshot();
-        let head = snapshot
-            .get_cf(&self.cf(schema::CF_INDEX_META)?, HEAD_KEY)?
-            .map(|bytes| decode_head(&bytes))
-            .transpose()?;
         let start = match before {
             Some(cursor) => event_key(lock, cursor.height, cursor.kind, cursor.outpoint),
             None => {
@@ -541,8 +578,11 @@ impl TraiDagStore {
         };
         let mut items = Vec::with_capacity(limit);
         let mut more = false;
-        let column = self.cf(schema::CF_LOCK_HISTORY)?;
-        for entry in snapshot.iterator_cf(&column, IteratorMode::From(&start, Direction::Reverse)) {
+        let column = self.store.cf(schema::CF_LOCK_HISTORY)?;
+        for entry in self
+            .snapshot
+            .iterator_cf(&column, IteratorMode::From(&start, Direction::Reverse))
+        {
             let (key, value) = entry?;
             if !key.starts_with(lock.as_bytes()) {
                 break;
@@ -556,9 +596,15 @@ impl TraiDagStore {
             }
             items.push(decode_event(lock, &key, &value)?);
         }
-        Ok(LockPage { head, items, more })
+        Ok(LockPage {
+            head: self.head,
+            items,
+            more,
+        })
     }
+}
 
+impl TraiDagStore {
     /// Stages created outputs; with `by_height`, also as changes of the cut at that height.
     fn stage_created(
         &self,
@@ -593,8 +639,14 @@ impl TraiDagStore {
                 );
             }
             let balance = self.cached_balance(balances, record.lock())?;
-            balance.atoms = balance.atoms.saturating_add(record.amount());
-            balance.utxos = balance.utxos.saturating_add(1);
+            balance.atoms = balance
+                .atoms
+                .checked_add(record.amount())
+                .ok_or(LockIndexError::BalanceOverflow)?;
+            balance.utxos = balance
+                .utxos
+                .checked_add(1)
+                .ok_or(LockIndexError::BalanceOverflow)?;
         }
         Ok(())
     }

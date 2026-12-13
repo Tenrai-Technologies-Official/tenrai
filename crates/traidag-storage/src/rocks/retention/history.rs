@@ -282,7 +282,7 @@ impl TraiDagStore {
         else {
             return Ok(Deferred);
         };
-        if locations.pruned_records() == MAX_FINALIZED_TRANSACTION_PRUNE_RECORDS {
+        if !locations.complete() {
             return Ok(Pending);
         }
         if !admitted() {

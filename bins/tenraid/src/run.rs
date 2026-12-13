@@ -388,6 +388,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         Some(monitor) => NodeHost::with_disk_pressure(Arc::clone(&engine), monitor.clone()),
         None => NodeHost::new(Arc::clone(&engine)),
     };
+    let _stopping = NoteStopping(node.clone());
     node.allow_unsynced_mining(runtime.mine_when_not_synced);
     if runtime.mine_when_not_synced {
         tracing::info!("mining work is handed out while the node is not synchronized");
@@ -509,11 +510,9 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         info!("metrics on http://{address}/metrics");
     }
     tokio::spawn(status::log_status(node.clone(), engine, rules.epochs()));
-    let _stopping = NoteStopping(node.clone());
     let p2p_node = node.clone();
     let p2p_data_dir = chain.data_dir.clone();
     let public_p2p = runtime.public_p2p;
-    let recovery_store = store.clone();
     tokio::select! {
         result = serve_traidag_http_with_mining_control_and_public_api(
             node,
@@ -566,7 +565,7 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         }
         result = wait_for_history_recovery_handoff(
             &mut history_recovery_supervisor,
-            &recovery_store,
+            &store,
         ) => {
             result.context("cannot persist history recovery handoff")?;
             warn!(
@@ -577,8 +576,6 @@ pub(crate) async fn run(args: RunArgs, log: LogArgs) -> Result<RunExit> {
         result = tenrai_platform::stop_requested() => {
             result.context("signal handler failed")?;
             info!("stopping");
-            // The runtime waits for its blocking work, and a package export runs for hours.
-            recovery_store.stop_whole_state_walks();
         }
     }
     Ok(RunExit::Stopped)

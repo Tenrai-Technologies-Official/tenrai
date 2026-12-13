@@ -5,7 +5,7 @@ use super::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -470,36 +470,48 @@ async fn load_saved(
     directory: PathBuf,
     key: TenQCacheKey,
 ) -> Result<Option<TenQCache>, TenQDatasetServiceError> {
+    let (sent, loaded) = tokio::sync::oneshot::channel();
+    // Lowering priority on a shared blocking worker would affect its next job.
+    std::thread::Builder::new()
+        .name("tenq-dataset-load".into())
+        .spawn(move || {
+            tenrai_platform::step_back_this_thread();
+            let _ = sent.send(read_saved(&directory, key));
+        })
+        .map_err(|_| TenQDatasetServiceError::WorkerStopped)?;
+    loaded
+        .await
+        .map_err(|_| TenQDatasetServiceError::WorkerStopped)?
+        .map_err(TenQDatasetServiceError::from)
+}
+
+fn read_saved(directory: &Path, key: TenQCacheKey) -> Result<Option<TenQCache>, TenQError> {
     let started = Instant::now();
-    tokio::task::spawn_blocking(move || {
-        tenrai_platform::step_back_this_thread();
-        let mut cache = TenQCache::prepare_for_epoch(key.chain_id(), key.profile(), key.epoch())?;
-        let Some(dataset) = saved::load(&directory, key, cache.dataset_words()?) else {
-            return Ok(None);
-        };
-        match cache.attach_dataset(dataset) {
-            Ok(()) => {
-                tracing::info!(
-                    "TenQ dataset for epoch {} loaded from {} after {} s",
-                    key.epoch(),
-                    directory.display(),
-                    started.elapsed().as_secs()
-                );
-                Ok(Some(cache))
-            }
-            Err(TenQError::DatasetMismatch) => {
-                tracing::warn!(
-                    "the TenQ dataset saved for epoch {} does not match its cache; building it",
-                    key.epoch()
-                );
-                Ok(None)
-            }
-            Err(error) => Err(error),
+    let words = usize::try_from(key.profile().dataset_bytes() / 4)
+        .map_err(|_| TenQError::DatasetAllocation)?;
+    let Some(dataset) = saved::load(directory, key, words) else {
+        return Ok(None);
+    };
+    let mut cache = TenQCache::prepare_for_epoch(key.chain_id(), key.profile(), key.epoch())?;
+    match cache.attach_dataset(dataset) {
+        Ok(()) => {
+            tracing::info!(
+                "TenQ dataset for epoch {} loaded from {} after {} s",
+                key.epoch(),
+                directory.display(),
+                started.elapsed().as_secs()
+            );
+            Ok(Some(cache))
         }
-    })
-    .await
-    .map_err(|_| TenQDatasetServiceError::WorkerStopped)?
-    .map_err(TenQDatasetServiceError::from)
+        Err(TenQError::DatasetMismatch) => {
+            tracing::warn!(
+                "the TenQ dataset saved for epoch {} does not match its cache; building it",
+                key.epoch()
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Saves the dataset on a low-priority thread.

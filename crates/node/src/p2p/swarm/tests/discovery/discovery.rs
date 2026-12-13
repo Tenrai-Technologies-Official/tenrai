@@ -154,3 +154,17 @@ fn recovery_handoffs_only_trust_sources_known_at_startup() {
 
     let _ = fs::remove_dir_all(directory);
 }
+
+#[test]
+fn pending_dials_reserve_outgoing_slots() {
+    use crate::p2p::swarm::PublicSwarmRole;
+    let standard = PublicSwarmRole::Standard.capacity();
+    assert_eq!(standard.dial_slots(8, 0), 0);
+    assert_eq!(standard.dial_slots(4, 4), 0);
+    assert_eq!(standard.dial_slots(2, 4), 2);
+    assert_eq!(standard.dial_slots(0, 9), 0);
+    let mut bootstrap = PublicSwarmRole::Bootstrap.capacity();
+    assert_eq!(bootstrap.dial_slots(10, 4), 2);
+    bootstrap.max_pending_outbound = 2;
+    assert_eq!(bootstrap.dial_slots(3, 1), 1);
+}

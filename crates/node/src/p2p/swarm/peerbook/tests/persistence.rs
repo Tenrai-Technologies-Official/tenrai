@@ -1,4 +1,4 @@
-use super::super::{MAX_ADDRESSES_PER_PEER, PeerBook};
+use super::super::{MAX_ADDRESSES_PER_PEER, MAX_DIALS_PER_TICK, PeerBook};
 use super::*;
 use crate::{StorageCapability, StorageMode};
 use libp2p::identity::Keypair;
@@ -139,7 +139,7 @@ fn authenticated_address_refresh_reaches_reconnect_gossip_and_restart() {
 
     let now = std::time::Instant::now();
     assert!(peers.disconnected_at(target.peer_id, now));
-    let due = peers.due_dials(now + Duration::from_secs(5));
+    let due = peers.due_dials(now + Duration::from_secs(5), MAX_DIALS_PER_TICK);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].addresses[0], fresh);
     assert_eq!(due[0].addresses.len(), MAX_ADDRESSES_PER_PEER);
@@ -164,7 +164,10 @@ fn authenticated_address_refresh_reaches_reconnect_gossip_and_restart() {
         saved.authenticated_at,
         saved.history,
     ));
-    let reconnect = restarted.due_dials(std::time::Instant::now() + Duration::from_secs(5));
+    let reconnect = restarted.due_dials(
+        std::time::Instant::now() + Duration::from_secs(5),
+        MAX_DIALS_PER_TICK,
+    );
     assert_eq!(reconnect.len(), 1);
     assert_eq!(reconnect[0].addresses[0], fresh);
     fs::remove_dir_all(directory).unwrap();

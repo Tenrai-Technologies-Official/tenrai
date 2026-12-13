@@ -612,6 +612,73 @@ async fn a_silent_peer_holds_bridge_offers_only_for_the_grace() {
     );
 }
 
+/// Offers each peer's own bridge: validators build their bridges from the signatures each of them
+/// gathered, so the same epoch end may come as different bytes from different peers.
+struct BridgePerPeer(Vec<(PeerId, u8)>);
+
+impl BootstrapTransport for BridgePerPeer {
+    fn request<'a>(
+        &'a self,
+        peer: PeerId,
+        request: BootstrapRequest,
+    ) -> BoxFuture<'a, Result<BootstrapResponse, BootstrapTransportError>> {
+        Box::pin(async move {
+            let BootstrapRequest::SnapshotBridgeOffers(request) = request else {
+                return Err(BootstrapTransportError::Rejected);
+            };
+            let marker = self
+                .0
+                .iter()
+                .find(|(known, _)| *known == peer)
+                .map(|(_, marker)| *marker)
+                .expect("each peer has a bridge");
+            let offer =
+                BootstrapSnapshotBridgeOffer::new(head(8, 12), Hash384([marker; 48]), 1).unwrap();
+            let offers = BootstrapSnapshotBridgeOffers::new(request, vec![offer]).unwrap();
+            Ok(BootstrapResponse::SnapshotBridgeOffers(offers))
+        })
+    }
+}
+
+/// A peer that holds other bytes for an epoch end refuses the chunks of a bridge it did not offer,
+/// and the refusal keeps it away for minutes, so each offered bridge names only the peers that
+/// offered exactly it, in the configured order.
+#[tokio::test(start_paused = true)]
+async fn each_offered_bridge_names_only_the_peers_that_offered_it() {
+    let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
+    let transport = BridgePerPeer(vec![(peers[0], 31), (peers[1], 32), (peers[2], 31)]);
+    let query = BootstrapSnapshotBridgeOffersRequest::new(
+        Hash384([1; 48]),
+        Hash384([2; 48]),
+        head(7, 11),
+        u8::try_from(MAX_BOOTSTRAP_BRIDGE_OFFERS).unwrap(),
+    )
+    .unwrap();
+    let mut offered = request_bridge_offers(&transport, &peers, query)
+        .await
+        .unwrap();
+    offered.sort_by(|left, right| {
+        left.request
+            .commitment()
+            .as_bytes()
+            .cmp(right.request.commitment().as_bytes())
+    });
+
+    assert_eq!(
+        offered,
+        vec![
+            OfferedBridge {
+                request: request(1, 31),
+                peers: vec![peers[0], peers[2]],
+            },
+            OfferedBridge {
+                request: request(1, 32),
+                peers: vec![peers[1]],
+            },
+        ]
+    );
+}
+
 #[test]
 fn bridge_discovery_accepts_the_configured_pool_bound_and_rejects_an_excessive_pool() {
     let peers = (0..crate::p2p::bootstrap_sync::MAX_PINNED_BOOTSTRAP_PEERS + 1)

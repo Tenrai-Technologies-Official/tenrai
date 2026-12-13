@@ -3,7 +3,7 @@ use super::super::{
     wire::{MAX_PEER_ADVERTISEMENTS, PeerAdvertisement},
 };
 use super::{
-    AddressPeer, MAX_BOOTSTRAP_PEERS, NodeIdentityId, SwarmPeer,
+    AddressPeer, MAX_BOOTSTRAP_PEERS, NodeIdentityId, PublicSwarmCapacity, SwarmPeer,
     behaviour::Behaviour,
     peerbook::{
         HistoryCapability, ISOLATED_RETRY, PeerBook, PeerBookError, PeerBookSnapshot,
@@ -66,6 +66,15 @@ struct PendingHistoryCapability {
     node_identity: NodeIdentityId,
     capability: HistoryCapability,
     observed: Instant,
+}
+
+impl PublicSwarmCapacity {
+    fn dial_slots(self, established: u32, pending: u32) -> usize {
+        self.max_established_outbound
+            .saturating_sub(established)
+            .min(self.max_pending_outbound)
+            .saturating_sub(pending) as usize
+    }
 }
 
 impl PeerDiscovery {
@@ -411,23 +420,45 @@ impl PeerDiscovery {
         }
     }
 
-    pub(super) fn dial_due(&mut self, swarm: &mut Swarm<Behaviour>) {
-        for record in self.peers.due_dials(Instant::now()) {
+    pub(super) fn dial_due(&mut self, swarm: &mut Swarm<Behaviour>, capacity: PublicSwarmCapacity) {
+        let info = swarm.network_info();
+        let connections = info.connection_counters();
+        let mut slots = capacity.dial_slots(
+            connections.num_established_outgoing(),
+            connections.num_pending_outgoing(),
+        );
+        if slots == 0 {
+            return;
+        }
+        let now = Instant::now();
+        // An address-only sync source has no peer ID until the first handshake.
+        let sync = self
+            .address_peers
+            .iter()
+            .position(|target| target.sync && target.peer.is_none() && target.next_dial <= now);
+        if let Some(index) = sync {
+            self.address_peers.swap(0, index);
+        }
+        let book_slots = slots - usize::from(sync.is_some());
+        for record in self.peers.due_dials(now, book_slots) {
             match swarm.dial(links::dial(record.peer_id, record.addresses)) {
-                Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
+                Ok(()) => slots -= 1,
+                Err(DialError::DialPeerConditionFalse(_)) => {}
                 Err(error) => {
                     debug!(peer = %record.peer_id, pinned = record.pinned, error = links::reason(&error), "public swarm dial was not started");
                     self.peers.disconnected(record.peer_id);
                 }
             }
         }
-        let now = Instant::now();
         let longest = if self.peers.is_isolated() {
             ISOLATED_RETRY
         } else {
             ADDRESS_RETRY_MAX
         };
         for target in &mut self.address_peers {
+            if slots == 0 {
+                break;
+            }
             if target.peer.is_some() || target.next_dial > now {
                 continue;
             }
@@ -440,8 +471,11 @@ impl PeerDiscovery {
                     .saturating_mul(1 << rounds.min(6))
                     .min(longest);
             let options = DialOpts::unknown_peer_id().address(address.clone()).build();
-            if let Err(error) = swarm.dial(options) {
-                debug!(%address, error = links::reason(&error), "public swarm dial was not started");
+            match swarm.dial(options) {
+                Ok(()) => slots -= 1,
+                Err(error) => {
+                    debug!(%address, error = links::reason(&error), "public swarm dial was not started");
+                }
             }
         }
     }

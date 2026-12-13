@@ -89,6 +89,7 @@ impl Case {
         let signer = Arc::new(ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([7; 32])));
         let (router, feed) = build(node.clone(), signer, RpcLimits::default()).unwrap();
         feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+        feed.set_address_index_height(3);
         Self {
             path,
             router,

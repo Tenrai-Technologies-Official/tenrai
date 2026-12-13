@@ -322,7 +322,7 @@ pub use install::{
 pub use local_snapshot_recovery::{LocalSnapshotRecoveryError, VerifiedLocalSnapshotRecovery};
 pub use lock_index::{
     LockBalance, LockEvent, LockEventCursor, LockEventKind, LockHistoryRangesPage, LockIndexError,
-    LockIndexHead, LockIndexUpdate, LockPage, MAX_LOCK_INDEX_PAGE,
+    LockIndexHead, LockIndexRead, LockIndexUpdate, LockPage, MAX_LOCK_INDEX_PAGE,
 };
 pub(crate) use pending_snapshot_quota::PendingSnapshotArtifactLimits;
 pub use prepared_proposal::{MAX_VALIDATOR_PREPARED_PROPOSALS, PreparedProposalSlot};

@@ -332,11 +332,10 @@ impl Runner {
             self.fail_peer(peer, StagedTailError::Protocol);
             return;
         }
-        let request_id = self
-            .swarm
-            .behaviour_mut()
-            .sync
-            .send_request(&peer, WireRequest(request.into_wire(self.local_hello)));
+        let request_id = self.swarm.behaviour_mut().sync.send_request(
+            &peer,
+            WireRequest::from(request.into_wire(self.local_hello)),
+        );
         if let Some(pending) = self.pending.as_mut().filter(|pending| pending.peer == peer) {
             pending.request_id = Some(request_id);
         }

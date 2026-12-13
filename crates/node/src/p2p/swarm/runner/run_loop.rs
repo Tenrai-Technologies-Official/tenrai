@@ -123,6 +123,7 @@ pub(in crate::p2p::swarm) async fn run(
         isolated: config.allow_private_discovery,
         divergent_cut: None,
         bridges: bridges::BridgeLane::new(),
+        ahead_probe: ahead_probe::AheadProbe::default(),
         // Without a root of trust for this chain no client could check what it serves.
         packages: packages::PackageLane::new(
             config
@@ -246,7 +247,7 @@ pub(in crate::p2p::swarm) async fn run(
             } => {
                 directory_query = None;
                 state.discovery.observe_directory_peers(peers);
-                state.discovery.dial_due(swarm);
+                state.discovery.dial_due(swarm, config.capacity);
             }
             completion = async {
                 match bootstrap_completion_rx.as_mut() {
@@ -326,7 +327,7 @@ pub(in crate::p2p::swarm) async fn run(
             _ = dial_tick.tick() => {
                 state.duplicates.close_overdue(swarm, std::time::Instant::now());
                 send_due_peer_exchanges(swarm, &mut state);
-                state.discovery.dial_due(swarm);
+                state.discovery.dial_due(swarm, config.capacity);
                 publish_peers(&node, &state);
                 state.addresses.flush(swarm);
                 state.relay_hints.publish(&node);
@@ -370,6 +371,7 @@ pub(in crate::p2p::swarm) async fn run(
                 note_history_gap(&node, &mut state);
                 report_sync_stall(&node, &mut state, &work);
                 dispatch_cut_requests(&node, swarm, &mut state);
+                dispatch_ahead_probe(&node, swarm, &mut state);
                 dispatch_sync_cut_plans(&node, &mut state, &work);
                 dispatch_work_sync_requests(&node, swarm, &mut state);
                 dispatch_pending_sync_validations(&node, &mut state, &work);

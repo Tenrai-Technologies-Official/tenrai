@@ -21,7 +21,9 @@ use std::sync::Arc;
 use tenrai_primitives::Hash384;
 
 mod bootstrap;
+mod download;
 mod framing;
+pub(super) use download::Download;
 mod validator;
 
 pub(crate) use bootstrap::{BootstrapCodec, BootstrapCodecResponse};
@@ -37,6 +39,7 @@ pub(super) struct TenraiCodec {
     metrics: Arc<SwarmMetrics>,
     lane: PeerLane,
     expected_response_tag: Option<u8>,
+    download: Option<Arc<Download>>,
 }
 
 impl TenraiCodec {
@@ -46,6 +49,7 @@ impl TenraiCodec {
             metrics,
             lane: PeerLane::Sync,
             expected_response_tag: None,
+            download: None,
         }
     }
 
@@ -55,6 +59,7 @@ impl TenraiCodec {
             metrics,
             lane: PeerLane::Relay,
             expected_response_tag: None,
+            download: None,
         }
     }
 
@@ -88,7 +93,7 @@ impl TenraiCodec {
     }
 }
 
-pub(super) struct WireRequest(pub(super) PeerMessage);
+pub(super) struct WireRequest(pub(super) PeerMessage, pub(super) Option<Arc<Download>>);
 
 pub(super) struct WireResponse(pub(super) PeerMessage);
 
@@ -178,7 +183,7 @@ impl core::fmt::Debug for ConsensusResponse {
 
 impl From<PeerMessage> for WireRequest {
     fn from(message: PeerMessage) -> Self {
-        Self(message)
+        Self(message, None)
     }
 }
 
@@ -239,7 +244,7 @@ impl RequestResponseCodec for TenraiCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        self.read_message(io, true).await.map(WireRequest)
+        self.read_message(io, true).await.map(WireRequest::from)
     }
 
     async fn read_response<T>(
@@ -250,7 +255,15 @@ impl RequestResponseCodec for TenraiCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        self.read_message(io, false).await.map(WireResponse)
+        let Some(download) = self.download.take() else {
+            return self.read_message(io, false).await.map(WireResponse);
+        };
+        let mut reader = download.reader(io);
+        let result = download
+            .until_cancelled(self.read_message(&mut reader, false))
+            .await;
+        download.finish();
+        result.map(WireResponse)
     }
 
     async fn write_request<T>(
@@ -264,7 +277,12 @@ impl RequestResponseCodec for TenraiCodec {
     {
         // libp2p request-response uses one codec clone to write this request and read its reply.
         self.expected_response_tag = request.0.expected_response_tag();
-        let bytes = write_counted(io, &request.0).await?;
+        self.download = request.1;
+        let write = write_counted(io, &request.0);
+        let bytes = match &self.download {
+            Some(download) => download.until_cancelled(write).await?,
+            None => write.await?,
+        };
         self.counted_write(&request.0, bytes);
         Ok(())
     }

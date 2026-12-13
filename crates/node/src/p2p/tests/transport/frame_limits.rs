@@ -86,7 +86,7 @@ async fn request_passes(lane: PeerLane, message: PeerMessage) -> (usize, usize) 
     );
     let mut output = Cursor::new(Vec::new());
     codec
-        .write_request(&protocol, &mut output, WireRequest(message))
+        .write_request(&protocol, &mut output, WireRequest::from(message))
         .await
         .unwrap();
     let mut input = Cursor::new(output.into_inner());
@@ -121,7 +121,7 @@ async fn response_passes(
         .write_request(
             &protocol,
             &mut Cursor::new(Vec::new()),
-            WireRequest(request),
+            WireRequest::from(request),
         )
         .await
         .unwrap();

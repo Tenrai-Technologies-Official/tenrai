@@ -472,10 +472,11 @@ impl NodeCache {
         cost: usize,
         fill_percent: usize,
     ) -> bool {
-        let added = self
-            .by_shard(ids, |id| id)
-            .into_iter()
-            .map(|ids| ids.len().saturating_mul(cost));
+        let mut added = [0_usize; MAX_SHARDS];
+        for id in ids {
+            let bytes = &mut added[self.shard_index(id)];
+            *bytes = bytes.saturating_add(cost);
+        }
         self.shards.iter().zip(added).all(|(shard, added)| {
             shard.generations.lock().is_ok_and(|generations| {
                 generations.shallow.bytes.saturating_add(added)

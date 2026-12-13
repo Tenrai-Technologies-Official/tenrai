@@ -3,7 +3,7 @@
 
 use super::TraiDagStore;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,24 @@ pub struct SavedShallow {
     pub complete: bool,
 }
 
+struct PartialSave<'a>(Option<&'a Path>);
+
+impl Drop for PartialSave<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn read_part(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
+    match input.read_exact(bytes) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 impl TraiDagStore {
     /// Saves cached branches and extensions reachable from the finalized roots at `height`.
     pub fn save_shallow_trie(
@@ -49,22 +67,42 @@ impl TraiDagStore {
         path: &Path,
         stop: &AtomicBool,
     ) -> io::Result<SavedShallow> {
+        let mut saved = SavedShallow::default();
+        if stop.load(Ordering::Acquire) {
+            return Ok(saved);
+        }
         let depth = self.nodes().shallow_depth();
-        let partial = path.with_extension("partial");
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(&partial)?);
+        // Keep the lock on a stable file across replacement of the cache.
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        lock.try_lock()?;
+        // Reuse the old .partial name after an interrupted save of shallow-nodes.bin.
+        let partial = if path.extension().is_some_and(|ext| ext == "bin") {
+            path.with_extension("partial")
+        } else {
+            path.with_added_extension("partial")
+        };
+        match fs::remove_file(&partial) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = File::create_new(&partial)?;
+        let mut pending_save = PartialSave(Some(&partial));
+        let mut out = BufWriter::with_capacity(1 << 20, file);
         out.write_all(MAGIC)?;
         out.write_all(&self.shallow_binding(depth, roots.len()))?;
         out.write_all(&height.to_be_bytes())?;
         let mut chunk = Chunk::default();
-        let mut saved = SavedShallow::default();
         let mut unsynced = 0_u32;
         for (map, (config, root)) in roots.iter().enumerate() {
             chunk.map = u8::try_from(map).unwrap_or(u8::MAX);
             let mut pending = vec![(([0; KEY_BYTES], 0_u16), *root)];
             while let Some((place, id)) = pending.pop() {
                 if stop.load(Ordering::Acquire) {
-                    drop(out);
-                    let _ = fs::remove_file(&partial);
                     return Ok(saved);
                 }
                 let Some(bytes) = self.nodes().peek(id) else {
@@ -98,7 +136,11 @@ impl TraiDagStore {
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
         drop(file);
+        if stop.load(Ordering::Acquire) {
+            return Ok(saved);
+        }
         fs::rename(&partial, path)?;
+        pending_save.0 = None;
         if let Some(parent) = path.parent()
             && let Ok(directory) = File::open(parent)
         {
@@ -121,7 +163,7 @@ impl TraiDagStore {
         let mut input = BufReader::with_capacity(1 << 20, File::open(path)?);
         let mut header = [0_u8; MAGIC.len() + BINDING_BYTES + 8];
         let mut loaded = SavedShallow::default();
-        if input.read_exact(&mut header).is_err()
+        if !read_part(&mut input, &mut header)?
             || &header[..MAGIC.len()] != MAGIC
             || header[MAGIC.len()..MAGIC.len() + BINDING_BYTES]
                 != self.shallow_binding(depth, configs.len())
@@ -142,7 +184,7 @@ impl TraiDagStore {
                 return Ok(loaded);
             };
             if count == 0 {
-                loaded.complete = true;
+                loaded.complete = input.fill_buf()?.is_empty();
                 return Ok(loaded);
             }
             let Some(config) = configs.get(usize::from(chunk.map)) else {
@@ -249,17 +291,17 @@ impl Chunk {
     /// chunk larger than any written or one whose digest does not match.
     fn read(&mut self, input: &mut BufReader<File>) -> io::Result<Option<u32>> {
         let mut head = [0_u8; CHUNK_HEAD];
-        if input.read_exact(&mut head).is_err() {
+        if !read_part(input, &mut head)? {
             return Ok(None);
         }
         self.map = head[0];
         let count = u32::from_be_bytes(head[1..5].try_into().expect("four bytes"));
         let length = u32::from_be_bytes(head[5..9].try_into().expect("four bytes")) as usize;
-        if length > CHUNK_BYTES + RECORD_HEAD + MAX_RECORD_BYTES {
+        if (count == 0 && length != 0) || length > CHUNK_BYTES + RECORD_HEAD + MAX_RECORD_BYTES {
             return Ok(None);
         }
         self.records.resize(length, 0);
-        if input.read_exact(&mut self.records).is_err()
+        if !read_part(input, &mut self.records)?
             || Self::digest(&head[..9], &self.records).as_bytes() != &head[9..]
         {
             return Ok(None);
@@ -282,7 +324,7 @@ impl Chunk {
         }
         let mut nodes = Vec::with_capacity(count);
         let mut rest = self.records.as_slice();
-        while !rest.is_empty() {
+        for _ in 0..count {
             let (id, after) = rest.split_at_checked(ID_BYTES)?;
             let (length, after) = after.split_at_checked(2)?;
             let length = usize::from(u16::from_be_bytes(length.try_into().ok()?));
@@ -295,7 +337,7 @@ impl Chunk {
             nodes.push((id, Arc::new(bytes.to_vec())));
             rest = after;
         }
-        (nodes.len() == count).then_some(nodes)
+        rest.is_empty().then_some(nodes)
     }
 }
 

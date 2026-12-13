@@ -18,7 +18,7 @@ async fn deliver(fixture: &Fixture, peer: PeerId, remote: Hello, identity: u8, t
     let id = swarm
         .behaviour_mut()
         .sync
-        .send_request(&peer, WireRequest(PeerMessage::Hello(remote)));
+        .send_request(&peer, WireRequest::from(PeerMessage::Hello(remote)));
     if tracked {
         assert!(runner.requests.insert(
             ProtocolLane::Sync,

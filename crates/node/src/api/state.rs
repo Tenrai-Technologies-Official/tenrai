@@ -262,6 +262,20 @@ impl ApiState {
         self.query_in(RpcLane::StateQuery, read).await
     }
 
+    /// A persisted index is readable only after the indexer checks its anchor.
+    pub(crate) async fn address_query<T>(
+        &self,
+        read: impl FnOnce(ChainStore) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure>
+    where
+        T: Send + 'static,
+    {
+        if self.feed.address_index_height().is_none() {
+            return Err(self.feed.address_index_missing());
+        }
+        self.query(read).await
+    }
+
     /// Runs an expensive staking-state read under its own small budget.
     pub(crate) async fn stake_query<T>(
         &self,

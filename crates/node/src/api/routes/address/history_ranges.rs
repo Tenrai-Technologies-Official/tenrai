@@ -47,7 +47,7 @@ pub(crate) async fn history_ranges(
         ranges.push((lock, entry.after_height));
     }
     state
-        .query(move |chain| {
+        .address_query(move |chain| {
             let binding = scope(
                 chain.genesis().chain_id(),
                 chain.genesis().genesis_id(),

@@ -206,6 +206,7 @@ pub(in crate::p2p::swarm) fn state(
         divergent_cut: None,
         bridges: super::bridges::BridgeLane::new(),
         packages: super::packages::PackageLane::new(None),
+        ahead_probe: super::ahead_probe::AheadProbe::default(),
     }
 }
 

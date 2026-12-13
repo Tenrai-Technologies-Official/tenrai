@@ -23,7 +23,7 @@ pub(super) fn send_sync_request(
     let id = swarm
         .behaviour_mut()
         .sync
-        .send_request(&peer, WireRequest(message));
+        .send_request(&peer, WireRequest::from(message));
     assert!(state.requests.insert(ProtocolLane::Sync, id, pending));
     Ok(())
 }
@@ -124,7 +124,7 @@ fn send_body_request(
     let id = swarm
         .behaviour_mut()
         .sync
-        .send_request(&peer, WireRequest(message));
+        .send_request(&peer, WireRequest::from(message));
     if !state.requests.insert_sync_body(id, pending, due) {
         disconnect_peer(swarm, state, peer);
         return Err(io::Error::other(
@@ -231,11 +231,16 @@ pub(in crate::p2p::swarm) fn send_relay_request(
     {
         return Err(invalid_data("peer has too many pending relay requests"));
     }
+    let download = pending.download();
     let id = swarm
         .behaviour_mut()
         .relay
-        .send_request(&peer, WireRequest(message));
+        .send_request(&peer, WireRequest(message, download.clone()));
     assert!(state.requests.insert(ProtocolLane::Relay, id, pending));
+    if let Some(stream) = download {
+        let rtt = state.sessions.get(&peer).and_then(PeerSession::round_trip);
+        state.requests.watch_download(id, stream, rtt);
+    }
     Ok(())
 }
 
@@ -266,10 +271,9 @@ pub(in crate::p2p::swarm) fn protocol_violation(
 ) {
     mark!(state, Some(peer), "PeerQuarantined", error.to_string());
     debug!(peer = %peer, %error, "public swarm peer violated the chain protocol");
-    state.metrics.record_disconnect(true);
     state.admission.penalize(peer);
     state.discovery.penalize(peer);
-    disconnect_peer(swarm, state, peer);
+    disconnect(swarm, state, peer, true);
 }
 
 /// Local read or validation failures are never evidence against the peer.
@@ -296,7 +300,16 @@ pub(in crate::p2p::swarm) fn disconnect_peer(
     state: &mut RunnerState,
     peer: PeerId,
 ) {
-    state.metrics.record_disconnect(false);
+    disconnect(swarm, state, peer, false);
+}
+
+fn disconnect(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut RunnerState,
+    peer: PeerId,
+    violation: bool,
+) {
+    state.metrics.record_disconnect(violation);
     remove_peer_state(state, peer);
     let _ = swarm.disconnect_peer_id(peer);
 }

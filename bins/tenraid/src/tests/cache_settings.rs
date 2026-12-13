@@ -16,6 +16,18 @@ fn without_settings_the_caches_follow_the_free_memory_and_the_preload_runs() {
 }
 
 #[test]
+fn a_zero_shallow_cache_starts_no_preload_or_checkpoint_threads() {
+    for json in [
+        r#"{"shallow_trie_cache_mib": 0}"#,
+        r#"{"shallow_trie_cache_mib": 0, "shallow_trie_preload": true}"#,
+    ] {
+        let choice = resolve(Some(&settings(json)), Some(8 * GIB)).unwrap();
+        assert_eq!(choice.caches.shallow_trie_cache_bytes, 0);
+        assert!(!choice.preload);
+    }
+}
+
+#[test]
 fn set_sizes_replace_the_defaults_and_a_shallow_size_brings_its_depth() {
     let set = settings(
         r#"{"block_cache_mib": 2048, "shallow_trie_cache_mib": 3072, "shallow_trie_preload": false}"#,

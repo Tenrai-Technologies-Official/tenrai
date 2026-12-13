@@ -12,7 +12,9 @@ fn request_ids(count: usize) -> Vec<OutboundRequestId> {
     );
     let peer = PeerId::random();
     (0..count)
-        .map(|nonce| behaviour.send_request(&peer, WireRequest(PeerMessage::Ping(nonce as u64))))
+        .map(|nonce| {
+            behaviour.send_request(&peer, WireRequest::from(PeerMessage::Ping(nonce as u64)))
+        })
         .collect()
 }
 

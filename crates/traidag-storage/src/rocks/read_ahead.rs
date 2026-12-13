@@ -98,15 +98,24 @@ pub(super) fn with_readers_ahead_from<R, T>(
 where
     R: NodeReader + Sync,
 {
+    let readers = if start.is_empty() { 0 } else { readers };
     let ahead = ReadAhead::new(config, start, reader, elsewhere);
     let purpose = tenrai_traidag::read_purpose::read_purpose();
     std::thread::scope(|scope| {
         let stop_at_the_end = StopOnDrop(&ahead);
-        for _ in 0..readers.max(1) {
-            scope.spawn(|| {
+        let mut started = false;
+        for _ in 0..readers {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 tenrai_traidag::read_purpose::set_thread_read_purpose(purpose);
                 ahead.read_on();
             });
+            if worker.is_err() {
+                break;
+            }
+            started = true;
+        }
+        if !started {
+            ahead.stop();
         }
         let result = walk(&ahead);
         drop(stop_at_the_end);
@@ -296,7 +305,11 @@ impl<'a, R: NodeReader> ReadAhead<'a, R> {
                 }
                 return Ok(Some(bytes));
             }
-            if ahead.stopped || !ahead.reading.contains(&id) {
+            if ahead.stopped {
+                drop(ahead);
+                return self.reader.read_node(id);
+            }
+            if !ahead.reading.contains(&id) {
                 // The readers rest, have not come to this node, or leave it to the walk.
                 break ahead.dequeue(id, place);
             }

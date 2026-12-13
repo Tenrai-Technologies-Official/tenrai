@@ -252,7 +252,7 @@ fn common_options(create: bool) -> Options {
     options.set_bytes_per_sync(1024 * 1024);
     // Use a fixed compaction and flush rate. A low auto-tuned rate can stall
     // writes when the next burst fills the memtables.
-    options.set_ratelimiter(BACKGROUND_WRITE_BYTES_PER_SECOND, 100_000, 10);
+    options.set_ratelimiter(background_write_bytes_per_second(), 100_000, 10);
     options.set_max_background_jobs(BACKGROUND_JOBS);
     options.set_compression_type(DBCompressionType::Zstd);
     options.set_bottommost_compression_type(DBCompressionType::Zstd);
@@ -305,6 +305,19 @@ const METADATA_BLOCK_BYTES: usize = 16 * 1024;
 const WAL_BYTES: u64 = 1024 * 1024 * 1024;
 const ROCKS_LOG_FILE_BYTES: usize = 64 * 1024 * 1024;
 const BACKGROUND_WRITE_BYTES_PER_SECOND: i64 = 256 * 1024 * 1024;
+
+fn background_write_bytes_per_second() -> i64 {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    let Some(mib) = crate::measurement_text("TENRAI_ROCKS_BACKGROUND_WRITE_MIB")
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .filter(|mib| (8..=1024).contains(mib))
+    else {
+        return BACKGROUND_WRITE_BYTES_PER_SECOND;
+    };
+    NOTED.call_once(|| tracing::info!(mib, "flushes and compactions write at most this a second"));
+    mib * 1024 * 1024
+}
+
 /// Column families written with every cut keep a third memtable, so one still being flushed does
 /// not stop the next writes.
 const BUSY_WRITE_BUFFERS: i32 = 3;

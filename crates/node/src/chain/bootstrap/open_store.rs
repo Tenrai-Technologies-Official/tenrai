@@ -1,4 +1,10 @@
 use super::*;
+use crate::p2p::persistence_mask::{load_persistence_mask_key, persistence_mask_key_path};
+
+enum OpenMode {
+    Start(StorageConfig),
+    Inspect,
+}
 
 impl ChainStore {
     /// Opens the default storage mode.
@@ -101,6 +107,35 @@ impl ChainStore {
         session.restore_from_verified_local_snapshot(storage_config, recovery)
     }
 
+    /// Check the selected database without initializing a store or resuming maintenance.
+    pub fn inspect_head(
+        data_dir: &Path,
+        manifest: &GenesisManifest,
+    ) -> Result<FinalizedHead, ChainStoreError> {
+        let (rules, genesis) = manifest.build()?;
+        validate_opening_genesis(rules, &genesis)?;
+        let key_path = persistence_mask_key_path(data_dir);
+        if !key_path.is_file() {
+            return Err(ChainStoreError::DataDirectory(
+                "no existing store with a local persistence key at this path".into(),
+            ));
+        }
+        let lock = snapshot_slot::acquire_data_directory_lock(data_dir)?;
+        let key = load_persistence_mask_key(&key_path)
+            .map_err(|source| ChainStoreError::PersistenceMask { source })?;
+        let target = snapshot_slot::resolve_active_store(data_dir, genesis.descriptor(), rules)?;
+        Self::open_at_path(
+            data_dir,
+            target,
+            rules,
+            genesis,
+            OpenMode::Inspect,
+            key.copy_bytes(),
+            lock,
+        )?
+        .finalized_head()
+    }
+
     pub(super) fn open_from_genesis_at_path(
         data_dir: &Path,
         target: ActiveStoreTarget,
@@ -110,6 +145,30 @@ impl ChainStore {
         persistence_mask_key: [u8; 32],
         data_directory_lock: Arc<snapshot_slot::DataDirectoryLock>,
     ) -> Result<Self, ChainStoreError> {
+        Self::open_at_path(
+            data_dir,
+            target,
+            rules,
+            genesis,
+            OpenMode::Start(storage_config),
+            persistence_mask_key,
+            data_directory_lock,
+        )
+    }
+
+    fn open_at_path(
+        data_dir: &Path,
+        target: ActiveStoreTarget,
+        rules: RuleSchedule,
+        genesis: GenesisState,
+        mode: OpenMode,
+        persistence_mask_key: [u8; 32],
+        data_directory_lock: Arc<snapshot_slot::DataDirectoryLock>,
+    ) -> Result<Self, ChainStoreError> {
+        let storage_config = match mode {
+            OpenMode::Start(config) => config,
+            OpenMode::Inspect => StorageConfig::default(),
+        };
         if matches!(target, ActiveStoreTarget::Recovered(_)) {
             require_snapshot_recovery_storage(storage_config)?;
         } else {
@@ -120,14 +179,24 @@ impl ChainStore {
             ActiveStoreTarget::Main => data_dir.join(CHAIN_DATABASE_DIRECTORY),
             ActiveStoreTarget::Recovered(slot) => slot.database_path(data_dir),
         };
-        let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
-        let store = TraiDagStore::open_with_genesis_state_masked(
-            &database_path,
-            rules,
-            genesis.bundle(),
-            &nodes,
-            persistence_mask_key,
-        )?;
+        let store = match mode {
+            OpenMode::Start(_) => {
+                let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
+                TraiDagStore::open_with_genesis_state_masked(
+                    &database_path,
+                    rules,
+                    genesis.bundle(),
+                    &nodes,
+                    persistence_mask_key,
+                )?
+            }
+            OpenMode::Inspect => TraiDagStore::open_for_inspection(
+                &database_path,
+                rules,
+                genesis.bundle(),
+                persistence_mask_key,
+            )?,
+        };
         let recovery_snapshot_anchor = if let ActiveStoreTarget::Recovered(slot) = target {
             let finalized_head = store.finalized_head(genesis.descriptor(), rules)?;
             slot.require_store(
@@ -164,11 +233,16 @@ impl ChainStore {
             storage_config,
             recovery_snapshot_anchor,
         )?;
-        keep_state_history(&store, rules, genesis.descriptor(), storage_config)?;
+        if let OpenMode::Start(_) = mode {
+            keep_state_history(&store, rules, genesis.descriptor(), storage_config)?;
+        }
         let history_serving_anchor_floor = Arc::new(AtomicU64::new(
             store.history_serving_anchor_floor(genesis.descriptor())?,
         ));
-        let deferred_expiry = deferred_expiry(&store, storage_config);
+        let deferred_expiry = match mode {
+            OpenMode::Start(_) => deferred_expiry(&store, storage_config),
+            OpenMode::Inspect => None,
+        };
         let chain = Self {
             _deferred_expiry: deferred_expiry,
             rules,

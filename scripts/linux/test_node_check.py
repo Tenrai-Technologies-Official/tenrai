@@ -12,7 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import node_check as check  # noqa: E402
 
 KEYS = ["validator-key.sealed", "validator-key.pass", "heartbeat-fee-key.sealed", "heartbeat-fee-key.pass"]
-DATASET = {"tenq": {"full_dataset": {"build_threads": 8, "prefetch_heights": 1024}}}
+GENESIS_ID = "ab" * 48
+EXAMPLE = json.loads((Path(__file__).resolve().parents[2] / "config/node.example.json").read_text(encoding="utf-8"))
+PRESSURE = EXAMPLE["storage"]["disk_pressure"]
+DATASET = {name: EXAMPLE[name] for name in ("storage", "tenq")}
 
 
 class Fresh(unittest.TestCase):
@@ -45,7 +48,7 @@ class Config(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
         self.manifest = self.root / "mainnet.traidag.json"
-        self.manifest.write_text(json.dumps({"validators": [{"validator_id": "v1", "consensus_public_key": "ab"}]}),
+        self.manifest.write_text(json.dumps({"validators": [{"validator_id": GENESIS_ID, "consensus_public_key": "ab"}]}),
                                  encoding="utf-8")
 
     def tearDown(self):
@@ -61,15 +64,16 @@ class Config(unittest.TestCase):
             return SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=1000)
         return check.config(path, role, str(self.root / "data"), self.manifest, uid, stat_of)
 
-    def validator(self, validator_id="v1"):
+    def validator(self, validator_id=GENESIS_ID):
         return dict(DATASET, validator={
             "consensus_key_file": "/srv/tenrai/validator-key.sealed", "password_file": "/srv/tenrai/validator-key.pass",
-            "heartbeat": {"validator_id": validator_id, "fee_key_file": "/srv/tenrai/heartbeat-fee-key.sealed",
+            "heartbeat": {"validator_id": validator_id, "max_fee_atoms": 1,
+                          "fee_key_file": "/srv/tenrai/heartbeat-fee-key.sealed",
                           "fee_key_password_file": "/srv/tenrai/heartbeat-fee-key.pass"}})
 
     def test_full_and_pruned_nodes_need_their_storage_mode_and_no_validator(self):
         self.assertIsNone(self.run_check(DATASET, "full"))
-        self.assertIsNone(self.run_check(dict(DATASET, storage={"mode": "pruned"}), "pruned"))
+        self.assertIsNone(self.run_check(dict(DATASET, storage=dict(DATASET["storage"], mode="pruned")), "pruned"))
         with self.assertRaisesRegex(check.Refused, "storage mode pruned"):
             self.run_check(DATASET, "pruned")
         with self.assertRaisesRegex(check.Refused, "no validator section"):
@@ -77,18 +81,81 @@ class Config(unittest.TestCase):
 
     def test_mainnet_needs_the_tenq_dataset_and_a_validator_cannot_go_light(self):
         with self.assertRaisesRegex(check.Refused, "tenq.full_dataset"):
-            self.run_check({}, "full")
-        self.assertIsNone(self.run_check({"tenq": {"light": True}}, "full"))
+            self.run_check({"storage": DATASET["storage"]}, "full")
+        self.assertIsNone(self.run_check(dict(DATASET, tenq={"light": True}), "full"))
         with self.assertRaisesRegex(check.Refused, "tenq.full_dataset"):
             self.run_check(dict(self.validator(), tenq={"light": True}), "validator")
         with self.assertRaisesRegex(check.Refused, "mine_when_not_synced"):
             self.run_check(dict(DATASET, mine_when_not_synced=True), "full")
 
+    def test_server_defaults_enforce_disk_pressure_for_both_roles(self):
+        for role in ("full", "pruned"):
+            for p2p in ("standard", "bootstrap"):
+                with self.subTest(role=role, p2p=p2p):
+                    config = check.settings(role, p2p, 8)
+                    self.assertEqual(config["storage"].get("disk_pressure"), PRESSURE)
+                    self.assertEqual(config["public_p2p"]["role"], p2p)
+                    self.assertEqual(config["tenq"], DATASET["tenq"])
+                    self.assertIsNone(self.run_check(config, role))
+
+    def test_custom_disk_limits_must_be_enforced_and_ordered(self):
+        valid = dict(PRESSURE, hard_free_bytes=1, soft_free_bytes=2, recovery_free_bytes=3, poll_seconds=300)
+        self.assertIsNone(self.run_check(dict(DATASET, storage={"disk_pressure": valid}), "full"))
+        for changes in ({"mode": "observe"}, {"poll_seconds": 0}, {"poll_seconds": 301},
+                        {"hard_free_bytes": 0}, {"hard_free_bytes": True}, {"soft_free_bytes": 3},
+                        {"recovery_free_bytes": 1 << 64}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(check.Refused, "disk_pressure"):
+                self.run_check(dict(DATASET, storage={"disk_pressure": dict(valid, **changes)}), "full")
+        with self.assertRaisesRegex(check.Refused, "disk_pressure"):
+            self.run_check(dict(self.validator(), storage={}), "validator")
+
+    def test_tenq_settings_match_the_node_limits(self):
+        for threads in (1, 64):
+            self.assertIsNone(self.run_check(check.settings("full", "standard", threads), "full"))
+        for threads in (0, 65, 256, True):
+            with self.subTest(threads=threads), self.assertRaises(check.Refused):
+                check.settings("full", "standard", threads)
+            with self.subTest(threads=threads), self.assertRaises(check.Refused):
+                self.run_check(dict(DATASET, tenq={"full_dataset": {"build_threads": threads}}), "full")
+        for tenq in ({"full_dataset": {}}, dict(DATASET["tenq"], light=True),
+                     {"full_dataset": {"build_threads": 8, "prefetch_heights": 34561}},
+                     {"full_dataset": {"build_threads": 8, "prefetch_heights": None}}):
+            with self.subTest(tenq=tenq), self.assertRaises(check.Refused):
+                self.run_check(dict(DATASET, tenq=tenq), "full")
+        self.assertIsNone(self.run_check(dict(DATASET, tenq={"full_dataset": {"build_threads": 4}}), "full"))
+        for prefetch in (0, 34560):
+            self.assertIsNone(self.run_check(dict(DATASET, tenq={"full_dataset": {
+                "build_threads": 4, "prefetch_heights": prefetch}}), "full"))
+
     def test_a_genesis_validator_needs_its_keys_and_overlay_identity(self):
         self.assertEqual(self.run_check(self.validator(), "validator", uid=1000), "ab")
         with self.assertRaisesRegex(check.Refused, "mldsa65.seed is missing"):
             self.run_check(self.validator(), "validator", files=KEYS + ["host.key"])
-        self.assertIsNone(self.run_check(self.validator("new"), "validator", files=KEYS))
+        self.assertIsNone(self.run_check(self.validator("cd" * 48), "validator", files=KEYS))
+
+    def test_heartbeat_matches_validator_startup(self):
+        config = self.validator(f" {GENESIS_ID} ")
+        validator = config["validator"]
+        valid = dict(validator["heartbeat"], fee_rate_per_mass=1, max_fee_atoms=2**128 - 1,
+                     fee_reserve_outpoint=f"{GENESIS_ID}:4294967295")
+        validator["heartbeat"] = valid
+        self.assertEqual(self.run_check(config, "validator"), "ab")
+        for bad in (False, {}, dict(valid, validator_id=GENESIS_ID.upper()), dict(valid, validator_id="ab"),
+                    dict(valid, max_fee_atoms=0), dict(valid, max_fee_atoms=2**128), dict(valid, fee_rate_per_mass=True),
+                    dict(valid, fee_rate_per_mass=0), dict(valid, fee_reserve_outpoint=f"{GENESIS_ID}:01"),
+                    dict(valid, fee_reserve_outpoint=f"{GENESIS_ID}:4294967296"), dict(valid, fee_reserve_outpoint=""),
+                    dict(valid, fee_key_file="a\nb"), {k: v for k, v in valid.items() if k != "max_fee_atoms"}):
+            validator["heartbeat"] = bad
+            with self.subTest(heartbeat=bad), self.assertRaises(check.Refused):
+                self.run_check(config, "validator")
+        validator["heartbeat"] = None
+        self.assertIsNone(self.run_check(config, "validator", files=KEYS[:2]))
+        del validator["heartbeat"]
+        self.assertIsNone(self.run_check(config, "validator", files=KEYS[:2]))
+
+    def test_only_a_validator_can_set_an_overlay(self):
+        with self.assertRaises(check.Refused):
+            self.run_check(dict(DATASET, validator_overlay={}), "full")
 
     def test_readable_keys_and_foreign_owners_are_refused(self):
         with self.assertRaisesRegex(check.Refused, "only its owner"):
@@ -96,9 +163,7 @@ class Config(unittest.TestCase):
         with self.assertRaisesRegex(check.Refused, "node's account"):
             self.run_check(self.validator(), "validator", uid=0)
 
-    def test_the_default_settings_pass_their_own_check(self):
-        for role in ("full", "pruned"):
-            self.assertIsNone(self.run_check(check.settings(role, "bootstrap", 8), role))
+    def test_invalid_install_options_are_refused(self):
         with self.assertRaisesRegex(check.Refused, "brings its node.json"):
             check.settings("validator", "standard", 8)
 

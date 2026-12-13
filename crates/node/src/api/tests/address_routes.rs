@@ -24,6 +24,38 @@ fn page_cursor(lock: SpendLock, head: LockIndexHead, after: OutPoint) -> UtxoCur
 }
 
 #[test]
+fn balance_history_reverses_a_whole_cut_without_clamping() {
+    use tenrai_traidag::{UtxoRecord, UtxoSource};
+    let event = |height, kind, marker| LockEvent {
+        height,
+        kind,
+        record: UtxoRecord::new(
+            outpoint(marker, 0),
+            u128::MAX,
+            lock(3),
+            u64::from(marker),
+            UtxoSource::Regular,
+        )
+        .unwrap(),
+        spender: None,
+    };
+    let events = [
+        event(2, LockEventKind::Spent, 1),
+        event(2, LockEventKind::Received, 2),
+        event(1, LockEventKind::Received, 1),
+    ];
+    let balance = LockBalance {
+        atoms: u128::MAX,
+        utxos: 1,
+    };
+    let changes = address_changes("test", &events, balance).unwrap();
+    assert_eq!(changes[1].balance.atoms(), u128::MAX);
+    assert_eq!(changes[1].utxos, 1);
+    assert!(address_changes("test", &events[1..], LockBalance::default()).is_err());
+    assert!(address_changes("test", &events[..1], balance).is_err());
+}
+
+#[test]
 fn an_utxo_cursor_binds_the_lock_snapshot_and_outpoint() {
     let expected_lock = lock(3);
     let expected_anchor = head(42, 7);

@@ -219,6 +219,19 @@ impl DiskPressureMonitor {
             )
     }
 
+    /// Whether a snapshot export has to stop: it keeps a quarter of the band up to the recovery
+    /// level free above the soft one, so its own growth never makes the node turn ingress away.
+    pub fn export_short_of_room(&self) -> bool {
+        let config = self.inner.config;
+        let floor = config.soft_free_bytes()
+            + (config.recovery_free_bytes() - config.soft_free_bytes()) / 4;
+        self.pauses_optional_background_work()
+            || (matches!(config.mode(), DiskPressureMode::Enforce)
+                && self
+                    .sampled_available_bytes()
+                    .is_some_and(|free| free < floor))
+    }
+
     pub fn poll(&self) -> DiskPressure {
         self.poll_with(tenrai_platform::available_disk_bytes)
     }

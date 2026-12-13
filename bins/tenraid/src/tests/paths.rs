@@ -273,3 +273,31 @@ fn database_reset_refuses_a_running_node() {
     );
     let _ = std::fs::remove_dir_all(data_dir);
 }
+
+#[test]
+fn inspection_never_initializes_a_missing_store() {
+    let dir = scratch("inspect");
+    let chain = Chain::locate(&ChainArgs {
+        network: Some(TraiDagNetwork::Development),
+        manifest: None,
+        data_dir: Some(dir.clone()),
+    })
+    .unwrap();
+    let inspect = || TraiDagChainStore::inspect_head(&dir, &chain.manifest);
+    assert!(inspect().is_err());
+    assert!(!dir.exists());
+    std::fs::create_dir(&dir).unwrap();
+    assert!(inspect().is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let running = chain.open(StorageConfig::default()).unwrap();
+    let head = running.finalized_head().unwrap();
+    assert!(inspect().is_err());
+    drop(running);
+    assert_eq!(inspect().unwrap(), head);
+    let database = dir.join(CHAIN_DATABASE_DIRECTORY);
+    std::fs::rename(&database, dir.join("held")).unwrap();
+    assert!(inspect().is_err());
+    assert!(!database.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

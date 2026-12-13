@@ -260,6 +260,63 @@ async fn the_address_index_follows_finality_from_genesis_to_rewards() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+#[tokio::test]
+async fn address_reads_wait_for_a_checked_index_anchor() {
+    let path = directory("api-index-resume");
+    let mut engine = engine(&path);
+    let head = engine.advance().unwrap();
+    let chain = engine.chain().clone();
+    let mut wrong_root = head.state_root();
+    wrong_root.0[0] ^= 1;
+    let stale = tenrai_traidag_storage::LockIndexHead {
+        height: head.height(),
+        cut_id: head.cut_id(),
+        state_root: wrong_root,
+    };
+    chain.store().seed_lock_index(stale, &[], true).unwrap();
+    let shared = Arc::new(EngineLock::new(engine));
+    let node = NodeHost::new(Arc::clone(&shared));
+    let signer = Arc::new(ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([7; 32])));
+    let (router, feed) = build(node.clone(), signer, RpcLimits::default()).unwrap();
+    feed.store_snapshot(snapshot::build(&chain, None).unwrap());
+    let route = format!("/v1/address/{GENESIS_ADDRESS}/utxos");
+    assert_eq!(
+        get(&router, &route).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    indexer::catch_up(&node, &feed).unwrap();
+    let (status, page) = get(&router, &route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["anchor"]["state_root"], head.state_root().to_hex());
+    assert_eq!(page["utxos"].as_array().unwrap().len(), 1);
+
+    chain.store().reset_lock_index().unwrap();
+    chain.store().seed_lock_index(stale, &[], true).unwrap();
+    feed.push_changes(head.height(), vec![]);
+    let next = shared.write().unwrap().advance().unwrap();
+    indexer::catch_up(&node, &feed).unwrap();
+    assert!(feed.changes_at(head.height()).is_none());
+    assert_eq!(feed.address_index_height(), Some(next.height()));
+    assert_eq!(
+        chain.store().lock_changes_from().unwrap(),
+        Some(next.height() + 1)
+    );
+    let (status, page) = get(&router, &route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["anchor"]["state_root"], next.state_root().to_hex());
+    assert_eq!(page["utxos"].as_array().unwrap().len(), 1);
+
+    feed.invalidate_address_index();
+    assert_eq!(feed.address_index_height(), None);
+    assert_eq!(
+        get(&router, &route).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop((router, node, shared, chain));
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[path = "index/forward_history.rs"]
 mod forward_history;
 

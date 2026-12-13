@@ -67,7 +67,12 @@ async fn node_main() -> Result<u8> {
     let cli = start::parse(std::env::args_os());
     match cli.command {
         Command::Run(args) => return Box::pin(run_command(*args, cli.log)).await,
-        Command::Init(args) => print_command_head("initialized", &args, &cli.log),
+        Command::Init(args) => {
+            init_logging(&cli.log)?;
+            let store = Chain::locate(&args)?.open(StorageConfig::default())?;
+            print_head("initialized", store.finalized_head()?);
+            Ok(())
+        }
         Command::Inspect(args) => print_command_head("chain", &args, &cli.log),
         Command::VerifyStore(args) => print_command_head("verified", &args, &cli.log),
         Command::ResetDb(args) => reset(&args, Reset::Database),
@@ -84,7 +89,10 @@ async fn node_main() -> Result<u8> {
 
 fn print_command_head(label: &str, args: &ChainArgs, log: &LogArgs) -> Result<()> {
     init_logging(log)?;
-    print_head(label, &Chain::locate(args)?.open(StorageConfig::default())?)
+    let chain = Chain::locate(args)?;
+    let head = tenrai_node::TraiDagChainStore::inspect_head(&chain.data_dir, &chain.manifest)?;
+    print_head(label, head);
+    Ok(())
 }
 
 async fn run_command(args: cli::RunArgs, log: LogArgs) -> Result<u8> {

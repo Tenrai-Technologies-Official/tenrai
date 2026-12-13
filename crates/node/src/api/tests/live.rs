@@ -1,4 +1,7 @@
-use super::{backlog_after_install, history_sync_blocker, mining_refusal, verified_backlog_by};
+use super::{
+    SYNC_GRACE_CUTS, backlog_after_install, history_sync_blocker, mining_refusal,
+    peers_report_far_ahead, verified_backlog_by,
+};
 use crate::p2p::network_status::PeerStatus;
 
 fn peer(authenticated: bool, height: Option<u64>, floor: Option<u64>) -> PeerStatus {
@@ -200,4 +203,58 @@ async fn a_catch_up_or_an_install_that_takes_too_long_is_still_refused() {
         std::time::Duration::ZERO,
         "a closed feed ends the wait"
     );
+}
+
+#[test]
+fn most_authenticated_peers_far_ahead_withhold_synced() {
+    let head = 1_000;
+    let far = Some(head + SYNC_GRACE_CUTS + 1);
+    let near = Some(head + SYNC_GRACE_CUTS);
+    assert!(peers_report_far_ahead(
+        head,
+        &[
+            peer(true, far, None),
+            peer(true, far, None),
+            peer(true, far, None)
+        ]
+    ));
+    assert!(peers_report_far_ahead(
+        head,
+        &[
+            peer(true, far, None),
+            peer(true, far, None),
+            peer(true, near, None)
+        ]
+    ));
+    assert!(
+        !peers_report_far_ahead(
+            head,
+            &[
+                peer(true, far, None),
+                peer(true, near, None),
+                peer(true, Some(head), None)
+            ]
+        ),
+        "one peer alone cannot withhold synced"
+    );
+    assert!(
+        !peers_report_far_ahead(head, &[peer(true, near, None), peer(true, near, None)]),
+        "the sync grace still counts as synchronized"
+    );
+    assert!(
+        !peers_report_far_ahead(
+            head,
+            &[
+                peer(false, far, None),
+                peer(false, far, None),
+                peer(true, Some(head), None)
+            ]
+        ),
+        "unauthenticated peers are not counted"
+    );
+    assert!(
+        !peers_report_far_ahead(head, &[peer(true, None, None), peer(true, None, None)]),
+        "without reported heights nothing is withheld"
+    );
+    assert!(!peers_report_far_ahead(head, &[]));
 }

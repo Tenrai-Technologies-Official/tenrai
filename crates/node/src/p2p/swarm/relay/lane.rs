@@ -43,7 +43,16 @@ pub(super) fn handle_relay_event(
     work: &WorkQueues,
     event: request_response::Event<WireRequest, WireResponse>,
 ) {
-    if let request_response::Event::Message { peer, .. } = &event {
+    if let request_response::Event::Message {
+        peer,
+        connection_id,
+        message: request_response::Message::Request { .. },
+    } = &event
+        && state
+            .sessions
+            .get(peer)
+            .is_some_and(|session| session.connection() == Some(*connection_id))
+    {
         super::runner::note_heard(state, *peer);
     }
     match event {
@@ -439,6 +448,7 @@ fn handle_relay_response(
     {
         return;
     }
+    super::runner::note_heard(state, peer);
     state.relay.note_answer(peer, std::time::Instant::now());
     match (pending.kind, pending.expected_relay_response, response) {
         (

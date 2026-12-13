@@ -161,6 +161,9 @@ macro_rules! mark {
     };
 }
 
+mod ahead_probe;
+use ahead_probe::{ahead_checked, dispatch_ahead_probe};
+pub(in crate::p2p::swarm) use ahead_probe::{ahead_probe_answered, ahead_probe_failed};
 mod run_loop;
 pub(in crate::p2p::swarm) use run_loop::*;
 mod events;
@@ -244,6 +247,7 @@ pub(super) struct RunnerState {
     divergent_cut: Option<Hash384>,
     pub(super) bridges: bridges::BridgeLane,
     pub(super) packages: packages::PackageLane,
+    ahead_probe: ahead_probe::AheadProbe,
 }
 
 struct SyncStageCleanupRetry {

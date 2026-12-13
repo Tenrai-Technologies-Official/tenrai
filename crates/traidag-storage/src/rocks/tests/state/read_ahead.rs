@@ -83,6 +83,20 @@ fn walked_ahead(grown: &Grown) -> Walked {
 }
 
 #[test]
+fn a_walk_without_background_readers_keeps_the_same_nodes_and_errors() {
+    let mut grown = grown(128);
+    for missing in [None, Some(grown.map.root())] {
+        grown.missing = missing;
+        let plain = walked(&grown.map, &grown);
+        let fallback = with_readers_ahead(UTXO_MAP, grown.map.root(), &grown, 0, None, |ahead| {
+            assert!(ahead.lock().stopped);
+            walked(&grown.map, ahead)
+        });
+        assert_eq!(fallback, plain);
+    }
+}
+
+#[test]
 fn a_walk_with_readers_ahead_sees_the_same_nodes_in_the_same_order_and_reads_each_once() {
     let grown = grown(4_096);
     let (plain_stats, plain) = walked(&grown.map, &grown);

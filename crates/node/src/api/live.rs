@@ -11,31 +11,59 @@ const NO_PEERS: &str = "the node has no peer to confirm its height; it hands out
 const CATCHING_UP: &str =
     "the node is still catching up with its peers; it hands out work once it is synchronized";
 
+/// Unverified peer heights may only withhold `synced`; `behind_by` stays the verified distance.
 pub fn sync_status(node: &NodeHost, finalized_height: u64) -> SyncStatus {
     let network = node.network_status();
+    let mut status = verified_status(node, &network, finalized_height);
+    status.synced &= !peers_report_far_ahead(finalized_height, &network.peers);
+    status
+}
+
+/// Verified heights only, so that peer claims cannot hold mining and transaction admission shut.
+pub(crate) fn verified_sync_status(node: &NodeHost, finalized_height: u64) -> SyncStatus {
+    verified_status(node, &node.network_status(), finalized_height)
+}
+
+fn verified_status(
+    node: &NodeHost,
+    network: &crate::p2p::network_status::NetworkStatus,
+    finalized_height: u64,
+) -> SyncStatus {
     let authenticated = network
         .peers
         .iter()
         .filter(|peer| peer.authenticated)
-        .collect::<Vec<_>>();
+        .count();
     let best_peer_height = node.verified_sync_height();
     let behind_by =
         best_peer_height.map_or(0, |verified| verified.saturating_sub(finalized_height));
-    let isolated = network.swarm_running && authenticated.is_empty();
+    let isolated = network.swarm_running && authenticated == 0;
     SyncStatus {
         api_version: ApiVersion::V1,
         synced: !isolated && behind_by == 0,
         finalized_height,
         best_peer_height,
         behind_by,
-        peers: u32::try_from(authenticated.len()).unwrap_or(u32::MAX),
+        peers: u32::try_from(authenticated).unwrap_or(u32::MAX),
     }
+}
+
+fn peers_report_far_ahead(local_height: u64, peers: &[PeerStatus]) -> bool {
+    let limit = local_height.saturating_add(SYNC_GRACE_CUTS);
+    let (reporting, ahead) = peers
+        .iter()
+        .filter(|peer| peer.authenticated)
+        .filter_map(|peer| peer.finalized_height)
+        .fold((0_usize, 0_usize), |(reporting, ahead), height| {
+            (reporting + 1, ahead + usize::from(height > limit))
+        });
+    ahead * 2 > reporting
 }
 
 /// A successor QC or bridge verified locally names unapplied finalized state.
 /// Peer status claims do not pause transaction admission.
 pub(crate) fn catching_up_by(node: &NodeHost) -> Option<u64> {
-    verified_backlog_by(&sync_status(node, node.try_head().ok()?.height()))
+    verified_backlog_by(&verified_sync_status(node, node.try_head().ok()?.height()))
 }
 
 fn verified_backlog_by(sync: &SyncStatus) -> Option<u64> {

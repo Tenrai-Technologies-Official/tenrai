@@ -187,7 +187,15 @@ impl PeerBook {
     }
 
     /// Marks pending dial attempts and returns at most the available outbound budget.
-    pub(in crate::p2p::swarm) fn due_dials(&mut self, now: Instant) -> Vec<PeerRecord> {
+    pub(in crate::p2p::swarm) fn due_dials(
+        &mut self,
+        now: Instant,
+        slots: usize,
+    ) -> Vec<PeerRecord> {
+        if slots == 0 {
+            return Vec::new();
+        }
+        let limit = slots.min(MAX_DIALS_PER_TICK);
         self.prune_stale(now);
         let retry_jitter = self.retry_jitter;
         let wall_clock = persistence::unix_seconds();
@@ -238,10 +246,10 @@ impl PeerBook {
 
         let mut selected = pinned
             .into_iter()
-            .take(MAX_DIALS_PER_TICK)
+            .take(limit)
             .map(|(_, _, _, peer_id)| peer_id)
             .collect::<Vec<_>>();
-        let remaining = MAX_DIALS_PER_TICK.saturating_sub(selected.len());
+        let remaining = limit - selected.len();
         selected.extend(select_network_diverse(
             learned
                 .iter()

@@ -189,7 +189,7 @@ fn unauthenticated_connections_do_not_refresh_a_referral() {
     assert!(peers.disconnected_at(target, now));
     assert!(
         peers
-            .due_dials(now + UNAUTHENTICATED_REFERRAL_TTL)
+            .due_dials(now + UNAUTHENTICATED_REFERRAL_TTL, MAX_DIALS_PER_TICK)
             .is_empty()
     );
     assert!(!peers.peers.contains_key(&target));
@@ -227,7 +227,7 @@ fn failed_dial_waits(
     let mut now = start;
     let mut waits = Vec::with_capacity(rounds);
     for _ in 0..rounds {
-        assert_eq!(peers.due_dials(now).len(), 1);
+        assert_eq!(peers.due_dials(now, MAX_DIALS_PER_TICK).len(), 1);
         assert!(peers.disconnected_at(peer_id, now));
         let next = peers.peers[&peer_id].next_dial;
         waits.push(next.duration_since(now));
@@ -285,12 +285,12 @@ fn a_regained_connection_dials_known_peers_at_once_but_keeps_quarantine() {
         entry.next_dial = now + Duration::from_secs(3_000);
     }
     assert!(peers.penalize_at(offender, now));
-    assert!(peers.due_dials(now).is_empty());
+    assert!(peers.due_dials(now, MAX_DIALS_PER_TICK).is_empty());
 
     peers.lost_every_connection();
     peers.regained_a_connection(now);
     let due = peers
-        .due_dials(now)
+        .due_dials(now, MAX_DIALS_PER_TICK)
         .into_iter()
         .map(|record| record.peer_id)
         .collect::<BTreeSet<_>>();

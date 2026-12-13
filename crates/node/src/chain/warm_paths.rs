@@ -8,27 +8,21 @@ use tenrai_traidag::{
 };
 use tenrai_traidag_storage::FinalizedStateView;
 
-/// Readers of one load a cut waits for. Each reader reads one node after another, so a load takes
-/// its reads times the disk's answer time divided by the readers. A disk that answers in about a
-/// millisecond answered 10 to 14 thousand reads a second just as fast when they came at once,
-/// while 8 readers kept its queue at 1 to 6.
+/// Readers reserved for paths the current cut needs.
 const THREADS: usize = 32;
 
-/// Readers of loads no cut is sure to need, the paths of waiting transactions, all together.
-/// The reads of the next cut come first.
+/// Shared limit for speculative reads across all queues.
 const SPECULATIVE_READERS: usize = 8;
 
 /// Paths one reader walks together, level by level; small groups give every reader a share.
 const GROUP: usize = 32;
 
-/// What a load is for: the next cut, or a later cut that may need it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Load {
     Awaited,
     Ahead,
 }
 
-/// The speculative readers reading now.
 static AHEAD_READERS: Mutex<usize> = Mutex::new(0);
 static AHEAD_READER_FREED: Condvar = Condvar::new();
 
@@ -111,14 +105,7 @@ pub(super) fn warm_cut_paths<R: NodeReader + OrderedIndexNodeReader + Sync>(
         .map(|block_id| work_reward_outpoint(chain_id, *block_id))
         .collect();
     blocks.extend(rewarded);
-    warm(
-        reader,
-        view.state(),
-        blocks,
-        outputs,
-        threads(),
-        Load::Awaited,
-    );
+    warm(reader, view.state(), blocks, outputs);
 }
 
 /// Anchors after the next to close whose work rewards load ahead of their cut.
@@ -182,28 +169,34 @@ pub(in crate::chain) fn warm_spent_outputs<R: NodeReader + Sync>(
     state: StateCommitment,
     outputs: Vec<OutPoint>,
 ) {
-    warm(reader, state, Vec::new(), outputs, threads(), Load::Awaited);
+    warm(reader, state, Vec::new(), outputs);
 }
 
-/// As [`warm_spent_outputs`] on at most `readers` threads, for loads no cut waits for yet;
-/// they share the speculative readers.
-pub(in crate::chain) fn warm_outputs_on<R: NodeReader + Sync>(
+/// The queue sorts and deduplicates before splitting the load into chunks.
+pub(super) fn warm_ordered_outputs<R: NodeReader + Sync>(
     reader: &R,
     state: StateCommitment,
-    outputs: Vec<OutPoint>,
+    outputs: &[OutPoint],
     readers: usize,
 ) {
-    warm(reader, state, Vec::new(), outputs, readers, Load::Ahead);
+    let utxos = UtxoMap::from_root(state.utxo().root());
+    in_groups(outputs, readers, Load::Ahead, |group| {
+        utxos.prefetch_change_paths(reader, group.iter().copied());
+    });
 }
 
-/// As [`warm_outputs_on`] for the status record paths of blocks a later cut registers.
-pub(in crate::chain) fn warm_blocks_on<R: NodeReader + Sync>(
+pub(super) fn warm_ordered_blocks<R: NodeReader + Sync>(
     reader: &R,
     state: StateCommitment,
-    blocks: Vec<Hash384>,
+    blocks: &[Hash384],
     readers: usize,
 ) {
-    warm(reader, state, blocks, Vec::new(), readers, Load::Ahead);
+    let status = BlockStatus::from_root(state.block_status_root());
+    in_groups(blocks, readers, Load::Ahead, |group| {
+        for &id in group {
+            let _ = status.read_change_path(reader, id);
+        }
+    });
 }
 
 /// The blocks a cut registers get status records of their own; their paths load in parallel
@@ -213,37 +206,44 @@ pub(in crate::chain) fn warm_registered_blocks<R: NodeReader + Sync>(
     state: StateCommitment,
     blocks: Vec<Hash384>,
 ) {
-    warm(reader, state, blocks, Vec::new(), threads(), Load::Awaited);
+    warm(reader, state, blocks, Vec::new());
 }
 
-/// Each output once and in the order of its trie key: a transaction carried by several blocks
-/// touches the same outputs again, and one group of neighbouring keys shares the nodes near their
-/// leaves instead of two readers loading them at once.
+pub(super) fn unique_blocks(mut blocks: Vec<Hash384>) -> Vec<Hash384> {
+    blocks.sort_unstable();
+    blocks.dedup();
+    blocks
+}
+
+/// Deduplicate before hashing. Stable sorting keeps the outpoint as the tie-breaker.
 pub(super) fn unique_in_trie_order(mut outputs: Vec<OutPoint>) -> Vec<OutPoint> {
-    outputs.sort_unstable_by_key(|outpoint| (utxo_map_key(*outpoint), *outpoint));
+    outputs.sort_unstable();
     outputs.dedup();
+    // Bound temporary storage even when an entire cut is loaded at once.
+    if outputs.len() <= 65_536 {
+        outputs.sort_by_cached_key(|outpoint| utxo_map_key(*outpoint));
+    } else {
+        outputs.sort_unstable_by_key(|outpoint| (utxo_map_key(*outpoint), *outpoint));
+    }
     outputs
 }
 
 fn warm<R: NodeReader + Sync>(
     reader: &R,
     state: StateCommitment,
-    mut blocks: Vec<Hash384>,
+    blocks: Vec<Hash384>,
     outputs: Vec<OutPoint>,
-    workers: usize,
-    load: Load,
 ) {
     let status = BlockStatus::from_root(state.block_status_root());
     let utxos = UtxoMap::from_root(state.utxo().root());
-    blocks.sort_unstable();
-    blocks.dedup();
+    let blocks = unique_blocks(blocks);
     let outputs = unique_in_trie_order(outputs);
     let paths: Vec<Path> = blocks
         .into_iter()
         .map(Path::Status)
         .chain(outputs.into_iter().map(Path::Output))
         .collect();
-    in_groups(&paths, workers, load, |group| {
+    in_groups(&paths, threads(), Load::Awaited, |group| {
         for path in group {
             if let Path::Status(block_id) = path {
                 let _ = status.read_change_path(reader, *block_id);

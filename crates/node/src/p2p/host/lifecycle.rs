@@ -82,10 +82,11 @@ impl NodeHost {
         }
     }
 
-    /// Mark channel closures as expected during shutdown.
+    /// Mark channel closures as expected and stop state walks before the runtime waits for them.
     pub fn note_stopping(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.chain.stop_whole_state_walks();
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -374,6 +375,12 @@ impl NodeHost {
         self.disk_pressure
             .as_ref()
             .is_some_and(DiskPressureMonitor::pauses_optional_background_work)
+    }
+
+    pub(crate) fn export_short_of_room(&self) -> bool {
+        self.disk_pressure
+            .as_ref()
+            .is_some_and(DiskPressureMonitor::export_short_of_room)
     }
 
     /// Requires enough local storage before starting a canonical-state commit.

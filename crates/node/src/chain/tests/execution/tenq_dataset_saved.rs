@@ -89,11 +89,61 @@ fn saving_keeps_the_datasets_still_in_use_and_removes_the_rest() {
 }
 
 #[test]
-fn only_a_store_in_the_standard_layout_gets_a_directory() {
-    let data = Path::new("data");
+fn datasets_are_kept_in_the_data_directory_of_either_store_layout() {
+    let data = Path::new("node-data");
     assert_eq!(
         directory(&data.join(crate::chain::bootstrap::CHAIN_DATABASE_DIRECTORY)),
         Some(data.join(DIRECTORY))
     );
-    assert_eq!(directory(&data.join("traidag.slots").join("slot-1")), None);
+    assert_eq!(
+        directory(
+            &data
+                .join(crate::chain::snapshot_slot::SLOT_DIRECTORY)
+                .join("snapshot-cc3dc11e26058c6714b489ec38184761")
+        ),
+        Some(data.join(DIRECTORY)),
+        "a node started from a snapshot keeps its datasets like any other"
+    );
+    assert_eq!(directory(&data.join("replay-engine")), None);
+    assert_eq!(directory(&data.join("elsewhere").join("snapshot-1")), None);
+}
+
+#[test]
+fn failed_publication_releases_scratch_space_and_keeps_the_last_dataset() {
+    let directory = test_directory("tenq-publish-failed");
+    let kept = BTreeSet::from([key(4)]);
+    save(&directory, key(3), &[17], &kept).unwrap();
+    let stale = file(&directory, key(2)).with_extension(PARTIAL);
+    fs::write(&stale, [0]).unwrap();
+    fs::write(directory.join("notes.partial"), [1]).unwrap();
+    let blocked = file(&directory, key(4));
+    fs::create_dir(&blocked).unwrap();
+
+    assert!(save(&directory, key(4), &[23], &kept).is_err());
+    assert!(!stale.exists());
+    assert!(!blocked.with_extension(PARTIAL).exists());
+    assert_eq!(fs::read(directory.join("notes.partial")).unwrap(), [1]);
+    assert_eq!(load(&directory, key(3), 1).unwrap(), [17]);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn restart_loads_a_complete_dataset_and_falls_back_on_a_short_file() {
+    let directory = test_directory("tenq-restart");
+    let key = key(3);
+    let dataset = built(key);
+    save(&directory, key, &dataset, &BTreeSet::from([key])).unwrap();
+    let cache = super::super::load_saved(directory.clone(), key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cache.dataset().unwrap(), dataset);
+    fs::write(file(&directory, key), [0]).unwrap();
+    assert!(
+        super::super::load_saved(directory.clone(), key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(directory).unwrap();
 }

@@ -13,7 +13,7 @@ use tenrai_client_api::{
 use tenrai_primitives::{Address, Hash384, SpendLock};
 
 use tenrai_traidag::{
-    OutPoint, UtxoMap, UtxoRecord, UtxoSource,
+    FinalizedHead, OutPoint, UtxoMap, UtxoRecord, UtxoSource,
     patricia::{Child, WalkError, WalkLimits, maps::UTXO_MAP, visit_leaves},
 };
 use tenrai_traidag_storage::{
@@ -21,7 +21,7 @@ use tenrai_traidag_storage::{
     LockIndexHead, LockIndexUpdate,
 };
 use thiserror::Error;
-use tokio::{sync::broadcast::error::RecvError, time::interval};
+use tokio::{sync::broadcast::error::RecvError, time::sleep};
 
 const MAX_DIFF_NODES: usize = 8_000_000;
 /// The index holds every unspent output, so only the disk bounds it; this only guards the walk.
@@ -60,7 +60,6 @@ pub(crate) async fn run(node: NodeHost, feed: Arc<Feed>) {
     let Some(mut events) = events else {
         return;
     };
-    let mut retry = interval(RETRY);
     loop {
         if !node.pauses_optional_background_work() {
             let worker_node = node.clone();
@@ -78,7 +77,7 @@ pub(crate) async fn run(node: NodeHost, feed: Arc<Feed>) {
                     return;
                 }
             }
-            _ = retry.tick() => {}
+            _ = sleep(RETRY) => {}
         }
     }
 }
@@ -93,31 +92,37 @@ pub(super) fn catch_up(node: &NodeHost, feed: &Feed) -> Result<(), IndexError> {
     let head = chain.finalized_head().map_err(storage)?;
     let store = chain.store();
     // Resume indexing from retained state or rebuild the index at the head.
-    let mut current = match store.lock_index_head()? {
-        Some(current)
-            if consistent(&chain, current)? && current.height >= store.state_history_floor() =>
-        {
-            current
-        }
-        _ => {
+    let mut current = match resume_head(&chain, head) {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            feed.invalidate_address_index();
             require_storage_headroom(node)?;
             store.reset_lock_index()?;
             seed(node, &chain)?
+        }
+        Err(error) => {
+            feed.invalidate_address_index();
+            return Err(error);
         }
     };
     feed.set_address_index_height(current.height);
     while current.height < head.height() {
         let height = current.height.saturating_add(1);
-        let (next, update) = match cut_update(&chain, height) {
+        let before = FinalizedStateLocator::new(current.height, current.cut_id, current.state_root);
+        let (next, update) = match cut_update(&chain, before) {
             Ok(update) => update,
             // The state was retired during the read. The next run starts at the head.
-            Err(_) if current.height < store.state_history_floor() => return Ok(()),
+            Err(_) if current.height < store.state_history_floor() => {
+                feed.invalidate_address_index();
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         require_storage_headroom(node)?;
         match store.apply_lock_index(next, &update) {
             Ok(()) => {}
-            Err(LockIndexError::BalanceUnderflow) => {
+            Err(LockIndexError::BalanceUnderflow | LockIndexError::BalanceOverflow) => {
+                feed.invalidate_address_index();
                 require_storage_headroom(node)?;
                 store.reset_lock_index()?;
                 return Ok(());
@@ -139,15 +144,34 @@ fn require_storage_headroom(node: &NodeHost) -> Result<(), IndexError> {
         .ok_or(IndexError::StoragePressure)
 }
 
-fn consistent(chain: &ChainStore, head: LockIndexHead) -> Result<bool, IndexError> {
-    if head.height == 0 {
-        return Ok(head.cut_id == chain.genesis().finalized_head().cut_id());
+fn resume_head(
+    chain: &ChainStore,
+    head: FinalizedHead,
+) -> Result<Option<LockIndexHead>, IndexError> {
+    let store = chain.store();
+    let Some(index) = store.lock_index_head()? else {
+        return Ok(None);
+    };
+    let floor = store.state_history_floor();
+    if floor == u64::MAX {
+        return Err(storage("state history floor unavailable"));
     }
-    Ok(chain
-        .store()
-        .cut_id_at_height(head.height)
-        .map_err(storage)?
-        == Some(head.cut_id))
+    if index.height < floor || index.height > head.height() {
+        return Ok(None);
+    }
+    let expected = if index.height == head.height() {
+        FinalizedStateLocator::new(head.height(), head.cut_id(), head.state_root())
+    } else {
+        match locator(chain, index.height) {
+            Ok(locator) => locator,
+            Err(IndexError::StateMissing(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(
+        (index.cut_id == expected.cut_id() && index.state_root == expected.state_root())
+            .then_some(index),
+    )
 }
 
 fn locator(chain: &ChainStore, height: u64) -> Result<FinalizedStateLocator, IndexError> {
@@ -202,15 +226,16 @@ pub(crate) fn seed(node: &NodeHost, chain: &ChainStore) -> Result<LockIndexHead,
         })?;
     require_storage_headroom(node)?;
     store.seed_lock_index(head, &chunk, true)?;
+    store.release_index_hold_through(head.height);
     Ok(head)
 }
 
 fn cut_update(
     chain: &ChainStore,
-    height: u64,
+    before: FinalizedStateLocator,
 ) -> Result<(LockIndexHead, LockIndexUpdate), IndexError> {
     let store = chain.store();
-    let before = locator(chain, height.saturating_sub(1))?;
+    let height = before.height().saturating_add(1);
     let after = locator(chain, height)?;
     let before_root = store
         .finalized_state_at(chain.genesis(), chain.rules(), before)
@@ -360,7 +385,7 @@ pub(super) fn changes_at(chain: &ChainStore, height: u64) -> Result<Vec<LockChan
     if height == 0 {
         return genesis_changes(chain);
     }
-    let (_, update) = cut_update(chain, height)?;
+    let (_, update) = cut_update(chain, locator(chain, height - 1)?)?;
     Ok(lock_changes(&update))
 }
 

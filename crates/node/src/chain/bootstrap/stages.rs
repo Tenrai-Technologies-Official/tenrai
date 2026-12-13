@@ -363,8 +363,14 @@ impl ChainStoreSession {
                         RocksSnapshotStateNodeSinkLimits::default(),
                         persistence_mask_key,
                     )?;
+                    tracing::info!("checking the snapshot package and staging its state");
                     let recovery = verify(sink)?.into_parts();
                     let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
+                    let started = std::time::Instant::now();
+                    tracing::info!(
+                        height = recovery.head.height(),
+                        "writing the checked snapshot state into the store"
+                    );
                     let restored =
                         TraiDagStore::restore_verified_snapshot_stream_to_fresh_path_masked(
                             slot_path,
@@ -374,6 +380,13 @@ impl ChainStoreSession {
                             &recovery,
                             persistence_mask_key,
                         );
+                    if restored.is_ok() {
+                        tracing::info!(
+                            height = recovery.head.height(),
+                            seconds = started.elapsed().as_secs(),
+                            "the checked snapshot state is in the store"
+                        );
+                    }
                     let sink_cleanup = recovery.state_nodes.close_and_remove();
                     match (restored, sink_cleanup) {
                         (Ok(store), Ok(())) => {

@@ -330,16 +330,9 @@ pub(in crate::p2p) fn load_bootstrap_responder(
                 })
                 .is_ok()
     });
-    let responder = responder.retaining_packages(|target, manifest| {
-        chain
-            .store()
-            .retention_package_installed(target.height(), manifest)
-            .is_ok_and(|installed| installed)
-            && chain
-                .store()
-                .retention_provider_rejected(target.height(), manifest)
-                .is_ok_and(|rejected| !rejected)
-    });
+    let responder = responder
+        .require_installations(chain.store())
+        .map_err(io_other)?;
     let responder = responder.with_stored_bridges(chain);
     tracing::info!(
         newest = ?responder.retention_package().map(|(target, _)| target.height()),
@@ -348,10 +341,7 @@ pub(in crate::p2p) fn load_bootstrap_responder(
     Ok(Arc::new(responder))
 }
 
-/// Checks the waiting package `path` in full on a thread that yields the processor and the disk
-/// to the node's own work, and releases it for serving only once it is the state of its head.
-/// Space a checkpoint release frees a second: a disk that discards freed blocks at once keeps
-/// serving the node, and the checkpoint of a large store still goes within the hour.
+/// Limit checkpoint removal so discards leave bandwidth for the live store.
 const CHECKPOINT_RELEASE_BYTES_PER_SECOND: u64 = 64 << 20;
 
 /// Lets go of the export checkpoint of `height` on a thread of its own at low priority; `true`
@@ -380,6 +370,7 @@ pub(in crate::p2p) fn release_export_checkpoint(
     })
 }
 
+/// Verify off the swarm loop, then bind the exact package under the publication lock.
 pub(in crate::p2p) fn check_snapshot_package(
     node: &NodeHost,
     package_dir: &std::path::Path,
@@ -424,7 +415,12 @@ pub(in crate::p2p) fn check_snapshot_package(
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             .map_err(io_other)
     })?;
-    if let PackageCheck::Checked { height } = &checked {
+    if let PackageCheck::Checked {
+        height,
+        manifest,
+        continuation,
+    } = &checked
+    {
         // As after an export: the directory stays while its install is recorded.
         let _packages = chain
             .store()
@@ -437,9 +433,21 @@ pub(in crate::p2p) fn check_snapshot_package(
             package_limits,
         )
         .map_err(io_other)?;
-        chain
-            .store()
-            .record_retention_package_install(*height, package.manifest_commitment())
+        let store = chain.store();
+        if package.manifest_commitment() != *manifest
+            || package.continuation().commitment() != *continuation
+            || store
+                .retention_provider_rejected(*height, *manifest)
+                .map_err(io_other)?
+            || store
+                .installed_retention_manifest(*height)
+                .map_err(io_other)?
+                .is_some_and(|installed| installed != *manifest)
+        {
+            return Ok(PackageCheck::Changed);
+        }
+        store
+            .record_retention_package_install(*height, *manifest)
             .map_err(io_other)?;
     }
     Ok(checked)

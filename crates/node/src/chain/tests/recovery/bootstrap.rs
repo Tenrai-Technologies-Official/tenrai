@@ -115,6 +115,19 @@ fn the_development_manifest_bootstraps_a_store() {
 }
 
 #[test]
+fn stopping_the_host_cancels_state_walks_without_a_signal() {
+    let path = directory("stop-walks");
+    let engine = test_engine(&path);
+    let stopped = engine.chain().store().whole_state_walk_stop();
+    let host = crate::NodeHost::new(Arc::new(crate::EngineLock::new(engine)));
+    assert!(!stopped.load(Ordering::Acquire));
+    host.note_stopping();
+    assert!(stopped.load(Ordering::Acquire));
+    drop(host);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn a_masked_store_does_not_replace_a_missing_local_mask_key() {
     let path = directory("missing-local-mask-key");
     let manifest = manifest();
@@ -123,6 +136,8 @@ fn a_masked_store_does_not_replace_a_missing_local_mask_key() {
 
     let key = crate::p2p::persistence_mask::persistence_mask_key_path(&path);
     std::fs::remove_file(&key).unwrap();
+    assert!(ChainStore::inspect_head(&path, &manifest).is_err());
+    assert!(!key.exists());
     let error = match ChainStore::open(&path, &manifest) {
         Ok(_) => panic!("a masked store opened without its local key"),
         Err(error) => error,
@@ -489,6 +504,8 @@ fn a_different_chain_id_cannot_reopen_the_same_directory() {
 
     let mut other = manifest();
     other.chain_id = "ab".repeat(48);
+    assert!(ChainStore::inspect_head(&path, &other).is_err());
+    assert!(ChainStore::inspect_head(&path, &manifest()).is_ok());
     let error = ChainStore::open(&path, &other)
         .err()
         .expect("a foreign chain ID must not reopen");

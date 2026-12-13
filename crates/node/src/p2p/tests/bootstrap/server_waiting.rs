@@ -77,7 +77,7 @@ fn a_package_from_elsewhere_is_served_only_after_its_check() {
     };
     let checked = check(&registry, &fixture, path);
     assert!(
-        matches!(checked, PackageCheck::Checked { height } if height == fixture.checkpoint.head().height()),
+        matches!(checked, PackageCheck::Checked { height, .. } if height == fixture.checkpoint.head().height()),
         "{checked:?}"
     );
 
@@ -87,6 +87,61 @@ fn a_package_from_elsewhere_is_served_only_after_its_check() {
         vec![fixture.checkpoint.head()]
     );
     assert!(served.waiting_packages().is_empty());
+}
+
+#[test]
+fn a_checked_directory_without_an_installation_waits_for_full_verification() {
+    let fixture = fixture("waiting-install");
+    let registry = package_registry("waiting-install");
+    place_in_registry(&registry, &fixture, "checkpoint-1");
+    let path = registry.path.join("checkpoint-1").canonicalize().unwrap();
+    let chain = TraiDagChainStore::open(&fixture.source_path, &manifest()).unwrap();
+    let store = chain.store();
+    let reload = || {
+        load(&registry, &fixture)
+            .require_installations(store)
+            .unwrap()
+    };
+    let PackageCheck::Checked {
+        height, manifest, ..
+    } = check(&registry, &fixture, &path)
+    else {
+        panic!("fixture did not verify");
+    };
+
+    let waiting = reload();
+    assert!(waiting.retention_package().is_none());
+    assert_eq!(waiting.waiting_packages(), std::slice::from_ref(&path));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert!(matches!(
+        check_stopping(&registry, &fixture, &path, &stop),
+        PackageCheck::Later
+    ));
+    assert!(matches!(
+        check(&registry, &fixture, &path),
+        PackageCheck::Checked { .. }
+    ));
+    store
+        .record_retention_package_install(height, manifest)
+        .unwrap();
+    assert_eq!(
+        reload().retention_package(),
+        Some((fixture.checkpoint.head(), manifest))
+    );
+
+    store
+        .record_retention_package_install(height, Hash384([19; 48]))
+        .unwrap();
+    let conflict = reload();
+    assert!(conflict.retention_package().is_none());
+    assert!(conflict.waiting_packages().is_empty());
+    store.reject_retention_provider(height, manifest).unwrap();
+    store
+        .record_retention_package_install(height, manifest)
+        .unwrap();
+    let rejected = reload();
+    assert!(rejected.retention_package().is_none());
+    assert!(rejected.waiting_packages().is_empty());
 }
 
 #[test]

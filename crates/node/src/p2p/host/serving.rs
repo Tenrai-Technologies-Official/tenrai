@@ -543,11 +543,9 @@ impl NodeHost {
         limit: usize,
         round: usize,
     ) -> Result<Vec<Hash384>, HostError> {
-        self.try_read(|engine| {
-            engine
-                .mempool()
-                .lingering_transaction_ids(held_for, limit, round)
-        })
+        let pending = self.try_read(|engine| engine.mempool().lingering_transactions(held_for))?;
+        // Sort after releasing the engine so a cut can install while we pick the batch.
+        Ok(pending.into_ids(limit, round))
     }
 
     /// Checks live work inventory without disk reads on the swarm reactor.

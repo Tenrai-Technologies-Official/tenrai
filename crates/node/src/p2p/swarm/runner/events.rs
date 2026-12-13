@@ -248,6 +248,12 @@ pub(super) fn handle_swarm_event(
                 }
             }
         }
+        SwarmEvent::Behaviour(BehaviourEvent::Ping(event))
+            if event.result.is_ok()
+                && state
+                    .sessions
+                    .get(&event.peer)
+                    .is_none_or(|session| session.connection() != Some(event.connection)) => {}
         SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => match event.result {
             Ok(round_trip) => {
                 note_heard(state, event.peer);

@@ -267,6 +267,11 @@ pub(super) enum Work {
         height: u64,
         yields: Arc<std::sync::atomic::AtomicBool>,
     },
+    AheadCheck {
+        peer: PeerId,
+        probe: u64,
+        cut: Box<CutAnnouncement>,
+    },
 }
 
 pub(super) enum WorkCompletion {
@@ -349,6 +354,11 @@ pub(super) enum WorkCompletion {
     ExportCheckpointReleased {
         height: u64,
         result: std::io::Result<bool>,
+    },
+    AheadCheck {
+        peer: PeerId,
+        probe: u64,
+        result: Result<AheadCut, HostError>,
     },
 }
 
@@ -624,7 +634,7 @@ pub(super) fn start_work<P>(
                     .map_err(|error| error.to_string())
                     .and_then(|chain| {
                         export_snapshot_package(&chain, head, &root, &|| {
-                            node.pauses_optional_background_work()
+                            node.export_short_of_room()
                         })
                         .map_err(|error| error.to_string())
                     }),
@@ -642,6 +652,11 @@ pub(super) fn start_work<P>(
                     result: super::release_export_checkpoint(&node, height, &yields),
                 }
             }
+            Work::AheadCheck { peer, probe, cut } => WorkCompletion::AheadCheck {
+                peer,
+                probe,
+                result: node.check_ahead_cut(&cut),
+            },
         };
         if let WorkCompletion::Response { ready, .. } = &mut completion {
             *ready = Instant::now();

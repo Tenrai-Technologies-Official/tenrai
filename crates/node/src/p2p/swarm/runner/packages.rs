@@ -6,6 +6,7 @@ use super::{RunnerState, WorkQueues};
 use crate::chain::snapshot_bridges::is_bridge_target;
 use crate::p2p::bootstrap_server::{BootstrapPackageResponder, PackageCheck};
 use crate::p2p::host::NodeHost;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +22,9 @@ pub(in crate::p2p::swarm) struct PackageLane {
     retry_after: Option<Instant>,
     export_retry_after: Option<Instant>,
     checking: bool,
-    /// Pending package checks, newest first.
+    /// Pending package checks.
     waiting: Vec<PathBuf>,
-    check_retry_after: Option<Instant>,
+    check_retry_after: BTreeMap<PathBuf, Instant>,
     /// An epoch end that went by while the node caught up or wrote another package.
     passed: Option<FinalizedHead>,
     head_height: u64,
@@ -50,7 +51,7 @@ impl PackageLane {
             export_retry_after: None,
             checking: false,
             waiting: Vec::new(),
-            check_retry_after: None,
+            check_retry_after: BTreeMap::new(),
             passed: None,
             head_height: 0,
             looked_for_written: false,
@@ -64,6 +65,26 @@ impl PackageLane {
     pub(in crate::p2p::swarm) fn bridge_stored(&mut self) {
         if self.root.is_some() {
             self.refresh_due = true;
+        }
+    }
+
+    fn refresh_waiting(&mut self, paths: &[PathBuf]) {
+        self.check_retry_after
+            .retain(|path, _| paths.contains(path));
+        self.waiting = paths.to_vec();
+    }
+
+    fn next_check(&self, now: Instant) -> Option<&PathBuf> {
+        self.waiting.iter().find(|path| {
+            self.check_retry_after
+                .get(*path)
+                .is_none_or(|after| now >= *after)
+        })
+    }
+
+    fn defer_check(&mut self, path: PathBuf, now: Instant) {
+        if self.waiting.contains(&path) {
+            self.check_retry_after.insert(path, now + CHECK_RETRY);
         }
     }
 }
@@ -118,7 +139,7 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     // of room they go first.
     if !lane.exporting
         && !lane.releasing
-        && node.pauses_optional_background_work()
+        && node.export_short_of_room()
         && let Ok(chain) = node.chain_store()
         && chain.store().has_export_checkpoint(end.height())
     {
@@ -130,9 +151,9 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
             Err(error) => warn!(%error, "snapshot package checkpoint could not be removed"),
         }
     }
-    // Retain resumable export data as well.
+    // Reclaim staging space under the same disk pressure.
     if !lane.exporting
-        && node.pauses_optional_background_work()
+        && node.export_short_of_room()
         && let Err(error) = crate::chain::snapshot_packages::remove_staged_package(&root)
     {
         warn!(%error, "a stopped snapshot package export could not be removed");
@@ -143,7 +164,7 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
             .export_retry_after
             .is_some_and(|after| Instant::now() < after)
         || state.advertises_catching_up_at(node, lane.head_height)
-        || node.pauses_optional_background_work()
+        || node.export_short_of_room()
     {
         return;
     }
@@ -195,24 +216,22 @@ const CHECK_RETRY: Duration = Duration::from_secs(300);
 /// Checks one package when the node is caught up and the export lane is idle.
 fn check_waiting(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     let lane = &state.packages;
-    let (Some(root), Some(path)) = (lane.root.clone(), lane.waiting.first().cloned()) else {
+    let (Some(root), Some(path)) = (&lane.root, lane.next_check(Instant::now())) else {
         return;
     };
     if lane.checking
         || lane.exporting
         || lane.releasing
-        || lane
-            .check_retry_after
-            .is_some_and(|after| Instant::now() < after)
         || state.advertises_catching_up_at(node, lane.head_height)
         || node.pauses_optional_background_work()
     {
         return;
     }
+    let (root, path) = (root.clone(), path.clone());
     let lane = &mut state.packages;
-    lane.check_retry_after = None;
+    lane.check_retry_after.remove(&path);
     lane.checking = true;
-    info!(path = %path.display(), "snapshot package from elsewhere: checking it in full before it is served");
+    info!(path = %path.display(), "checking snapshot package before serving it");
     start_work(
         node.clone(),
         Work::CheckSnapshotPackage { root, path },
@@ -284,24 +303,28 @@ pub(in crate::p2p::swarm) fn checked(
     let lane = &mut state.packages;
     lane.checking = false;
     match result {
-        Ok(PackageCheck::Checked { height }) => {
+        Ok(PackageCheck::Checked { height, .. }) => {
             info!(
                 height,
                 path = %path.display(),
-                "snapshot package from elsewhere checked; the next load serves it"
+                "snapshot package verified and recorded"
             );
             lane.waiting.retain(|waiting| *waiting != path);
             lane.refresh_due = true;
         }
+        Ok(PackageCheck::Changed) => {
+            lane.waiting.retain(|waiting| *waiting != path);
+            lane.refresh_due = true;
+        }
         Ok(PackageCheck::Later) => {
-            lane.check_retry_after = Some(Instant::now() + CHECK_RETRY);
+            lane.defer_check(path, Instant::now());
         }
         Ok(PackageCheck::Rejected { reason, set_aside }) => {
             warn!(
                 path = %path.display(),
                 set_aside = %set_aside.display(),
                 %reason,
-                "snapshot package from elsewhere is not the state it names; it was set aside"
+                "snapshot package failed verification and was set aside"
             );
             lane.waiting.retain(|waiting| *waiting != path);
             lane.refresh_due = true;
@@ -309,8 +332,8 @@ pub(in crate::p2p::swarm) fn checked(
             lane.looked_for_written = false;
         }
         Err(error) => {
-            warn!(path = %path.display(), %error, "snapshot package from elsewhere could not be checked; it is tried again");
-            lane.check_retry_after = Some(Instant::now() + CHECK_RETRY);
+            warn!(path = %path.display(), %error, "snapshot package check failed; retrying later");
+            lane.defer_check(path, Instant::now());
         }
     }
 }
@@ -323,10 +346,7 @@ pub(in crate::p2p::swarm) fn exported(
     let lane = &mut state.packages;
     finish_export(lane, height, result.is_ok());
     match result {
-        Ok(Some(path)) => {
-            info!(height, path = %path.display(), "snapshot package written");
-            lane.refresh_due = true;
-        }
+        Ok(Some(path)) => info!(height, path = %path.display(), "snapshot package written"),
         Ok(None) => {}
         Err(error) => warn!(height, %error, "snapshot package not written"),
     }
@@ -335,6 +355,8 @@ pub(in crate::p2p::swarm) fn exported(
 fn finish_export(lane: &mut PackageLane, height: u64, succeeded: bool) {
     lane.exporting = false;
     if succeeded {
+        // A retry can find the directory already published before its binding was recorded.
+        lane.refresh_due = true;
         if lane.passed.is_some_and(|head| head.height() == height) {
             lane.passed = None;
         }
@@ -352,7 +374,10 @@ pub(in crate::p2p::swarm) fn loaded(
     state.packages.refreshing = false;
     match result {
         Ok(responder) => {
-            state.packages.waiting = responder.waiting_packages().to_vec();
+            // A check may have finished while the registry was being read.
+            if !state.packages.refresh_due {
+                state.packages.refresh_waiting(responder.waiting_packages());
+            }
             if responder.metadata_deferred() {
                 state.packages.refresh_due = true;
                 state.packages.retry_after = Some(Instant::now() + Duration::from_secs(30));
@@ -398,6 +423,25 @@ mod tests {
     fn a_lane_with_packages_checks_them_at_its_first_tick() {
         assert!(PackageLane::new(Some(PathBuf::from("packages"))).refresh_due);
         assert!(!PackageLane::new(None).refresh_due);
+    }
+
+    #[test]
+    fn a_deferred_check_does_not_block_other_packages_or_outlive_its_path() {
+        let mut lane = PackageLane::new(Some(PathBuf::from("packages")));
+        let paths = [PathBuf::from("newer"), PathBuf::from("older")];
+        let now = Instant::now();
+        lane.refresh_waiting(&paths);
+        lane.defer_check(paths[0].clone(), now);
+        lane.refresh_waiting(&paths);
+        assert_eq!(lane.next_check(now), Some(&paths[1]));
+        lane.defer_check(paths[1].clone(), now);
+        assert_eq!(lane.next_check(now), None);
+        assert_eq!(lane.next_check(now + CHECK_RETRY), Some(&paths[0]));
+        lane.refresh_waiting(&paths[1..]);
+        lane.defer_check(paths[0].clone(), now);
+        assert_eq!(lane.check_retry_after.len(), 1);
+        lane.refresh_waiting(&[]);
+        assert!(lane.check_retry_after.is_empty());
     }
 
     #[test]
@@ -507,14 +551,76 @@ mod tests {
         let (_, genesis) = crate::chain::engine::tests::manifest().build().unwrap();
         let head = genesis.descriptor().finalized_head();
         let mut lane = PackageLane::new(Some(PathBuf::from("packages")));
+        lane.refresh_due = false;
         lane.passed = Some(head);
         lane.exporting = true;
         finish_export(&mut lane, head.height(), false);
         assert_eq!(lane.passed, Some(head));
         assert!(!lane.exporting);
         assert!(lane.export_retry_after.unwrap() > Instant::now());
+        assert!(!lane.refresh_due);
         finish_export(&mut lane, head.height(), true);
+        assert!(lane.refresh_due);
         assert_eq!(lane.passed, None);
         assert!(lane.export_retry_after.is_none());
+    }
+
+    #[test]
+    fn an_export_short_of_its_room_waits_and_lets_its_checkpoint_go_while_ingress_stays_open() {
+        use super::super::completion_tests::{ENGINE_FIXTURE_LOCK, queues, state, swarm};
+        use crate::chain::engine::{
+            EngineLock,
+            tests::{directory, engine},
+        };
+        use crate::disk_pressure::{
+            DiskPressure, DiskPressureConfig, DiskPressureMode, DiskPressureMonitor,
+        };
+
+        let _lock = ENGINE_FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = directory("package-export-room");
+        let monitor = DiskPressureMonitor::new(
+            &path,
+            DiskPressureConfig::new(
+                DiskPressureMode::Enforce,
+                100,
+                200,
+                300,
+                Duration::from_secs(1),
+            )
+            .unwrap(),
+        );
+        assert_eq!(monitor.observe_probe_result(Ok(220)), DiskPressure::Healthy);
+        let node =
+            NodeHost::with_disk_pressure(Arc::new(EngineLock::new(engine(&path))), monitor.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            let swarm = swarm(&node);
+            let mut state = state(&node, &path, *swarm.local_peer_id());
+            let work = queues();
+            let chain = node.chain_store().unwrap();
+            let head = chain.finalized_head().unwrap();
+            chain
+                .store()
+                .write_export_checkpoint(head.height())
+                .unwrap();
+            state.packages = PackageLane::new(Some(path.join("packages")));
+            state.packages.refresh_due = false;
+            state.packages.head_height = head.height();
+            state.packages.passed = Some(head);
+
+            export_passed(&node, &mut state, &work);
+            assert!(!state.packages.exporting);
+            assert!(!chain.store().has_export_checkpoint(head.height()));
+            assert_eq!(state.packages.passed, Some(head), "the end stays due");
+            assert!(node.require_optional_ingress().is_ok());
+        }
+        drop(runtime);
+        drop(node);
+        let _ = std::fs::remove_dir_all(&path);
     }
 }

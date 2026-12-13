@@ -106,6 +106,8 @@ pub struct TraiDagStore {
     pub(super) package_anchors_read: Arc<AtomicU64>,
     /// Cut checks and installs that wait for or hold the install lock.
     pub(super) cuts_in_store: Arc<AtomicUsize>,
+    /// Location scans in a row that an install overtook before they could write.
+    pub(super) location_scan_collisions: Arc<AtomicUsize>,
     /// Work on a cut whose reads the node waits for, from running it ahead to its install.
     pub(super) cut_reads: Arc<AtomicUsize>,
     /// The turns long walks of a view take to read while a cut reads.
@@ -196,6 +198,39 @@ impl TraiDagStore {
 
     pub fn background_writes(&self) -> BackgroundWrites {
         self.background_writes
+    }
+
+    /// Open an initialized masked database without creating files or repairing genesis records.
+    pub fn open_for_inspection(
+        path: &Path,
+        rules: tenrai_traidag::RuleSchedule,
+        bundle: &tenrai_traidag::GenesisStateBundle,
+        mask_key: [u8; 32],
+    ) -> Result<Self, GenesisStateBootstrapError> {
+        if !schema::validate_existing_layout(path)? {
+            return Err(StoreError::UninitializedDirectory.into());
+        }
+        let identity =
+            StoreIdentity::from_genesis(bundle.descriptor()).map_err(StoreError::from)?;
+        let native_path = super::database_path::existing(path).map_err(StoreError::from)?;
+        let db = DB::open_cf_descriptors_read_only(
+            &schema::read_only_options(),
+            native_path.as_ref(),
+            schema::descriptors(),
+            false,
+        )?;
+        let mask = Self::load_masked_values(&db, mask_key)?;
+        let mut store = Self::from_open_database(
+            Arc::new(db),
+            identity,
+            Some(Arc::new(mask)),
+            BackgroundWrites::Buffered,
+        );
+        store.assert_identity(identity)?;
+        store.private_from = rules.private_transfers_from();
+        store.verify_genesis_state(rules, bundle)?;
+        store.finalized_state(bundle.descriptor(), rules)?;
+        Ok(store)
     }
 
     /// Checks clear mask metadata without loading or creating a local mask key.
@@ -375,6 +410,7 @@ impl TraiDagStore {
             private_from: None,
             package_anchors_read: Arc::default(),
             cuts_in_store: Arc::default(),
+            location_scan_collisions: Arc::default(),
             cut_reads: Arc::default(),
             walk_turns: Arc::default(),
             slow_syncs: Arc::default(),

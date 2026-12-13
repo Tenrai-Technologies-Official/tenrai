@@ -25,7 +25,7 @@ fn pinned_peers_are_deduplicated_and_due_immediately() {
         .insert_pinned(peer_id, node_identity(1), [address.clone(), address])
         .unwrap();
 
-    let due = peers.due_dials(Instant::now());
+    let due = peers.due_dials(Instant::now(), MAX_DIALS_PER_TICK);
     assert_eq!(due.len(), 1);
     assert!(due[0].pinned);
     assert_eq!(due[0].addresses.len(), 1);
@@ -57,7 +57,7 @@ fn explicit_sync_peer_dials_before_seed_and_authenticated_learned_peers() {
         .max()
         .unwrap();
 
-    let due = peers.due_dials(retry_at);
+    let due = peers.due_dials(retry_at, MAX_DIALS_PER_TICK);
     assert_eq!(due.len(), 3);
     assert_eq!(due[0].peer_id, preferred);
     assert_eq!(due[1].peer_id, seed);
@@ -220,7 +220,7 @@ fn authenticated_candidates_back_off_after_disconnect() {
     let now = Instant::now();
     let mut peers = PeerBook::new();
     assert!(peers.observe_authenticated(peer_id, node_identity(1), None, [address(28700)]));
-    assert!(peers.due_dials(now).is_empty());
+    assert!(peers.due_dials(now, MAX_DIALS_PER_TICK).is_empty());
 
     assert!(peers.disconnected_at(peer_id, now));
     let retry_delay = peers.peers[&peer_id]
@@ -230,10 +230,16 @@ fn authenticated_candidates_back_off_after_disconnect() {
     assert!((RETRY_BASE / 2..=RETRY_BASE).contains(&retry_delay));
     assert!(
         peers
-            .due_dials(now + retry_delay - Duration::from_millis(1))
+            .due_dials(
+                now + retry_delay - Duration::from_millis(1),
+                MAX_DIALS_PER_TICK
+            )
             .is_empty()
     );
-    assert_eq!(peers.due_dials(now + retry_delay).len(), 1);
+    assert_eq!(
+        peers.due_dials(now + retry_delay, MAX_DIALS_PER_TICK).len(),
+        1
+    );
 }
 
 #[test]
@@ -263,9 +269,13 @@ fn timed_out_dials_use_the_same_bounded_jitter() {
         .insert_pinned(peer_id, node_identity(1), [address(28700)])
         .unwrap();
     let now = Instant::now();
-    assert_eq!(peers.due_dials(now).len(), 1);
+    assert_eq!(peers.due_dials(now, MAX_DIALS_PER_TICK).len(), 1);
 
-    assert!(peers.due_dials(now + DIAL_ATTEMPT_TIMEOUT).is_empty());
+    assert!(
+        peers
+            .due_dials(now + DIAL_ATTEMPT_TIMEOUT, MAX_DIALS_PER_TICK)
+            .is_empty()
+    );
     let retry_delay = peers.peers[&peer_id]
         .next_dial
         .checked_duration_since(now + DIAL_ATTEMPT_TIMEOUT)
@@ -283,15 +293,26 @@ fn protocol_violations_quarantine_known_peers() {
     assert!(peers.penalize_at(peer_id, now));
     assert!(
         peers
-            .due_dials(now + MISCONDUCT_RETRY_BASE - Duration::from_millis(1))
+            .due_dials(
+                now + MISCONDUCT_RETRY_BASE - Duration::from_millis(1),
+                MAX_DIALS_PER_TICK
+            )
             .is_empty()
     );
-    assert_eq!(peers.due_dials(now + MISCONDUCT_RETRY_BASE).len(), 1);
+    assert_eq!(
+        peers
+            .due_dials(now + MISCONDUCT_RETRY_BASE, MAX_DIALS_PER_TICK)
+            .len(),
+        1
+    );
 
     assert!(peers.penalize_at(peer_id, now + MISCONDUCT_RETRY_BASE));
     assert!(
         peers
-            .due_dials(now + MISCONDUCT_RETRY_BASE * 2 - Duration::from_millis(1))
+            .due_dials(
+                now + MISCONDUCT_RETRY_BASE * 2 - Duration::from_millis(1),
+                MAX_DIALS_PER_TICK
+            )
             .is_empty()
     );
 }
@@ -307,7 +328,7 @@ fn stale_unverified_referrals_are_removed_before_dialing() {
 
     assert!(
         peers
-            .due_dials(now + UNAUTHENTICATED_REFERRAL_TTL)
+            .due_dials(now + UNAUTHENTICATED_REFERRAL_TTL, MAX_DIALS_PER_TICK)
             .is_empty()
     );
     assert!(!peers.peers.contains_key(&referral));
@@ -336,7 +357,7 @@ fn referrals_are_dial_candidates_without_being_marked_connected() {
     let mut peers = PeerBook::new();
 
     assert!(peers.observe_referral(source, referral, node_identity(1), [address(28700)]));
-    let due = peers.due_dials(Instant::now());
+    let due = peers.due_dials(Instant::now(), MAX_DIALS_PER_TICK);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].peer_id, referral);
     assert!(!due[0].pinned);
@@ -428,7 +449,7 @@ fn fresh_history_capabilities_prefer_archive_dial_hints() {
     peers.peers.get_mut(&archive).unwrap().next_dial = now;
     peers.peers.get_mut(&pruned).unwrap().next_dial = now;
 
-    let due = peers.due_dials(now);
+    let due = peers.due_dials(now, MAX_DIALS_PER_TICK);
     assert_eq!(due.first().map(|record| record.peer_id), Some(archive));
 }
 
@@ -442,7 +463,11 @@ fn expired_history_capabilities_are_not_reused() {
     peers.peers.get_mut(&peer).unwrap().history =
         HistoryCapability::new(100, 0, archive_storage(), 0);
 
-    assert!(peers.due_dials(Instant::now()).is_empty());
+    assert!(
+        peers
+            .due_dials(Instant::now(), MAX_DIALS_PER_TICK)
+            .is_empty()
+    );
     assert!(peers.peers[&peer].history.is_none());
 }
 
@@ -529,4 +554,20 @@ fn authenticated_node_identity_cannot_change() {
         peers.peers[&peer_id].record.node_identity,
         Some(node_identity(1))
     );
+}
+
+#[test]
+fn only_free_slots_start_dial_timers() {
+    let mut peers = PeerBook::new();
+    for i in 1..=12 {
+        peers
+            .insert_pinned(peer_id(), node_identity(i), [address(28700 + u16::from(i))])
+            .unwrap();
+    }
+    let now = Instant::now();
+    assert!(peers.due_dials(now, 0).is_empty());
+    assert_eq!(peers.due_dials(now, 3).len(), 3);
+    assert_eq!(peers.due_dials(now, 16).len(), MAX_DIALS_PER_TICK);
+    assert_eq!(peers.due_dials(now, 1).len(), 1);
+    assert!(peers.due_dials(now, 1).is_empty());
 }

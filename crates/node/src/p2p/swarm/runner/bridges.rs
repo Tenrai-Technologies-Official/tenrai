@@ -385,7 +385,7 @@ fn flush(swarm: &mut Swarm<Behaviour>, state: &mut RunnerState) {
         .collect::<Vec<_>>();
     let fanout = state.relay_fanout;
     for (height, commitment) in ranges {
-        for peer in relay_order(state, commitment) {
+        for peer in relay_order(state, commitment, 0) {
             let Some(range) = state.bridges.outgoing.get(&height) else {
                 break;
             };

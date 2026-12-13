@@ -12,6 +12,17 @@ fn request_tracker() -> RequestTracker {
 }
 
 #[test]
+fn partial_announcements_leave_only_unsent_ids_for_retry() {
+    let ids = [1, 2, 3, 4].map(|n| Hash384([n; 48]));
+    let mut sent = [false; 4];
+    mark_sent(&ids, &[ids[0], ids[2]], &mut sent);
+    mark_sent(&ids, &[ids[2], ids[3]], &mut sent);
+    assert_eq!(sent, [true, false, true, true]);
+    mark_sent(&ids, &ids, &mut sent);
+    assert_eq!(sent, [true; 4]);
+}
+
+#[test]
 fn storage_pressure_defers_optional_relay_fetches() {
     let path = directory("relay-storage-pressure");
     let monitor = DiskPressureMonitor::new(

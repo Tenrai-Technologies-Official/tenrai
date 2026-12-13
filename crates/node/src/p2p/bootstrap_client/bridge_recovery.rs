@@ -313,16 +313,16 @@ impl SnapshotBridgeRecoveryCoordinator {
         let candidates = self
             .discover_from_normalized_peers(transport, peers)
             .await?;
-        for request in candidates {
-            if staged == Some(request) {
+        for candidate in candidates {
+            if staged == Some(candidate.request) {
                 continue;
             }
             match self
                 .recover_from_normalized_peers_with_admission(
                     transport,
-                    peers,
+                    &candidate.peers,
                     data_dir.as_ref(),
-                    request,
+                    candidate.request,
                     admission,
                 )
                 .await
@@ -488,7 +488,7 @@ impl SnapshotBridgeRecoveryCoordinator {
         &self,
         transport: &T,
         peers: &[libp2p::PeerId],
-    ) -> Result<Vec<BootstrapSnapshotBridgeRequest>, SnapshotBridgeRecoveryError> {
+    ) -> Result<Vec<OfferedBridge>, SnapshotBridgeRecoveryError> {
         let descriptor = self.genesis;
         let query = BootstrapSnapshotBridgeOffersRequest::new(
             descriptor.chain_id(),

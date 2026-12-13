@@ -2,20 +2,21 @@ use super::{
     block_routes::stored_summary,
     feed::{Feed, now_millis},
     live::{self, saturating_u32},
-    pending::{PendingTracker, finalized_outcomes, removal},
+    pending::{Outcome, PendingTracker, removal},
     snapshot,
 };
 use crate::chain::{
     bootstrap::ChainStore,
     events::NodeEvent,
     follow::RawWorkPayload,
-    transaction_status::{finalized_status, finalized_status_from_store},
+    transaction_status::{TerminalStatuses, finalized_status},
 };
 use crate::p2p::host::NodeHost;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tenrai_client_api::{
     AtomAmount, BlockSummary, CutFinalizedEvent, CutSummary, FinalizedCut, Hash384Hex, MempoolInfo,
-    MinerTag, SocketEvent, SyncStatus, TransactionLifecycle, TransactionSummary, WorkTally,
+    MempoolRemovalReason, MinerTag, SocketEvent, SyncStatus, TransactionLifecycle,
+    TransactionSummary, WorkTally,
 };
 use tenrai_primitives::{Address, Hash384};
 use tenrai_traidag::{FinalizedAnchorDescriptor, miner_tag};
@@ -55,9 +56,7 @@ pub(crate) async fn run(node: NodeHost, feed: Arc<Feed>) {
         tokio::select! {
             event = cuts.recv() => match event {
                 Ok(NodeEvent::CutFinalized(event)) => {
-                    let height = event.cut.height;
-                    on_cut(&node, &chain, &feed, event).await;
-                    settle_pending(&node, &chain, &feed, &mut pending, height).await;
+                    on_cut(&node, &chain, &feed, event, &mut pending).await;
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {
@@ -216,7 +215,13 @@ pub(super) fn anchor_hashes(
 }
 
 /// Stored commit time, so it survives a restart.
-async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: CutFinalizedEvent) {
+async fn on_cut(
+    node: &NodeHost,
+    chain: &ChainStore,
+    feed: &Arc<Feed>,
+    event: CutFinalizedEvent,
+    pending: &mut PendingTracker,
+) {
     let now = now_millis();
     let (store, height) = (chain.clone(), event.cut.height);
     let (committed, hashes) = tokio::task::spawn_blocking(move || {
@@ -249,107 +254,126 @@ async fn on_cut(node: &NodeHost, chain: &ChainStore, feed: &Arc<Feed>, event: Cu
     feed.push_rewards(event.cut.height, event.rewards);
     refresh(node, feed).await;
     feed.publish(SocketEvent::CutFinalized(summary));
-    record_finalized(node, feed, event.cut.height, committed).await;
+    let store = chain.clone();
+    let target = Arc::clone(feed);
+    let tracking = !pending.is_idle();
+    let finalized = tokio::task::spawn_blocking(move || {
+        record_finalized(&store, &target, height, committed, tracking)
+    })
+    .await
+    .unwrap_or_default();
+    if tracking {
+        settle_pending(node, chain, feed, pending, &finalized).await;
+    }
 }
 
 async fn settle_pending(
     node: &NodeHost,
     chain: &ChainStore,
-    feed: &Arc<Feed>,
+    feed: &Feed,
     pending: &mut PendingTracker,
-    height: u64,
+    finalized: &[Outcome],
 ) {
-    if pending.is_idle() {
-        return;
-    }
-    let reader = node.clone();
-    let finalized = tokio::task::spawn_blocking(move || {
-        chain_and_anchor(&reader)
-            .map_or_else(Vec::new, |(chain, _)| finalized_outcomes(&chain, height))
-    })
-    .await
-    .unwrap_or_default();
-    let unresolved = pending.settle(node, feed, &finalized);
+    let unresolved = pending.settle(node, feed, finalized);
     if unresolved.is_empty() {
         return;
     }
     let store = chain.clone();
     let to_lookup = unresolved.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        to_lookup
-            .into_iter()
-            .map(|transaction_id| {
-                finalized_status_from_store(&store, transaction_id).map(|status| {
-                    let outcome = status
-                        .as_ref()
-                        .and_then(removal)
-                        .map(|(reason, height)| (transaction_id, reason, height));
-                    (transaction_id, outcome)
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+        let mut statuses = TerminalStatuses::new(&store);
+        let mut results = Vec::with_capacity(to_lookup.len());
+        let mut retry = Vec::new();
+        for id in to_lookup {
+            match statuses.read(id) {
+                Ok(status) => {
+                    let outcome = status.as_ref().and_then(removal)
+                        .map(|(reason, height)| (id, reason, height));
+                    results.push((id, outcome));
+                }
+                Err(error) => {
+                    if retry.is_empty() {
+                        tracing::warn!(%error, "node API could not read a finalized transaction status");
+                    }
+                    retry.push(id);
+                }
+            }
+        }
+        (results, retry)
     })
     .await;
     match checked {
-        Ok(Ok(outcomes)) => pending.settle_durable(node, feed, outcomes),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "node API could not read a finalized transaction status");
-            pending.retry(unresolved);
+        Ok((outcomes, retry)) => {
+            pending.settle_durable(node, feed, outcomes);
+            pending.retry(retry);
         }
         Err(_) => pending.retry(unresolved),
     }
 }
 
-async fn record_finalized(node: &NodeHost, feed: &Arc<Feed>, height: u64, now: u64) {
-    let node = node.clone();
-    let feed = Arc::clone(feed);
-    let _ = tokio::task::spawn_blocking(move || {
-        let Some((chain, _)) = chain_and_anchor(&node) else {
-            return;
+// Build the recent list and pending notifications from the same storage pages.
+pub(super) fn record_finalized(
+    chain: &ChainStore,
+    feed: &Feed,
+    height: u64,
+    now: u64,
+    tracking: bool,
+) -> Vec<Outcome> {
+    let mut outcomes = Vec::new();
+    match chain
+        .store()
+        .private_funding_at_height(height, chain.rules())
+    {
+        Ok(funding) => {
+            for facts in funding {
+                let id = facts.transaction().body().transaction_id();
+                feed.push_transaction(TransactionSummary {
+                    transaction_id: Hash384Hex::new(id),
+                    lifecycle: TransactionLifecycle::Finalized,
+                    failure: None,
+                    finalized_height: Some(height),
+                    block_id: None,
+                    seen_at_millis: now,
+                });
+                if tracking {
+                    outcomes.push((id, MempoolRemovalReason::Finalized, Some(height)));
+                }
+            }
+        }
+        Err(error) => tracing::warn!(height, %error, "could not read finalized funding"),
+    }
+    let mut after = None;
+    loop {
+        let page = match chain.store().finalized_transaction_locations_at_height(
+            height,
+            after,
+            TRANSACTIONS_PER_CUT,
+        ) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(height, %error, "could not read finalized transactions");
+                return outcomes;
+            }
         };
-        let Ok(funding) = chain
-            .store()
-            .private_funding_at_height(height, chain.rules())
-        else {
-            return;
-        };
-        for facts in funding {
+        for record in page.records() {
+            let status = finalized_status(*record, None);
+            if tracking && let Some((reason, height)) = removal(&status) {
+                outcomes.push((record.transaction_id(), reason, height));
+            }
             feed.push_transaction(TransactionSummary {
-                transaction_id: Hash384Hex::new(facts.transaction().body().transaction_id()),
-                lifecycle: tenrai_client_api::TransactionLifecycle::Finalized,
-                failure: None,
+                transaction_id: status.transaction_id,
+                lifecycle: status.lifecycle,
+                failure: status.failure,
                 finalized_height: Some(height),
-                block_id: None,
+                block_id: Some(Hash384Hex::new(record.location().work_id())),
                 seen_at_millis: now,
             });
         }
-        let mut after = None;
-        loop {
-            let Ok(page) = chain.store().finalized_transaction_locations_at_height(
-                height,
-                after,
-                TRANSACTIONS_PER_CUT,
-            ) else {
-                return;
-            };
-            for record in page.records() {
-                let status = finalized_status(*record, None);
-                feed.push_transaction(TransactionSummary {
-                    transaction_id: status.transaction_id,
-                    lifecycle: status.lifecycle,
-                    failure: status.failure,
-                    finalized_height: Some(height),
-                    block_id: Some(Hash384Hex::new(record.location().work_id())),
-                    seen_at_millis: now,
-                });
-            }
-            match page.next_after() {
-                Some(next) => after = Some(next),
-                None => return,
-            }
+        match page.next_after() {
+            Some(next) => after = Some(next),
+            None => return outcomes,
         }
-    })
-    .await;
+    }
 }
 
 fn on_block(feed: &Feed, raw: &RawWorkPayload) {

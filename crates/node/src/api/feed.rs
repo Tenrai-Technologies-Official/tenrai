@@ -122,6 +122,16 @@ impl Feed {
         self.address_index.send_replace(height);
     }
 
+    pub(crate) fn invalidate_address_index(&self) {
+        self.address_index.send_replace(NO_INDEX);
+        let stale = self
+            .changes
+            .lock()
+            .ok()
+            .map(|mut held| std::mem::take(&mut *held));
+        drop(stale);
+    }
+
     /// Whether the address index reaches `height` within `wait`.
     pub(crate) async fn address_index_reaches(&self, height: u64, wait: Duration) -> bool {
         let mut indexed = self.address_index.subscribe();

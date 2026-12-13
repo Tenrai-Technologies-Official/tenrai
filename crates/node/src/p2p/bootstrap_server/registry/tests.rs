@@ -32,6 +32,33 @@ fn directory(label: &str) -> RegistryDirectory {
 }
 
 #[test]
+fn a_local_storage_failure_does_not_reject_the_package() {
+    use super::{BootstrapPackageCheckError, verification_error};
+    use tenrai_traidag::{DirectBootstrapSinkError::Snapshot, SnapshotPayloadSinkError::Insert};
+    use tenrai_traidag_storage::{
+        BootstrapBundlePackageError::Io,
+        BootstrapBundlePackageSinkVerificationError::{Package, Recovery},
+        BootstrapRecoveryStreamError::Direct,
+        RocksSnapshotStateNodeSinkError,
+    };
+
+    let disk = Package(Io(std::io::Error::other("disk")));
+    assert!(matches!(
+        verification_error(disk),
+        BootstrapPackageCheckError::Io(_)
+    ));
+    let sink = |error| verification_error(Recovery(Direct(Snapshot(Insert(error)))));
+    assert!(matches!(
+        sink(RocksSnapshotStateNodeSinkError::LocalReadFailure),
+        BootstrapPackageCheckError::Sink(_)
+    ));
+    assert!(matches!(
+        sink(RocksSnapshotStateNodeSinkError::DuplicateNode),
+        BootstrapPackageCheckError::Verify(_)
+    ));
+}
+
+#[test]
 fn registry_entries_have_a_stable_order() {
     let root = directory("order");
     fs::create_dir(root.0.join("checkpoint-z")).unwrap();

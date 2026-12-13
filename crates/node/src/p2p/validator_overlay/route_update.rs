@@ -73,8 +73,9 @@ impl RouteUpdate {
         }
         let reach = bytes[start..wants_at].to_vec();
         let mut bits = [0; MEMBER_WORDS];
-        for (word, chunk) in bits.iter_mut().zip(bytes[wants_at..end].chunks_exact(8)) {
-            *word = u64::from_be_bytes(chunk.try_into().map_err(|_| malformed())?);
+        let (encoded, _) = bytes[wants_at..end].as_chunks::<8>();
+        for (word, &chunk) in bits.iter_mut().zip(encoded) {
+            *word = u64::from_be_bytes(chunk);
         }
         let wants = Members::from_words(bits);
         if !wants.without(Members::below(size)).is_empty() {

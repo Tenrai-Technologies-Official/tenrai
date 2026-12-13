@@ -697,5 +697,87 @@ fn a_block_a_full_fetch_queue_gave_up_comes_back_with_the_next_announcement() {
     );
 }
 
+#[test]
+fn a_dispatch_looks_at_a_bounded_part_of_a_long_block_queue_and_still_reaches_all_of_it() {
+    let now = Instant::now();
+    let (busy, free) = (PeerId::random(), PeerId::random());
+    let id = |value: usize| {
+        let mut bytes = [0; 48];
+        bytes[..8].copy_from_slice(&(value as u64).to_be_bytes());
+        Hash384(bytes)
+    };
+    let mut relay = RelayState::new();
+    let deep = MAX_QUEUED_WORK - 2;
+    for value in 0..MAX_QUEUED_WORK {
+        let announcer = if value == deep { free } else { busy };
+        relay.observe_remote(announcer, InventoryId::Work(id(value)), now);
+    }
+
+    let mut asked = 0;
+    let mut dispatches = 0;
+    let fetch = loop {
+        dispatches += 1;
+        let mut this_dispatch = 0;
+        let fetch = relay.next_fetch(now, |peer, _| {
+            this_dispatch += 1;
+            if peer == free {
+                FetchReadiness::Ready
+            } else {
+                FetchReadiness::Deferred
+            }
+        });
+        assert!(
+            this_dispatch <= MAX_WORK_FETCH_SCAN,
+            "one dispatch asked {this_dispatch} times"
+        );
+        asked += this_dispatch;
+        if let Some(fetch) = fetch {
+            break fetch;
+        }
+        assert!(
+            dispatches <= MAX_QUEUED_WORK.div_ceil(MAX_WORK_FETCH_SCAN),
+            "the block deep in the queue was never reached"
+        );
+    };
+    assert_eq!(
+        fetch,
+        RelayFetch::Work {
+            peer: free,
+            ids: vec![id(deep)]
+        }
+    );
+    assert_eq!(asked, deep + 1, "every block before it was looked at once");
+}
+
 #[path = "relay_announced_sync.rs"]
 mod announced_sync;
+
+#[test]
+fn disconnect_keeps_an_alternate_provider_on_backoff() {
+    for object in [work(81), transaction(82)] {
+        let mut relay = RelayState::new();
+        let now = Instant::now();
+        let first = PeerId::random();
+        let second = PeerId::random();
+        relay.observe_remote(first, object, now);
+        relay.observe_remote(second, object, now);
+        let failed = relay.next_fetch(now, |_, _| FetchReadiness::Ready).unwrap();
+        assert!(relay.reserve_fetch(&failed, now));
+        relay.fetch_failed(&failed, now);
+        let retry = relay.next_fetch(now, |_, _| FetchReadiness::Ready).unwrap();
+        assert_ne!(failed.peer(), retry.peer());
+        assert!(relay.reserve_fetch(&retry, now));
+        relay.forget_peer(retry.peer());
+        assert!(
+            relay
+                .next_fetch(now, |_, _| FetchReadiness::Ready)
+                .is_none()
+        );
+        let later = now + Duration::from_secs(6);
+        let recovered = relay
+            .next_fetch(later, |_, _| FetchReadiness::Ready)
+            .unwrap();
+        assert_eq!(recovered.peer(), failed.peer());
+        assert!(relay.reserve_fetch(&recovered, later));
+    }
+}

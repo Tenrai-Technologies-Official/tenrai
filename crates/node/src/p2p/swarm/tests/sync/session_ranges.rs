@@ -17,6 +17,42 @@ fn fresh_nodes_accept_genesis_ranges_from_full_and_pruned_peers_without_archive_
     }
 }
 
+#[test]
+fn every_storage_pair_can_resume_at_the_served_floor() {
+    let test = fixture("session-storage-pairs", 3, false);
+    assert_eq!(
+        test.node.submit_cut(test.cuts[0].clone()).unwrap(),
+        Acceptance::Accepted
+    );
+    let modes = [StorageMode::Archive, StorageMode::Full, StorageMode::Pruned];
+    for mode in modes {
+        let mut session = test.session(3);
+        let remote = session.remote.as_mut().unwrap();
+        remote.storage = StorageCapability {
+            mode,
+            prune_days: (mode != StorageMode::Archive).then_some(1),
+            archive_capable: false,
+        };
+        remote.history_floor = 1;
+        assert!(remote.has_consistent_history_capability());
+        assert!(session.history_gap_at(0));
+        assert!(!session.history_gap_at(1));
+        for local in modes {
+            assert_eq!(session.source_preference_at(0, local).unwrap().0, 1);
+            assert_eq!(session.source_preference_at(1, local).unwrap().0, 0);
+        }
+        assert!(matches!(
+            session.request_sync(&test.node).unwrap(),
+            Some(PeerMessage::GetCuts { from_height: 2, .. })
+        ));
+        session
+            .accept_cuts(&test.node, test.cuts[1..].to_vec())
+            .unwrap();
+        assert_eq!(session.pending.len(), 2);
+    }
+    test.close();
+}
+
 fn poison_engine(node: &NodeHost) {
     let engine = node.shared_engine();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -57,12 +57,6 @@ value() { sed -n "s/^$1=//p" <<< "$genesis"; }
 ! systemctl is-active --quiet tenraid || refuse "tenraid is running; stop it first with systemctl stop tenraid"
 
 install -d -m 0755 "$DEST" "$DEST/bin"
-[ ! -f "$DEST/bin/tenraid" ] || cp -p "$DEST/bin/tenraid" "$DEST/bin/tenraid.previous"
-install -m 0555 "$BIN" "$DEST/bin/tenraid"
-sha256sum "$DEST/bin/tenraid" > "$DEST/tenraid.sha256"
-printf '%s\n' "$genesis" > "$DEST/identity.txt"
-chmod 0444 "$DEST/tenraid.sha256" "$DEST/identity.txt"
-
 id -u "$ACCOUNT" > /dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/tenrai --no-create-home \
   --shell "$(command -v nologin || echo /usr/sbin/nologin)" "$ACCOUNT"
 install -d -m 0755 -o root -g root /var/lib/tenrai
@@ -77,26 +71,25 @@ foreign=$(find "$DATA" ! -user "$ACCOUNT" -print -quit)
 [ -z "$foreign" ] || refuse "$foreign belongs to another user; give $DATA to $ACCOUNT"
 
 settings="$DATA/node.json"
-if [ -n "$NODE_JSON" ]; then
-  [ ! -e "$settings" ] || cmp -s "$NODE_JSON" "$settings" || refuse "$settings exists and differs; move it away first"
-  install -m 0600 -o "$ACCOUNT" -g "$ACCOUNT" "$NODE_JSON" "$settings"
-elif [ ! -e "$settings" ]; then
-  [ "$ROLE" != validator ] || refuse "a validator needs --node-json, its node.json with the key files"
-  threads=${THREADS:-$(nproc)}
-  [ -n "$THREADS" ] || [ "$threads" -le 8 ] || threads=8
-  check settings "$ROLE" "${P2P_ROLE:-standard}" "$threads" > "$DEST/node.json.new"
-  install -m 0600 -o "$ACCOUNT" -g "$ACCOUNT" "$DEST/node.json.new" "$settings"
-  rm -f "$DEST/node.json.new"
-else
+candidate="$settings"
+if [ -e "$settings" ]; then
   [ -z "$P2P_ROLE$THREADS" ] || refuse "$settings exists; change the P2P role or the TenQ threads there"
+  [ -z "$NODE_JSON" ] || cmp -s "$NODE_JSON" "$settings" || refuse "$settings exists and differs; move it away first"
+else
+  candidate=$(mktemp "$DEST/node.json.XXXXXXXX")
+  trap 'rm -f -- "$candidate"' EXIT
+  if [ -n "$NODE_JSON" ]; then
+    cat -- "$NODE_JSON" > "$candidate"
+  else
+    [ "$ROLE" != validator ] || refuse "a validator needs --node-json, its node.json with the key files"
+    threads=${THREADS:-$(nproc)}
+    [ -n "$THREADS" ] || [ "$threads" -le 8 ] || threads=8
+    check settings "$ROLE" "${P2P_ROLE:-standard}" "$threads" > "$candidate"
+  fi
 fi
 
 if [ "$ROLE" = validator ]; then
-  keys=$(python3 -I -c 'import json, sys
-v = json.load(open(sys.argv[1], encoding="utf-8")).get("validator") or {}
-h = v.get("heartbeat") or {}
-print("\n".join(p for p in (v.get("consensus_key_file"), v.get("password_file"), h.get("fee_key_file"),
-                            h.get("fee_key_password_file")) if p))' "$settings")
+  keys=$(check key-files "$candidate")
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     case $file in "$KEYS"/* | "$DATA"/*) ;; *) refuse "$file lies outside $KEYS and $DATA" ;; esac
@@ -106,9 +99,18 @@ print("\n".join(p for p in (v.get("consensus_key_file"), v.get("password_file"),
     chmod 0600 "$file"
   done <<< "$keys"
 fi
-key=$(check config "$settings" "$ROLE" "$DATA" "$REPO/config/mainnet.traidag.json" "$(id -u "$ACCOUNT")") \
+key=$(check config "$candidate" "$ROLE" "$DATA" "$REPO/config/mainnet.traidag.json" "$(id -u "$ACCOUNT")") \
   || refuse "$settings does not fit a $ROLE node"
 [ "$PREPARE" = no ] || [ -n "$key" ] || refuse "--prepare-genesis-signer is only for a validator of the mainnet genesis"
+
+if [ "$candidate" != "$settings" ]; then
+  install -m 0600 -o "$ACCOUNT" -g "$ACCOUNT" "$candidate" "$settings"
+fi
+[ ! -f "$DEST/bin/tenraid" ] || cp -p "$DEST/bin/tenraid" "$DEST/bin/tenraid.previous"
+install -m 0555 "$BIN" "$DEST/bin/tenraid"
+sha256sum "$DEST/bin/tenraid" > "$DEST/tenraid.sha256"
+printf '%s\n' "$genesis" > "$DEST/identity.txt"
+chmod 0444 "$DEST/tenraid.sha256" "$DEST/identity.txt"
 
 install -m 0644 "$HERE/tenraid.service" /etc/systemd/system/tenraid.service
 systemctl daemon-reload

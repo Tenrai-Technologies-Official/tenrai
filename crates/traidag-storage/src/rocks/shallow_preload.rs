@@ -124,8 +124,13 @@ impl TraiDagStore {
             ask: newest,
             known: Mutex::new(None),
         };
-        let mut complete = true;
         for (map, (config, root)) in roots.iter().enumerate() {
+            if stop.load(Ordering::Acquire) || self.walks_stopped() {
+                return counts.ended(false);
+            }
+            if *root == config.empty_root() {
+                continue;
+            }
             let walk = Walk {
                 config: *config,
                 map,
@@ -143,18 +148,27 @@ impl TraiDagStore {
                     None => return counts.ended(false),
                 }
             }
+            if level.is_empty() {
+                continue;
+            }
             let queue = Mutex::new(level);
             let ended = AtomicBool::new(false);
             std::thread::scope(|scope| {
-                for _ in 0..READERS {
-                    scope.spawn(|| {
+                for worker in 0..READERS {
+                    let started = std::thread::Builder::new().spawn_scoped(scope, || {
                         tenrai_traidag::read_purpose::set_thread_read_purpose(
                             tenrai_traidag::read_purpose::ReadPurpose::Preload,
                         );
                         // The disk serves the node's own reads first; what this reads is kept.
                         tenrai_platform::step_back_this_thread();
                         tenrai_platform::yield_disk_this_thread();
-                        while let Some((place, _)) = next_subtree(&queue) {
+                        while !ended.load(Ordering::Acquire)
+                            && let Some((place, _)) = next_subtree(&queue)
+                        {
+                            if stop.load(Ordering::Acquire) || self.walks_stopped() {
+                                ended.store(true, Ordering::Release);
+                                return;
+                            }
                             let subtree = match walk
                                 .newest_root()
                                 .and_then(|root| self.newest_place(&walk, root, place))
@@ -172,14 +186,19 @@ impl TraiDagStore {
                             }
                         }
                     });
+                    if started.is_err() {
+                        if worker == 0 {
+                            ended.store(true, Ordering::Release);
+                        }
+                        break;
+                    }
                 }
             });
             if ended.load(Ordering::Acquire) {
-                complete = false;
-                break;
+                return counts.ended(false);
             }
         }
-        counts.ended(complete)
+        counts.ended(true)
     }
 
     /// Depth first through one subtree, a batch of a level at a time; `false` once it has to end.
@@ -259,7 +278,7 @@ impl TraiDagStore {
                 rest.len()
             };
             walk.pace.take(wanted, walk.stop);
-            if walk.stop.load(Ordering::Acquire) {
+            if walk.stop.load(Ordering::Acquire) || self.walks_stopped() {
                 return None;
             }
             let turn = self.walk_turn();
@@ -285,8 +304,14 @@ impl TraiDagStore {
         root: Hash384,
         (path, depth): WalkPlace,
     ) -> Option<Option<(WalkPlace, Hash384)>> {
+        if root == walk.config.empty_root() {
+            return Some(None);
+        }
         let mut at: (WalkPlace, Hash384) = (([0; KEY_BYTES], 0), root);
         while at.0.1 < depth {
+            if walk.stop.load(Ordering::Acquire) || self.walks_stopped() {
+                return None;
+            }
             let node = self
                 .state_nodes()
                 .read_nodes(&[at.1])

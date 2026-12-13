@@ -4150,7 +4150,9 @@ name = "tenrai-metrics"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hyper-util",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
 ]

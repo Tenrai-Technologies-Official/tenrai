@@ -22,45 +22,47 @@ impl PeerExchangeBudget {
     }
 }
 
-/// Continuous refill, so a spent burst slows a peer instead of blocking it.
 pub(super) struct RequestBudget {
     pub(super) limit: u32,
-    pub(super) available: u32,
-    pub(super) refilled_at: Instant,
+    // One request costs a full window in nanoseconds.
+    credit: u128,
+    refilled_at: Instant,
 }
 
 impl RequestBudget {
     pub(super) fn with_limit(limit: u32) -> Self {
         Self {
             limit,
-            available: limit,
+            credit: u128::from(limit) * REMOTE_REQUEST_WINDOW.as_nanos(),
             refilled_at: Instant::now(),
         }
     }
 
     pub(super) fn take(&mut self) -> io::Result<()> {
-        let now = Instant::now();
-        self.available = self.available_at(now);
+        self.take_at(Instant::now())
+    }
+
+    fn take_at(&mut self, now: Instant) -> io::Result<()> {
+        let now = now.max(self.refilled_at);
+        let credit = self.credit_at(now);
+        self.credit = credit
+            .checked_sub(REMOTE_REQUEST_WINDOW.as_nanos())
+            .ok_or_else(|| invalid_data("peer exceeded request budget"))?;
         self.refilled_at = now;
-        if self.available == 0 {
-            return Err(invalid_data("peer exceeded request budget"));
-        }
-        self.available -= 1;
         Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn used(&self) -> u32 {
-        self.limit - self.available_at(Instant::now())
+        self.limit - (self.credit_at(Instant::now()) / REMOTE_REQUEST_WINDOW.as_nanos()) as u32
     }
 
-    pub(super) fn available_at(&self, now: Instant) -> u32 {
-        let elapsed = now.saturating_duration_since(self.refilled_at);
-        let gained = u128::from(self.limit).saturating_mul(elapsed.as_nanos())
-            / REMOTE_REQUEST_WINDOW.as_nanos();
-        self.available
-            .saturating_add(u32::try_from(gained).unwrap_or(u32::MAX))
-            .min(self.limit)
+    fn credit_at(&self, now: Instant) -> u128 {
+        let elapsed = now
+            .saturating_duration_since(self.refilled_at)
+            .min(REMOTE_REQUEST_WINDOW);
+        let limit = u128::from(self.limit);
+        (self.credit + limit * elapsed.as_nanos()).min(limit * REMOTE_REQUEST_WINDOW.as_nanos())
     }
 }
 
@@ -221,5 +223,33 @@ impl RelayBudget {
         }
         self.inventory_ids = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_does_not_consume_extra_requests() {
+        let mut budget = RequestBudget::with_limit(8_096);
+        let mut now = budget.refilled_at;
+        for i in 0..30_000 {
+            now += Duration::from_millis(if i % 2 == 0 { 6 } else { 14 });
+            budget.take_at(now).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_idle_peer_cannot_save_more_than_one_burst() {
+        let mut budget = RequestBudget::with_limit(3);
+        let now = budget.refilled_at + REMOTE_REQUEST_WINDOW * 5;
+        for _ in 0..3 {
+            budget.take_at(now).unwrap();
+        }
+        let next = now + REMOTE_REQUEST_WINDOW / 3;
+        assert!(budget.take_at(next - Duration::from_nanos(1)).is_err());
+        budget.take_at(next).unwrap();
+        assert!(budget.take_at(next).is_err());
     }
 }
