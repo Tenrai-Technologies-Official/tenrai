@@ -16,7 +16,7 @@ pub(crate) fn votes(signers: u32) -> SnapshotBridgeCertificate {
     let body = SnapshotBridgeBody::new(head(1, 0), head(2, 511), 0, Hash384([3; 48]));
     let signatures = (0..signers)
         .map(|index| {
-            let seed = MlDsa65KeygenSeed::from_bytes([index as u8 + 1; 32]);
+            let seed = MlDsa65KeygenSeed::from_bytes([(index as u8).wrapping_add(1); 32]);
             SnapshotBridgeSignature::sign(
                 body,
                 index,
@@ -90,6 +90,21 @@ fn a_bridge_answer_out_of_bounds_is_refused() {
             "a full answer fits one frame"
         );
     }
+}
+
+#[test]
+fn bridge_vote_frames_follow_the_scheduled_signer_limit() {
+    let mut limits = test_wire_limits();
+    let bytes = PeerMessage::SnapshotBridgeVotes(Box::new(votes(256))).encode();
+    assert_eq!(bytes.len(), 5 + MAX_SNAPSHOT_BRIDGE_VOTE_BYTES);
+    limits.max_availability_signers = 255;
+    assert!(PeerMessage::decode(&bytes, limits).is_err());
+    limits.max_availability_signers = 256;
+    assert!(PeerMessage::decode(&bytes, limits).is_ok());
+    assert_eq!(
+        PeerMessage::frame_limit(22, PeerLane::Relay, true, limits),
+        Some(bytes.len())
+    );
 }
 
 #[test]

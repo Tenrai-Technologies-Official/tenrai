@@ -134,7 +134,7 @@ impl PeerMessage {
                 let positions = limits.max_work_transactions().min(usize::from(u16::MAX));
                 TAG + COUNT + MAX_LIVE_WORK_IDS * (HASH + COUNT + positions * COUNT)
             }
-            (PeerLane::Relay, true, 22) => TAG + size_of::<u32>() + MAX_SNAPSHOT_BRIDGE_VOTE_BYTES,
+            (PeerLane::Relay, true, 22) => TAG + size_of::<u32>() + limits.max_bridge_vote_bytes(),
             (PeerLane::Relay, true, 23) => TAG + FINALIZED_HEAD_RECORD_BYTES,
             (PeerLane::Relay, true, 25) => private_ids(MAX_PRIVATE_INVENTORY_IDS),
             (_, true, 26) => private_ids(MAX_PRIVATE_FETCH_IDS),
@@ -408,7 +408,7 @@ impl PeerMessage {
             })?),
             22 => {
                 let length = reader.u32()? as usize;
-                if length > MAX_SNAPSHOT_BRIDGE_VOTE_BYTES {
+                if length > limits.max_bridge_vote_bytes() {
                     return Err(DecodeError::InvalidField("snapshot bridge votes length"));
                 }
                 let votes = SnapshotBridgeCertificate::decode(

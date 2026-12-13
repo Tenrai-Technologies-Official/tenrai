@@ -105,6 +105,13 @@ pub(crate) struct WireLimits {
 }
 
 impl WireLimits {
+    fn max_bridge_vote_bytes(self) -> usize {
+        (SNAPSHOT_BRIDGE_BODY_BYTES
+            + 4
+            + self.max_availability_signers as usize * SNAPSHOT_BRIDGE_CERTIFICATE_SIGNATURE_BYTES)
+            .min(MAX_SNAPSHOT_BRIDGE_VOTE_BYTES)
+    }
+
     #[cfg(test)]
     pub(crate) const fn work_body(self) -> WorkBodyLimits {
         self.work_body

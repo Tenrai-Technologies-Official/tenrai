@@ -262,6 +262,8 @@ async fn the_largest_sync_messages_pass_whole() {
 
 #[tokio::test]
 async fn the_largest_relay_messages_pass_whole() {
+    let (rules, _) = crate::chain::engine::tests::manifest().build().unwrap();
+    let signers = rules.widest_committee_limits().max_active_validators;
     for message in [
         PeerMessage::CutInventory(ids(MAX_CUT_INVENTORY_IDS)),
         PeerMessage::WorkInventory(ids(MAX_WORK_INVENTORY_IDS)),
@@ -285,12 +287,11 @@ async fn the_largest_relay_messages_pass_whole() {
     tight(
         request_passes(
             PeerLane::Relay,
-            PeerMessage::SnapshotBridgeVotes(Box::new(votes(128))),
+            PeerMessage::SnapshotBridgeVotes(Box::new(votes(signers))),
         )
         .await,
     );
 
-    let (rules, _) = crate::chain::engine::tests::manifest().build().unwrap();
     let execution = rules.widest().execution_rules();
     let positions = usize::try_from(execution.work_body().max_transactions)
         .unwrap()
