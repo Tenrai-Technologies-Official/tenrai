@@ -22,7 +22,8 @@ impl TraiDagStore {
             ..StateReleasePlan::default()
         };
         let taken_back = started.elapsed();
-        let floor = self.reserve_state_floor(predecessor.height());
+        let reserved = self.reserve_state_floor(predecessor.height())?;
+        let floor = reserved.map(|(floor, _)| floor);
         // Anchor-map changes and state release read the same pair of states.
         let (changes, released) = side_by_side(
             || match prechecked_changes {
@@ -53,7 +54,7 @@ impl TraiDagStore {
         if let Some(kept_from) = floor.or_else(|| self.anchor_change_floor(predecessor.height())) {
             (plan.expired_changes, plan.change_cursor) = self.expired_anchor_changes(kept_from)?;
         }
-        let (Some(floor), Some(released)) = (floor, released) else {
+        let (Some((floor, past_empty)), Some(released)) = (reserved, released) else {
             return Ok(plan);
         };
         match released {
@@ -69,7 +70,7 @@ impl TraiDagStore {
         }
         let released = started.elapsed();
         let stored_cursor = self.release_cursor()?;
-        let cursor = self.release_cursor_past_empty(stored_cursor, floor)?;
+        let cursor = stored_cursor.max(past_empty);
         // A job between installs expires old releases with this install's context (`deferred`);
         // a measurement may also stop expiry to see what it costs the cuts.
         let deferred = self.state_history.deferred.leaves_expiry(cursor, floor);
@@ -232,14 +233,24 @@ impl TraiDagStore {
 
     /// Raises the floor to what nothing below needs any more, before any node below it is
     /// deleted, so a pin taken meanwhile can never land on a state that is being thinned.
-    fn reserve_state_floor(&self, predecessor_height: u64) -> Option<u64> {
-        let mut bounds = self.state_history.lock().ok()?;
-        if !bounds.recent {
-            return None;
+    /// Where releases wait above the cursor, it rises at most `FLOOR_STEP` heights an install.
+    /// Returns the floor and the cursor past the empty heights, at most one past the floor.
+    fn reserve_state_floor(
+        &self,
+        predecessor_height: u64,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        if !self.state_history.keeps_recent() {
+            return Ok(None);
         }
+        let cursor = self.release_cursor_past_empty(self.release_cursor()?, predecessor_height)?;
+        let Ok(mut bounds) = self.state_history.lock() else {
+            return Ok(None);
+        };
         let target = history_target(&bounds, predecessor_height);
-        bounds.floor = bounds.floor.max(target);
-        Some(bounds.floor)
+        let step = bounds.floor.max(cursor.saturating_sub(1)) + FLOOR_STEP;
+        bounds.floor = bounds.floor.max(target.min(step));
+        let past_empty = cursor.min(bounds.floor.saturating_add(1));
+        Ok(Some((bounds.floor, past_empty)))
     }
 
     fn without_genesis(
@@ -273,12 +284,12 @@ impl TraiDagStore {
     }
 
     /// `cursor` moved past heights that hold no release and no take-back record, at most to one
-    /// past `floor`. A store that began from a snapshot holds none below it, so its cursor starts
+    /// past `last`. A store that began from a snapshot holds none below it, so its cursor starts
     /// there instead of counting every height from genesis as due. Only looked for once more
     /// heights are due than the job between installs keeps up with.
-    fn release_cursor_past_empty(&self, cursor: u64, floor: u64) -> Result<u64, StoreError> {
-        let end = floor.saturating_add(1);
-        if end.saturating_sub(cursor) <= super::deferred::MAX_DUE_HEIGHTS {
+    fn release_cursor_past_empty(&self, cursor: u64, last: u64) -> Result<u64, StoreError> {
+        let end = last.saturating_add(1);
+        if end.saturating_sub(cursor) <= self.state_history.deferred.max_due() {
             return Ok(cursor);
         }
         let column = self.cf(schema::CF_STATE_RELEASE)?;

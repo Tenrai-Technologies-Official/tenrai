@@ -40,6 +40,8 @@ mod windows_disk_space;
 mod windows_memory;
 #[cfg(windows)]
 mod windows_private_file;
+#[cfg(not(target_arch = "wasm32"))]
+mod writeback;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use crash_log::record_crashes;
@@ -61,6 +63,8 @@ pub use thread_priority::{
 pub use thread_time::thread_cpu_time;
 pub use unbuffered_io::unbuffered_writes_in;
 pub use window::{hold_window, owns_console_window};
+#[cfg(not(target_arch = "wasm32"))]
+pub use writeback::{start_writeback, wait_writeback};
 
 /// Replaces a same-directory regular file without exposing a partial destination.
 pub fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<()> {

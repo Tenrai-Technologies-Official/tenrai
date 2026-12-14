@@ -147,3 +147,36 @@ async fn restart_loads_a_complete_dataset_and_falls_back_on_a_short_file() {
     );
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn a_save_waits_its_share_after_every_write_and_never_makes_up_for_a_stall() {
+    let rate = 32 << 20;
+    let share = Duration::from_millis(125);
+    let start = Instant::now();
+    assert_eq!(next_turn(start, start, 4 << 20, rate), start + share);
+    let stalled = start + Duration::from_secs(2);
+    assert_eq!(
+        next_turn(start, stalled, 4 << 20, rate),
+        stalled + share,
+        "after a stall the next write still waits its whole share, from the end of the stall"
+    );
+    let early = start + Duration::from_millis(10);
+    assert_eq!(next_turn(stalled, early, 4 << 20, rate), stalled + share);
+}
+
+#[test]
+fn a_paced_write_takes_its_time_and_writes_every_byte() {
+    let directory = test_directory("tenq-saved-paced");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("paced");
+    let bytes: Vec<u8> = (0..6 << 20).map(|index: u32| index as u8).collect();
+    let started = Instant::now();
+    let mut writer = PacedWriter::new(File::create_new(&path).unwrap(), 24 << 20);
+    for part in bytes.chunks(1 << 20) {
+        writer.write(part).unwrap();
+    }
+    writer.finish().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let _ = fs::remove_dir_all(directory);
+}

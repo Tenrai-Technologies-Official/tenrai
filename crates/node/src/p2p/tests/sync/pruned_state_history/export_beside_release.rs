@@ -3,11 +3,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tenrai_primitives::params::consensus::REGISTRATION_WINDOW_HEIGHTS;
 
-/// Past the package's height by more than the registration window, so its state is released.
+/// Past the package's height by more than the registration window, so its state would be released
+/// without the export's hold.
 const GROWN_PAST: u64 = SNAPSHOT_AT + 100;
 
 #[test]
-fn a_package_whose_state_is_released_while_it_walks_restores() {
+fn a_package_keeps_its_state_while_the_node_goes_on_and_lets_it_go_once_written() {
     let _guard = exclusive();
     let fixture = funded_manifest();
     let path = directory("export-beside-release");
@@ -24,21 +25,21 @@ fn a_package_whose_state_is_released_while_it_walks_restores() {
     grow_loaded(&mut node, &fixture.owner, &mut coins, SNAPSHOT_AT);
     let exported = node.chain().finalized_head().unwrap();
 
-    let (viewed, view_taken) = mpsc::channel();
+    let (held, hold_taken) = mpsc::channel();
     let (resume, resumed) = mpsc::channel::<()>();
     node.chain()
         .store()
         .pause_package_after_view_for_test(Box::new(move || {
-            viewed.send(()).unwrap();
+            held.send(()).unwrap();
             resumed.recv().unwrap();
         }));
     let export = std::thread::spawn({
         let (chain, packages) = (node.chain().clone(), packages.clone());
         move || export_snapshot_package(&chain, exported, &packages, &|| false)
     });
-    view_taken.recv().unwrap();
+    hold_taken.recv().unwrap();
 
-    // Export from a pinned view while the live node retires history.
+    // The live node goes on past the package while the export's hold keeps what it reads.
     grow_loaded(&mut node, &fixture.owner, &mut coins, GROWN_PAST);
     let store = node.chain().store();
     assert!(
@@ -46,22 +47,22 @@ fn a_package_whose_state_is_released_while_it_walks_restores() {
             .settle_state_expiry_for_measurement(Duration::from_secs(60))
             .unwrap()
     );
-    let floor = store.state_history_floor();
-    assert!(
-        floor > exported.height(),
-        "the state floor {floor} passed the package's state at {}",
-        exported.height()
-    );
-    assert!(
-        store.pin_state_history(exported.height()).is_err(),
-        "the store let go of the package's state"
+    drop(
+        store
+            .pin_state_history(exported.height())
+            .expect("the hold keeps the package's state whole"),
     );
     resume.send(()).unwrap();
     let written = export
         .join()
         .unwrap()
-        .expect("the package is written from its view")
+        .expect("the package is written beside the node")
         .expect("no package of this height was there");
+    assert_eq!(
+        node.chain().store().package_export_hold().unwrap(),
+        None,
+        "the hold goes with the package written whole"
+    );
 
     let package = BootstrapBundlePackage::open(
         &written,
@@ -75,6 +76,22 @@ fn a_package_whose_state_is_released_while_it_walks_restores() {
     let recovery = package
         .verify(checkpoint, &[], snapshot_semantic_limits().unwrap())
         .expect("the package passes the checks a starting node makes");
+
+    // Without the hold the store lets go of the package's state at its own pace.
+    grow_loaded(&mut node, &fixture.owner, &mut coins, GROWN_PAST + 60);
+    let store = node.chain().store();
+    assert!(
+        store
+            .settle_state_expiry_for_measurement(Duration::from_secs(60))
+            .unwrap()
+    );
+    let floor = store.state_history_floor();
+    assert!(
+        floor > exported.height(),
+        "the state floor {floor} passed the package's state at {}",
+        exported.height()
+    );
+
     let (rules, genesis) = fixture.manifest.build().unwrap();
     let copy =
         ChainStore::restore_from_verified_snapshot(&restored, rules, genesis, storage, recovery)

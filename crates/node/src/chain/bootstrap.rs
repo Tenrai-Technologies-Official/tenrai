@@ -47,6 +47,7 @@ use stages::*;
 
 pub const CHAIN_DATABASE_DIRECTORY: &str = "traidag.rocks";
 /// Where a node keeps its snapshot packages unless told otherwise.
+pub(super) const IMPORTED_PACKAGE: &str = "verified-bootstrap";
 pub(crate) const SNAPSHOT_PACKAGE_DIRECTORY: &str = "snapshots";
 
 #[derive(Clone)]

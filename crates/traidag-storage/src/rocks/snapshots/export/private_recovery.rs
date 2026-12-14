@@ -12,9 +12,10 @@ impl TraiDagStore {
         private: Option<&Tsp2CommittedValues>,
         expected_spends: usize,
         locator: FinalizedStateLocator,
-        view: Option<&ReadView<'_>>,
+        reader: &StateNodeScanReader<'_>,
         push: &mut dyn FnMut(SnapshotFrame) -> Result<(), SnapshotExportError>,
     ) -> Result<(), SnapshotExportError> {
+        let view = reader.view;
         let Some(private) = private else {
             return Ok(());
         };
@@ -61,7 +62,6 @@ impl TraiDagStore {
         if let Some(view) = view {
             view.apply(&mut reads);
         }
-        let reader = StateNodeScanReader { store: self, view };
         let mut count = 0usize;
         for entry in self.db.iterator_cf_opt(&column, reads, IteratorMode::Start) {
             let (key, value) = entry.map_err(super::super::StoreError::from)?;
@@ -83,7 +83,7 @@ impl TraiDagStore {
             let nullifier = Tsp2NoteNullifier::from_hash384(Hash384(raw))
                 .map_err(|_| SnapshotExportError::PrivateRecovery)?;
             if !private
-                .contains_nullifier(&reader, nullifier)
+                .contains_nullifier(reader, nullifier)
                 .map_err(|_| SnapshotExportError::PrivateRecovery)?
             {
                 return Err(SnapshotExportError::PrivateRecovery);

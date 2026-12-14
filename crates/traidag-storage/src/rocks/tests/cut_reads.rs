@@ -98,3 +98,89 @@ fn only_a_slow_durable_write_makes_the_walks_of_a_store_step_back() {
     drop(store);
     remove_test_directory(path);
 }
+
+#[test]
+fn walks_share_one_read_rate_and_a_wait_earns_no_burst() {
+    let pace = WalkPace::new(1_000, 250);
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(pace.start_at(1, false, t0), t0);
+    assert_eq!(
+        pace.start_at(1, false, t0),
+        t0 + ms(1),
+        "the next reader waits its slot"
+    );
+    assert_eq!(pace.start_at(10, false, t0), t0 + ms(2));
+    assert_eq!(
+        pace.start_at(1, false, t0),
+        t0 + ms(12),
+        "a batch takes a slot per node"
+    );
+    let idle = t0 + ms(500);
+    assert_eq!(
+        pace.start_at(1, false, idle),
+        idle,
+        "time without reads is not saved up"
+    );
+    assert_eq!(pace.start_at(1, false, idle), idle + ms(1));
+    assert_eq!(pace.start_at(1, true, idle), idle + ms(2));
+    assert_eq!(
+        pace.start_at(1, false, idle),
+        idle + ms(6),
+        "after a slow durable write a read takes the slot of the lower rate"
+    );
+}
+
+#[test]
+fn reads_charged_and_not_made_go_back_but_never_more_than_their_charge() {
+    let pace = WalkPace::new(1_024, 256);
+    let t0 = Instant::now();
+    let us = Duration::from_micros;
+    assert_eq!(pace.start_at(512, false, t0), t0);
+    pace.give_back(496);
+    assert_eq!(
+        pace.start_at(1, false, t0),
+        t0 + us(15_625),
+        "only the reads made stay charged"
+    );
+    pace.give_back(1);
+    assert_eq!(pace.start_at(16, true, t0), t0 + us(15_625));
+    pace.give_back(16);
+    assert_eq!(
+        pace.start_at(1, false, t0),
+        t0 + us(62_500),
+        "reads charged at the lower rate go back at the higher one"
+    );
+}
+
+#[test]
+fn an_export_checkpoint_reads_at_the_rate_of_its_store() {
+    let path = test_directory("cut-reads-shared-pace");
+    let live = TraiDagStore::open(&path, identity()).unwrap();
+    live.write_export_checkpoint(5).unwrap();
+    let checkpoint = live.open_export_checkpoint(5).unwrap();
+    assert!(Arc::ptr_eq(&live.walk_pace, &checkpoint.walk_pace));
+    drop(checkpoint);
+    live.remove_export_checkpoints_except(None).unwrap();
+    drop(live);
+    remove_test_directory(path);
+}
+
+#[test]
+fn walk_turns_keep_to_the_rate() {
+    let path = test_directory("cut-reads-rate");
+    let store = TraiDagStore::open(&path, identity()).unwrap();
+    let reads = WALK_READS_PER_SECOND / 20;
+    let started = Instant::now();
+    for _ in 0..reads {
+        drop(store.walk_turn());
+    }
+    drop(store.walk_turn_for(usize::try_from(reads).unwrap()));
+    drop(store.walk_turn());
+    assert!(
+        started.elapsed() >= Duration::from_millis(99),
+        "two twentieths of the rate take a tenth of a second at least"
+    );
+    drop(store);
+    remove_test_directory(path);
+}

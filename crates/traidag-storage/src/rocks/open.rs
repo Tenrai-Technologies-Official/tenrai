@@ -114,14 +114,13 @@ pub struct TraiDagStore {
     pub(super) walk_turns: Arc<super::cut_reads::WalkTurns>,
     /// Last slow write shared with background readers.
     pub(super) slow_syncs: Arc<super::cut_reads::SlowSyncs>,
+    pub(super) walk_pace: Arc<super::cut_reads::WalkPace>,
     /// Whether the node keeps the address index; reads of it are refused while it does not.
     pub(super) address_index: Arc<AtomicBool>,
     /// The last installed cuts, held for the address index.
     pub(super) index_hold: Arc<index_hold::IndexHold>,
     /// Set once the node stops, so a walk of a whole state ends instead of holding the stop up.
     pub(super) stopping: Arc<AtomicBool>,
-    /// Set on an export checkpoint whose package the node gives up; its own, not the store's.
-    pub(super) export_stopping: Arc<AtomicBool>,
     /// The registration queue last decoded and checked, with the stored bytes it came from.
     pub(super) checked_queue: Arc<Mutex<Option<Arc<finalized_state::CheckedQueue>>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -414,10 +413,10 @@ impl TraiDagStore {
             cut_reads: Arc::default(),
             walk_turns: Arc::default(),
             slow_syncs: Arc::default(),
+            walk_pace: Arc::default(),
             address_index: Arc::new(AtomicBool::new(true)),
             index_hold: Arc::default(),
             stopping: Arc::default(),
-            export_stopping: Arc::default(),
             checked_queue: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             package_view_hook: Arc::default(),
@@ -453,13 +452,8 @@ impl TraiDagStore {
         Arc::clone(&self.stopping)
     }
 
-    /// Ends the walks of the export reading this checkpoint at their next read.
-    pub fn stop_export(&self) {
-        self.export_stopping.store(true, Ordering::Release);
-    }
-
     pub(super) fn walks_stopped(&self) -> bool {
-        self.stopping.load(Ordering::Acquire) || self.export_stopping.load(Ordering::Acquire)
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Holds a long read of a view back while a cut is checked or installed, so a package walk
@@ -472,7 +466,8 @@ impl TraiDagStore {
         }
     }
 
-    /// Runs `hook` in the next snapshot package once its walks read a view and its pin is gone.
+    /// Runs `hook` in the next snapshot package once its hold keeps what it reads and its pin is
+    /// gone.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pause_package_after_view_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         if let Ok(mut slot) = self.package_view_hook.lock() {

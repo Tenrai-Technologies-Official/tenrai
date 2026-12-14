@@ -240,6 +240,7 @@ impl ChainStoreSession {
             |sink| {
                 package
                     .verify_into_sink(checkpoint, &[], semantic_limits, sink)
+                    .map(|verified| (verified, None))
                     .map_err(|error| ChainStoreError::DataDirectory(error.to_string()))
             },
         )
@@ -261,6 +262,7 @@ impl ChainStoreSession {
             |sink| {
                 package
                     .verify_into_sink(checkpoint, &[], semantic_limits, sink)
+                    .map(|verified| (verified, None))
                     .map_err(|error| ChainStoreError::DataDirectory(error.to_string()))
             },
         )
@@ -325,15 +327,16 @@ impl ChainStoreSession {
                 let local_read_failure = sink.local_read_failure();
                 let verified =
                     package.verify_into_sink(checkpoint, committees, semantic_limits, sink);
-                let discard = package.discard();
                 if local_read_failure.load(std::sync::atomic::Ordering::Acquire) {
+                    package.discard()?;
                     return Err(RocksSnapshotStateNodeSinkError::LocalReadFailure.into());
                 }
-                match (verified, discard) {
-                    (Ok(verified), Ok(())) => Ok(verified),
-                    (Ok(_), Err(error)) => Err(error.into()),
-                    (Err(_), Err(error)) => Err(error.into()),
-                    (Err(error), Ok(())) => Err(error.into()),
+                match verified {
+                    Ok(recovery) => Ok((recovery, Some(package))),
+                    Err(error) => {
+                        package.discard()?;
+                        Err(error.into())
+                    }
                 }
             },
         )
@@ -347,7 +350,10 @@ impl ChainStoreSession {
         verify: impl FnOnce(
             RocksSnapshotStateNodeSink,
         ) -> Result<
-            VerifiedBootstrapRecoveryStream<RocksSnapshotStateNodeSink>,
+            (
+                VerifiedBootstrapRecoveryStream<RocksSnapshotStateNodeSink>,
+                Option<LocalMaskedBootstrapBundlePackage>,
+            ),
             ChainStoreError,
         >,
     ) -> Result<StagedSnapshotRecovery, ChainStoreError> {
@@ -364,7 +370,8 @@ impl ChainStoreSession {
                         persistence_mask_key,
                     )?;
                     tracing::info!("checking the snapshot package and staging its state");
-                    let recovery = verify(sink)?.into_parts();
+                    let (verified, package) = verify(sink)?;
+                    let recovery = verified.into_parts();
                     let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
                     let started = std::time::Instant::now();
                     tracing::info!(
@@ -390,6 +397,23 @@ impl ChainStoreSession {
                     let sink_cleanup = recovery.state_nodes.close_and_remove();
                     match (restored, sink_cleanup) {
                         (Ok(store), Ok(())) => {
+                            if let Some(package) = package {
+                                // The slot owns the verified download. A failed tail discards both.
+                                tenrai_platform::install_directory_durably(
+                                    package.root(),
+                                    &slot_path.join(IMPORTED_PACKAGE),
+                                )
+                                .map_err(SnapshotSlotError::from)?;
+                                store
+                                    .record_imported_package(
+                                        recovery.head.height(),
+                                        package.manifest().commitment(),
+                                        package.continuation().commitment(),
+                                    )
+                                    .map_err(|error| {
+                                        ChainStoreError::DataDirectory(error.to_string())
+                                    })?;
+                            }
                             if let Some(walked) = walked {
                                 walked.into_store(&store, rules, genesis.descriptor())?;
                             }

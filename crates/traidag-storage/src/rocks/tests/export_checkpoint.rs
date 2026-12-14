@@ -119,24 +119,6 @@ fn a_checkpoint_name_leads_back_to_its_store() {
 }
 
 #[test]
-fn a_stopped_export_ends_the_walks_of_its_checkpoint_alone() {
-    let path = test_directory("export-checkpoint-own-stop");
-    let live = TraiDagStore::open(&path, identity()).unwrap();
-    live.write_export_checkpoint(5).unwrap();
-    let checkpoint = live.open_export_checkpoint(5).unwrap();
-    checkpoint.stop_export();
-    assert!(checkpoint.walks_stopped());
-    assert!(!live.walks_stopped(), "the store walks on");
-    drop(checkpoint);
-    let again = live.open_export_checkpoint(5).unwrap();
-    assert!(!again.walks_stopped(), "the next export starts afresh");
-    drop(again);
-    live.remove_export_checkpoints_except(None).unwrap();
-    drop(live);
-    remove_test_directory(path);
-}
-
-#[test]
 fn a_checkpoint_shares_the_stop_signal_of_its_store() {
     let path = test_directory("export-checkpoint-stop");
     let live = TraiDagStore::open(&path, identity()).unwrap();

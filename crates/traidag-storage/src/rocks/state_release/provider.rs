@@ -4,6 +4,8 @@ use tenrai_primitives::Hash384;
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
 
 pub(in crate::rocks) const PROVIDER_PREFIX: &[u8] = b"retention/provider/";
+const RETIRED_IMPORT: &[u8] = b"retention/provider/import-retired/v1";
+const RECOVERED_CONTINUATION: &[u8] = b"retention/provider/imported-continuation/v1";
 const READY_KEY: &[u8] = b"retention/provider/ready/v1";
 const REJECTED_PREFIX: &[u8] = b"retention/provider/rejected/v1/";
 const INSTALLED_PREFIX: &[u8] = b"retention/provider/installed/v1/";
@@ -19,6 +21,8 @@ pub(super) struct ProviderGate {
     required: bool,
     /// This process has installed a responder with a verified package and genesis bridge path.
     anchor: Option<u64>,
+    // A replacement must pass the full background check in this process.
+    replacement: Option<(u64, Hash384, Hash384)>,
     transfers: TransferPins,
     /// Local pending heads are separate from the durable transfer-pin codec.
     acknowledgments: AckQueue,
@@ -47,6 +51,126 @@ impl TraiDagStore {
         self.db
             .get_cf(&self.cf(schema::CF_RETENTION)?, READY_KEY)?
             .map(|bytes| decode_binding(&bytes))
+            .transpose()
+    }
+
+    /// The recovery marker already binds the manifest and head. Keep the matching continuation
+    /// in the same slot so a different download cannot supply its bridge data after restart.
+    pub fn record_imported_package(
+        &self,
+        height: u64,
+        manifest: Hash384,
+        continuation: Hash384,
+    ) -> Result<(), StoreError> {
+        let _install = self.install_lock.lock().map_err(|_| corrupt())?;
+        let cf = self.cf(schema::CF_RETENTION)?;
+        let marker = self
+            .recovered_snapshot_marker()
+            .map_err(|_| corrupt())?
+            .ok_or_else(corrupt)?;
+        if marker.manifest_commitment() != manifest
+            || FinalizedHead::decode_record(&marker.head_record())
+                .map_err(|_| corrupt())?
+                .height()
+                != height
+            || self.db.get_cf(&cf, RECOVERED_CONTINUATION)?.is_some()
+            || self.import_retired()?
+        {
+            return Err(corrupt());
+        }
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf, installed_key(height), manifest.as_bytes());
+        batch.put_cf(&cf, RECOVERED_CONTINUATION, continuation.as_bytes());
+        self.write_sync(batch)
+    }
+
+    /// A durable binding alone is insufficient during startup revalidation.
+    pub fn checked_replacement(&self) -> Result<Option<(u64, Hash384, Hash384)>, StoreError> {
+        Ok(self
+            .state_history
+            .provider
+            .lock()
+            .map_err(|_| corrupt())?
+            .replacement)
+    }
+
+    /// Called under the package lifecycle lock after checking the bytes on disk.
+    pub fn note_checked_replacement(
+        &self,
+        height: u64,
+        manifest: Hash384,
+        continuation: Hash384,
+    ) -> Result<(), StoreError> {
+        if self.imported_continuation()?.is_some()
+            && self.retention_package_installed(height, manifest)?
+        {
+            self.state_history
+                .provider
+                .lock()
+                .map_err(|_| corrupt())?
+                .replacement = Some((height, manifest, continuation));
+        }
+        Ok(())
+    }
+
+    pub fn import_retired(&self) -> Result<bool, StoreError> {
+        match self
+            .db
+            .get_cf(&self.cf(schema::CF_RETENTION)?, RETIRED_IMPORT)?
+            .as_deref()
+        {
+            None => Ok(false),
+            Some([1]) => Ok(true),
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Withdraw the old binding before deleting files. A restart can finish the deletion.
+    pub fn retire_imported_package(
+        &self,
+        replacement: (u64, Hash384, Hash384),
+    ) -> Result<bool, StoreError> {
+        let _packages = self.retention_package_lifecycle()?;
+        let _install = self.install_lock.lock().map_err(|_| corrupt())?;
+        let Some(marker) = self.recovered_snapshot_marker().map_err(|_| corrupt())? else {
+            return Ok(false);
+        };
+        let height = FinalizedHead::decode_record(&marker.head_record())
+            .map_err(|_| corrupt())?
+            .height();
+        let (newer, manifest, _) = replacement;
+        if newer <= height
+            || self.imported_continuation()?.is_none()
+            || self.retained_provider_package()? != Some((newer, manifest))
+            || !self.retention_package_installed(newer, manifest)?
+            || self.retention_provider_rejected(newer, manifest)?
+            || self.retained_transfer_packages()?.contains(&height)
+        {
+            return Ok(false);
+        }
+        let gate = self.state_history.provider.lock().map_err(|_| corrupt())?;
+        if gate.anchor != Some(newer) || gate.replacement != Some(replacement) {
+            return Ok(false);
+        }
+        let cf = self.cf(schema::CF_RETENTION)?;
+        let mut batch = WriteBatch::default();
+        batch.delete_cf(&cf, installed_key(height));
+        batch.delete_cf(&cf, RECOVERED_CONTINUATION);
+        batch.put_cf(&cf, RETIRED_IMPORT, [1]);
+        self.write_sync(batch)?;
+        Ok(true)
+    }
+
+    pub fn imported_continuation(&self) -> Result<Option<Hash384>, StoreError> {
+        self.db
+            .get_cf(&self.cf(schema::CF_RETENTION)?, RECOVERED_CONTINUATION)?
+            .map(|bytes| {
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map(Hash384)
+                    .map_err(|_| corrupt())
+            })
             .transpose()
     }
 

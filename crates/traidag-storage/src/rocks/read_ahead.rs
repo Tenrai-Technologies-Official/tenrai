@@ -140,6 +140,8 @@ impl TraiDagStore {
         let reader = StateNodeScanReader {
             store: self,
             view: Some(&view),
+            paced: true,
+            stop: None,
         };
         with_read_ahead(config, root.hash, &reader, |ahead| {
             visit_leaves(config, ahead, root, limits, visit)

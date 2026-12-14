@@ -516,6 +516,81 @@ fn certified_cut_records_commit_together_and_survive_restart() {
     remove_test_directory(path);
 }
 
+/// A snapshot reads the work of its availability entries as its cut held them, also after a later
+/// cut selected a block and only the availability history still holds it.
+#[test]
+fn a_snapshot_reads_the_work_of_a_since_selected_block_from_the_history() {
+    use crate::rocks::BootstrapContinuationExportError;
+    use crate::rocks::availability_history::AvailabilityHistoryRecord;
+    let path = test_directory("snapshot-available-work-history");
+    let store = initialized_store(&path, identity());
+    let profile = availability_test_profile();
+    let (entry, work) = available_work(profile);
+    let block_id = entry.descriptor().block_id();
+    let mut batch = rocksdb::WriteBatch::default();
+    store
+        .put_value(
+            &mut batch,
+            schema::CF_WORK_AVAILABILITY,
+            block_id.as_bytes(),
+            &work.encode(),
+        )
+        .unwrap();
+    store
+        .put_value(
+            &mut batch,
+            schema::CF_WORK_AVAILABILITY_HISTORY,
+            block_id.as_bytes(),
+            &AvailabilityHistoryRecord::new(&work).encode(),
+        )
+        .unwrap();
+    store.db.write(batch).unwrap();
+    let read = |store: &TraiDagStore| store.snapshot_available_work(profile.into(), entry);
+    assert_eq!(
+        read(&store).unwrap().encode(),
+        work.encode(),
+        "the live record"
+    );
+    store
+        .db
+        .delete_cf(
+            &store.cf(schema::CF_WORK_AVAILABILITY).unwrap(),
+            block_id.as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(
+        read(&store).unwrap().encode(),
+        work.encode(),
+        "the same record from the history once the block was selected"
+    );
+    let mut other = entry.encode();
+    let length = u64::from_be_bytes(other[160..168].try_into().unwrap());
+    other[160..168].copy_from_slice(&(length + 1).to_be_bytes());
+    let other = AvailabilityQueueEntry::from_bytes(&other).unwrap();
+    assert!(
+        matches!(
+            store.snapshot_available_work(profile.into(), other),
+            Err(BootstrapContinuationExportError::AvailableWorkHistory { block_id: id, .. })
+                if id == block_id
+        ),
+        "work that does not fit the entry is a data error, not missing work"
+    );
+    store
+        .db
+        .delete_cf(
+            &store.cf(schema::CF_WORK_AVAILABILITY_HISTORY).unwrap(),
+            block_id.as_bytes(),
+        )
+        .unwrap();
+    assert!(matches!(
+        read(&store),
+        Err(BootstrapContinuationExportError::AvailableWorkMissing { block_id: missing })
+            if missing == block_id
+    ));
+    drop(store);
+    remove_test_directory(path);
+}
+
 #[test]
 fn terminal_availability_work_is_removed_atomically_and_replays() {
     let path = test_directory("cut-install-availability-terminal");

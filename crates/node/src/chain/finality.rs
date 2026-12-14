@@ -62,10 +62,10 @@ mod availability;
 mod catchup;
 mod handoff;
 mod installer;
-mod store_costs;
 mod proposal_checks;
 mod recovery;
 mod service;
+mod store_costs;
 mod watchdog;
 pub(crate) use service::PrefixWorker;
 pub use service::{

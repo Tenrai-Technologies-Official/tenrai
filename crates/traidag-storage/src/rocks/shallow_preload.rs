@@ -1,6 +1,7 @@
 //! Warm the upper trie levels in the decoded state cache.
 
 use super::TraiDagStore;
+use super::cut_reads::WalkTurn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -281,18 +282,26 @@ impl TraiDagStore {
             if walk.stop.load(Ordering::Acquire) || self.walks_stopped() {
                 return None;
             }
-            let turn = self.walk_turn();
-            let take = if turn.takes_turns() {
-                BATCH_BESIDE_CUTS.min(wanted)
-            } else {
-                wanted
-            };
+            let (turn, take) = self.preload_turn(wanted);
             let (now, later) = rest.split_at(take);
             read.extend(self.state_nodes().read_nodes(now).ok()?);
             drop(turn);
             rest = later;
         }
         Some(read)
+    }
+
+    /// A walk turn for up to `wanted` reads and how many it makes: a few while a cut reads, also
+    /// one that began after `wanted` was chosen, whose reads not made go back to the rate.
+    fn preload_turn(&self, wanted: usize) -> (WalkTurn<'_>, usize) {
+        let turn = self.walk_turn_for(wanted);
+        let take = if turn.takes_turns() {
+            BATCH_BESIDE_CUTS.min(wanted)
+        } else {
+            wanted
+        };
+        self.walk_pace.give_back(wanted - take);
+        (turn, take)
     }
 
     /// The node the newest state, under `root`, has at `place` or, past an extension, the first

@@ -306,6 +306,10 @@ impl PeerBootstrapRecovery {
         &self.source_peers
     }
 
+    pub(crate) fn physical_bytes(&self) -> u64 {
+        self.package.physical_bytes()
+    }
+
     #[cfg(test)]
     pub(crate) fn package_root(&self) -> &Path {
         self.package.root()

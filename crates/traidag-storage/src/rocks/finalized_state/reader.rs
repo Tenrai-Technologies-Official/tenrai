@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl<'a> FinalizedStateView<'a> {
     pub(super) fn new(
@@ -447,17 +448,26 @@ pub(in crate::rocks) struct StateNodeScanReader<'a> {
     pub(in crate::rocks) store: &'a TraiDagStore,
     /// Reads as the store stood when the view was taken; what it walks may be released meanwhile.
     pub(in crate::rocks) view: Option<&'a ReadView<'a>>,
+    /// Takes the walks' rate and leaves cuts their turns, with a view or without one.
+    pub(in crate::rocks) paced: bool,
+    /// Ends this walk at its next read once set, while the store and its other walks go on.
+    pub(in crate::rocks) stop: Option<&'a AtomicBool>,
 }
 
 impl StateNodeScanReader<'_> {
+    /// The node stops, or this walk's own stop is set.
+    pub(in crate::rocks) fn stopped(&self) -> bool {
+        self.store.walks_stopped() || self.stop.is_some_and(|stop| stop.load(Ordering::Acquire))
+    }
+
     fn read_bounded_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, FinalizedStateStoreError> {
-        if self.store.walks_stopped() {
+        if self.stopped() {
             return Err(FinalizedStateStoreError::Stopping);
         }
         if let Some(cached) = self.store.nodes().get(id) {
             return Ok(Some(cached.as_ref().clone()));
         }
-        let turn = self.view.map(|_| self.store.walk_turn());
+        let turn = self.paced.then(|| self.store.walk_turn());
         let node = self
             .store
             .get_value_uncached(CF_STATE_NODE, id.as_bytes(), self.view)?;

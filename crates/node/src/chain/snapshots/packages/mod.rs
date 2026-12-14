@@ -8,6 +8,7 @@ use super::snapshot_limits::{
 use crate::StorageMode;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use tenrai_traidag::{FinalizedHead, GenesisDescriptor, RuleSchedule};
@@ -54,13 +55,19 @@ pub(crate) enum SnapshotPackageExportError {
 const ROOM_CHECK: Duration = Duration::from_millis(250);
 
 /// Publish the epoch package atomically. Return None if it already exists.
-/// Stop on low disk space. Keep the checkpoint until a resumed package passes full validation.
+/// Stop on low disk space. Keep the export's hold until a resumed package passes full validation.
 pub(crate) fn export_snapshot_package(
     chain: &ChainStore,
     head: FinalizedHead,
     root: &Path,
     short_of_room: &dyn Fn() -> bool,
 ) -> Result<Option<PathBuf>, SnapshotPackageExportError> {
+    if chain.recovery_snapshot_anchor() == Some(head)
+        && chain.store().imported_continuation()?.is_some()
+        && chain.imported_package_path().is_dir()
+    {
+        return Ok(None);
+    }
     let name = package_name(head.height());
     let target = root.join(&name);
     if fs::symlink_metadata(&target).is_ok() {
@@ -82,27 +89,24 @@ pub(crate) fn export_snapshot_package(
         height: head.height(),
         source,
     };
-    if !store.has_export_checkpoint(head.height()) {
-        store.remove_export_checkpoints_except(None)?;
-        let Some(kept) = pin_epoch_end(chain, head, locator)? else {
-            fs::remove_dir_all(&staging_root)?;
-            return Ok(None);
-        };
-        // From here on the checkpoint holds the epoch end and the cuts below it, also across a
-        // restart, so the store lets go of them at its own pace.
-        store.write_export_checkpoint(head.height())?;
-        drop(kept);
-        store.note_package_anchors_read(head.height());
+    // The hold of an earlier epoch end keeps nothing a package still needs once a newer end is
+    // due: its package is written, or it never will be.
+    if let Some(earlier) = store.package_export_hold().map_err(history)?
+        && earlier.locator().height() != head.height()
+    {
+        store
+            .release_package_export_hold(earlier.locator().height())
+            .map_err(history)?;
     }
-    // A checkpoint that cannot be read goes, so the next attempt starts from the store again.
-    let exported = match store.open_export_checkpoint(head.height()) {
-        Ok(exported) => exported,
-        Err(error) => {
-            store.remove_export_checkpoints_except(None)?;
-            return Err(error.into());
-        }
+    let Some(kept) = pin_epoch_end(chain, head, locator)? else {
+        store
+            .release_package_export_hold(head.height())
+            .map_err(history)?;
+        fs::remove_dir_all(&staging_root)?;
+        return Ok(None);
     };
     let earlier = newest_earlier_package(root, head.height(), chain);
+    let stop = AtomicBool::new(false);
     let job = SnapshotPackageJob {
         limits: snapshot_semantic_limits()?,
         package_limits: bootstrap_package_limits()?,
@@ -110,25 +114,23 @@ pub(crate) fn export_snapshot_package(
         scratch: &scratch,
         root: &staging,
         progress: &progress,
+        stop: &stop,
     };
-    let outcome = write_from_checkpoint(&exported, genesis, rules, locator, job, short_of_room);
-    drop(exported);
-    let written = match outcome? {
-        FromCheckpoint::Written(written) => (*written).map_err(SnapshotPackageExportError::from),
-        FromCheckpoint::ShortOfRoom => Err(SnapshotPackageExportError::ShortOfRoom),
-        FromCheckpoint::Unusable(source) => {
-            store.remove_export_checkpoints_except(None)?;
-            fs::remove_dir_all(&staging_root)?;
-            return Err(history(source));
-        }
+    let Some(written) = write_held(store, genesis, rules, locator, job, kept, short_of_room)?
+    else {
+        // The disk guard stopped it: the hold and the staged part go, so the store releases the
+        // states the export kept and the disk gets its room back.
+        store
+            .release_package_export_hold(head.height())
+            .map_err(history)?;
+        fs::remove_dir_all(&staging_root)?;
+        return Err(SnapshotPackageExportError::ShortOfRoom);
     };
     if let Err(error) = written {
-        // Retain the checkpoint and completed segments for the next attempt.
+        // Retain the hold and completed segments for the next attempt.
         let stopped = matches!(
             error,
-            SnapshotPackageExportError::Package(SnapshotPackageWriteError::Snapshot(
-                SnapshotExportError::Stopping
-            ))
+            SnapshotPackageWriteError::Snapshot(SnapshotExportError::Stopping)
         );
         let cleaned = if stopped {
             keep_only_resumable(&staging_root)
@@ -138,7 +140,7 @@ pub(crate) fn export_snapshot_package(
         if let Err(cleanup) = cleaned {
             tracing::warn!(error = %cleanup, "a failed snapshot package could not be removed");
         }
-        return Err(error);
+        return Err(error.into());
     }
     let _packages = store.retention_package_lifecycle()?;
     tenrai_platform::install_directory_durably(&staging, &target)?;
@@ -147,38 +149,28 @@ pub(crate) fn export_snapshot_package(
             .map_err(SnapshotPackageWriteError::from)?;
     store.record_retention_package_install(head.height(), package.manifest_commitment())?;
     fs::remove_dir_all(&staging_root)?;
-    // Keep the checkpoint until the resumed package passes validation.
+    // Keep the hold until the resumed package passes validation.
     if package.is_checked_for(head) {
-        store.remove_export_checkpoints_except(None)?;
+        store
+            .release_package_export_hold(head.height())
+            .map_err(history)?;
     }
     prune_installed_packages(chain, root)?;
     Ok(Some(target))
 }
 
-/// What writing a package from a checkpoint came to: the package or the writer's error, an
-/// export the disk guard stopped, or a checkpoint that does not hold the epoch end, which then goes.
-enum FromCheckpoint {
-    Written(Box<Result<BootstrapBundlePackage, SnapshotPackageWriteError>>),
-    ShortOfRoom,
-    Unusable(StateHistoryError),
-}
-
-fn write_from_checkpoint(
-    exported: &TraiDagStore,
+/// Writes the package from the live store off the cut-installation thread; `None` when the disk
+/// guard stopped it.
+fn write_held(
+    store: &TraiDagStore,
     genesis: GenesisDescriptor,
     rules: RuleSchedule,
     locator: FinalizedStateLocator,
     job: SnapshotPackageJob<'_>,
+    kept: StateHistoryPin<'_>,
     short_of_room: &dyn Fn() -> bool,
-) -> std::io::Result<FromCheckpoint> {
-    let kept = match exported
-        .snapshot_state_floor(genesis, rules, locator)
-        .and_then(|floor| exported.pin_state_history(floor))
-    {
-        Ok(kept) => kept,
-        Err(error) => return Ok(FromCheckpoint::Unusable(error)),
-    };
-    // Keep epoch-end package export off the cut-installation thread.
+) -> std::io::Result<Option<Result<BootstrapBundlePackage, SnapshotPackageWriteError>>> {
+    let stop = job.stop;
     std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel::<()>();
         let writing = std::thread::Builder::new()
@@ -187,14 +179,14 @@ fn write_from_checkpoint(
                 tenrai_platform::step_back_this_thread();
                 // Its readers start from this thread and keep its idle disk class.
                 tenrai_platform::yield_disk_this_thread();
-                let written = exported.write_snapshot_package(genesis, rules, locator, job, kept);
+                let written = store.write_snapshot_package(genesis, rules, locator, job, kept);
                 drop(done);
                 written
             })?;
         let mut stopped = false;
         while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(ROOM_CHECK) {
             if !stopped && short_of_room() {
-                exported.stop_export();
+                stop.store(true, Ordering::Release);
                 stopped = true;
             }
         }
@@ -202,8 +194,8 @@ fn write_from_checkpoint(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         Ok(match written {
-            Err(_) if stopped => FromCheckpoint::ShortOfRoom,
-            written => FromCheckpoint::Written(Box::new(written)),
+            Err(_) if stopped => None,
+            written => Some(written),
         })
     })
 }
@@ -259,8 +251,18 @@ fn prune_installed_packages(
     };
     let usable = store.retained_provider_package()?.map(|(height, _)| height);
     let transfers = store.retained_transfer_packages()?;
-    let (kept_heights, removed) = prune_packages_with_transfers(root, kept, usable, &transfers)?;
+    let (mut kept_heights, removed) =
+        prune_packages_with_transfers(root, kept, usable, &transfers)?;
+    // The verified import lives with its slot, outside the export directory.
+    if let Some(anchor) = chain.recovery_snapshot_anchor()
+        && store.imported_continuation()?.is_some()
+    {
+        kept_heights.push(anchor.height());
+    }
     for height in removed {
+        if kept_heights.contains(&height) {
+            continue;
+        }
         store.forget_removed_provider_package(height)?;
     }
     store.retain_provider_package_records(&kept_heights)?;

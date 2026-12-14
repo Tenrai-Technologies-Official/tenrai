@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 use tenrai_traidag::TenQCacheKey;
 
@@ -17,6 +18,9 @@ const MAGIC: &[u8; 16] = b"TRAI_TENQ_DATA_1";
 const HEADER_BYTES: usize = 16 + 48 + 4 + 4 + 8 + 32;
 const CHUNK_WORDS: usize = 1 << 20;
 const SPARE_DISK_BYTES: u64 = 4 << 30;
+/// A save goes to the disk at most at this rate, each part on its way before the next: a dataset
+/// spans gigabytes, and its pages written back at once held the node's own writes for seconds.
+const SAVE_BYTES_PER_SECOND: u64 = 32 << 20;
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Stores datasets in the node's data directory: beside the primary database, or beside the slot
@@ -122,13 +126,12 @@ pub(super) fn save(
     let partial = target.with_extension(PARTIAL);
     let output = File::create_new(&partial)?;
     let written = (|| {
-        let mut writer = BufWriter::with_capacity(1 << 22, output);
-        writer.write_all(&header(key, dataset.len(), &digest))?;
+        let mut writer = PacedWriter::new(output, SAVE_BYTES_PER_SECOND);
+        writer.write(&header(key, dataset.len(), &digest))?;
         for chunk in dataset.chunks(CHUNK_WORDS) {
-            writer.write_all(&bytes_of(chunk))?;
+            writer.write(&bytes_of(chunk))?;
         }
-        writer.flush()?;
-        drop(writer);
+        writer.finish()?;
         fs::rename(&partial, &target)
     })();
     if let Err(error) = written {
@@ -139,6 +142,77 @@ pub(super) fn save(
         .iter()
         .fold(key.epoch(), |oldest, key| oldest.min(key.epoch()));
     remove_files(directory, EXTENSION, |epoch| epoch < oldest)
+}
+
+/// Writes a file at most at a set rate and puts each part on its way to the disk once written,
+/// waiting for the part before it, so the page cache holds at most two parts of it.
+struct PacedWriter {
+    file: File,
+    per_second: u64,
+    /// The earliest moment the next write may start.
+    next: Instant,
+    written: u64,
+    /// Where the part not yet on its way to the disk begins.
+    unsent: u64,
+    /// The part on its way to the disk, which the next one waits for.
+    sending: Option<(u64, u64)>,
+}
+
+impl PacedWriter {
+    fn new(file: File, per_second: u64) -> Self {
+        Self {
+            file,
+            per_second,
+            next: Instant::now(),
+            written: 0,
+            unsent: 0,
+            sending: None,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        self.file.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        if self.written - self.unsent >= (CHUNK_WORDS * 4) as u64 {
+            self.send()?;
+        }
+        self.next = next_turn(
+            self.next,
+            Instant::now(),
+            bytes.len() as u64,
+            self.per_second,
+        );
+        Ok(())
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if let Some((offset, length)) = self.sending.take() {
+            tenrai_platform::wait_writeback(&self.file, offset, length)?;
+        }
+        let part = (self.unsent, self.written - self.unsent);
+        tenrai_platform::start_writeback(&self.file, part.0, part.1)?;
+        self.sending = Some(part);
+        self.unsent = self.written;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if self.written > self.unsent {
+            self.send()?;
+        }
+        match self.sending {
+            Some((offset, length)) => tenrai_platform::wait_writeback(&self.file, offset, length),
+            None => Ok(()),
+        }
+    }
+}
+
+/// When a writer that just finished writing `bytes` at `now` may write again at `per_second`: once
+/// their share of the rate has passed from the later of `now` and its last turn. Time a stalled
+/// disk took is never made up for by writing faster afterwards.
+fn next_turn(next: Instant, now: Instant, bytes: u64, per_second: u64) -> Instant {
+    next.max(now) + Duration::from_secs_f64(bytes as f64 / per_second.max(1) as f64)
 }
 
 fn remove_files(directory: &Path, extension: &str, remove: impl Fn(u32) -> bool) -> io::Result<()> {

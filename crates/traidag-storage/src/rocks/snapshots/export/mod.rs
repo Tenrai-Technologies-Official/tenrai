@@ -2,8 +2,8 @@ use super::package_map_walk::PackageMapWalk;
 use super::pending_snapshot_artifacts::SealedPendingSnapshotArtifact;
 use super::{
     BootstrapContinuationExportError, CommitteeMembersStoreError, FinalizedStateLocator,
-    FinalizedStateStoreError, FinalizedStateView, PendingSnapshotArtifactLimits, ReadView,
-    SnapshotArtifactStoreError, SnapshotNodeSpool, SnapshotNodeSpoolError,
+    FinalizedStateStoreError, FinalizedStateView, PackageExportHold, PendingSnapshotArtifactLimits,
+    ReadView, SnapshotArtifactStoreError, SnapshotNodeSpool, SnapshotNodeSpoolError,
     SnapshotNodeSpoolVisitError, StateHistoryPin, TraiDagStore,
     finalized_state::StateNodeScanReader, schema,
 };
@@ -14,8 +14,9 @@ use crate::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tenrai_primitives::Hash384;
+use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_traidag::{
     AvailabilityQueue, EpochState, EpochStateError, GenesisDescriptor,
     MAX_SNAPSHOT_FRAMES_PER_SEGMENT, MAX_SNAPSHOT_SEGMENT_BYTES, RegistrationQueue, RuleSchedule,
@@ -113,6 +114,8 @@ pub struct SnapshotPackageJob<'a> {
     pub root: &'a Path,
     /// Progress file for the staged snapshot.
     pub progress: &'a Path,
+    /// Ends this export at its next read once set; the store and its other walks go on.
+    pub stop: &'a AtomicBool,
 }
 
 /// Failures while writing a snapshot package.
@@ -247,7 +250,12 @@ impl TraiDagStore {
                     records.committed.as_ref(),
                     count,
                     locator,
-                    None,
+                    &StateNodeScanReader {
+                        store: self,
+                        view: None,
+                        paced: false,
+                        stop: None,
+                    },
                     push,
                 )
             },
@@ -298,9 +306,10 @@ impl TraiDagStore {
         })
     }
 
-    /// Export finalized maps with bounded memory. Hold the lease until reads use a store view.
-    /// On stopping, retain the package and progress file for resumption.
-    /// The caller cleans up staging and scratch files on other errors.
+    /// Export finalized maps with bounded memory from this store. `kept` holds the states the
+    /// export reads until the export's hold keeps them, also across a restart; the hold stays
+    /// for the caller to release. On stopping, retain the package and progress file for
+    /// resumption. The caller cleans up staging and scratch files on other errors.
     pub fn write_snapshot_package(
         &self,
         genesis: GenesisDescriptor,
@@ -309,9 +318,12 @@ impl TraiDagStore {
         job: SnapshotPackageJob<'_>,
         kept: StateHistoryPin<'_>,
     ) -> Result<BootstrapBundlePackage, SnapshotPackageWriteError> {
+        let stop = job.stop;
         match self.write_package(genesis, rules, locator, job, kept) {
             // Preserve progress on shutdown.
-            Err(_) if self.walks_stopped() => Err(SnapshotExportError::Stopping.into()),
+            Err(_) if self.walks_stopped() || stop.load(Ordering::Acquire) => {
+                Err(SnapshotExportError::Stopping.into())
+            }
             written => written,
         }
     }
@@ -331,13 +343,18 @@ impl TraiDagStore {
             scratch,
             root,
             progress,
+            stop,
         } = job;
-        self.export_goes_on()?;
+        self.export_goes_on(stop)?;
         let finalized = self.finalized_state_at(genesis, rules, locator)?;
         let mut records = self.snapshot_records(genesis, rules, locator, &finalized)?;
         let lowest_change = self
             .anchor_change_floor_of(genesis, rules, locator)
             .map_err(SnapshotExportError::from)?;
+        let floor = self
+            .snapshot_state_floor(genesis, rules, locator)
+            .map_err(SnapshotExportError::from)?
+            .min(lowest_change);
         let began = Instant::now();
         let mut spool = SnapshotNodeSpool::create(scratch)?;
         write_finalized_snapshot_nodes(
@@ -347,6 +364,8 @@ impl TraiDagStore {
             &StateNodeScanReader {
                 store: self,
                 view: None,
+                paced: false,
+                stop: Some(stop),
             },
             limits.state_nodes(),
             &mut spool,
@@ -359,7 +378,7 @@ impl TraiDagStore {
             seconds = spooled.as_secs(),
             "snapshot package: the nodes outside the walked maps are sorted"
         );
-        self.export_goes_on()?;
+        self.export_goes_on(stop)?;
         // The anchors below the snapshot are read while `kept` still holds their states.
         let continuation = self.export_bootstrap_continuation_with_snapshot_nodes(
             genesis,
@@ -370,16 +389,39 @@ impl TraiDagStore {
             package_limits.continuation(),
         )?;
         let continued = began.elapsed();
+        let hold = PackageExportHold::new(
+            locator,
+            floor,
+            package_frames(&records.committees, continuation.commitment()),
+        );
+        // A hold that names the same start lets the export go on where it stopped.
+        let resumable = self
+            .package_export_hold()
+            .map_err(SnapshotExportError::from)?
+            == Some(hold);
+        if !resumable {
+            // What an export left under another hold is never gone on from under this one, also
+            // after a crash right after the hold is written.
+            if fs::symlink_metadata(progress).is_ok() {
+                fs::remove_file(progress).map_err(SnapshotExportError::Progress)?;
+            }
+            if fs::symlink_metadata(root).is_ok() {
+                fs::remove_dir_all(root).map_err(SnapshotExportError::Progress)?;
+            }
+            self.hold_package_export(hold)
+                .map_err(SnapshotExportError::from)?;
+        }
         self.note_package_anchors_read(locator.height());
-        // Export walks use this pinned view. Release old history at the node's
-        // normal pace during the export to avoid a cleanup burst afterward.
-        let view = self.read_view();
+        // The hold keeps what the export reads from here on, so the store releases the rest at
+        // its own pace and keeps no view of its old files.
         drop(kept);
         #[cfg(any(test, feature = "test-support"))]
         self.run_package_view_hook();
         let reader = StateNodeScanReader {
             store: self,
-            view: Some(&view),
+            view: None,
+            paced: true,
+            stop: Some(stop),
         };
 
         let PackageStart {
@@ -397,6 +439,7 @@ impl TraiDagStore {
             progress,
             reader: &reader,
             limits: limits.state_nodes(),
+            resumable,
         })?;
         records.start = SegmentStart {
             kept: kept_segments,
@@ -406,7 +449,7 @@ impl TraiDagStore {
         let mut noted_here = 0_usize;
         let manifest = records.write_segments(
             |segment, mark| {
-                self.export_goes_on()?;
+                self.export_goes_on(stop)?;
                 package.write_segment_beside(&segment, earlier)?;
                 if let Some(mark) = mark {
                     package.sync_segment_names()?;
@@ -422,7 +465,7 @@ impl TraiDagStore {
                                 .stop_after
                                 .load(std::sync::atomic::Ordering::Acquire)
                         {
-                            self.stop_export();
+                            stop.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -443,14 +486,14 @@ impl TraiDagStore {
                 walk.run(&reader, height, &mut |frame, mark| push(frame, Some(mark)))
                     .map(|stats| stats.leaf_count())
             },
-            |count, push| self.record_row_frames(count, Some(&view), push),
+            |count, push| self.record_row_frames(count, None, push),
             |namespace, count, push| {
                 self.private_recovery_frames(
                     namespace,
                     records.committed.as_ref(),
                     count,
                     locator,
-                    Some(&view),
+                    &reader,
                     push,
                 )
             },
@@ -470,8 +513,7 @@ impl TraiDagStore {
             },
             |push| {
                 let started = Instant::now();
-                let changes =
-                    self.anchor_change_frames(lowest_change, locator, Some(&view), push)?;
+                let changes = self.anchor_change_frames(lowest_change, locator, None, push)?;
                 tracing::info!(
                     height = locator.height(),
                     changes,
@@ -505,8 +547,11 @@ impl TraiDagStore {
             progress,
             reader,
             limits,
+            resumable,
         } = at;
-        if let Some(mut found) = ExportProgress::found(progress, genesis, locator, state) {
+        if resumable
+            && let Some(mut found) = ExportProgress::found(progress, genesis, locator, state)
+        {
             let resumed = BootstrapBundlePackageWriter::resume(
                 root,
                 genesis,
@@ -515,7 +560,7 @@ impl TraiDagStore {
                 &found.kept,
                 &mut || {
                     self.step_aside_for_cuts();
-                    !self.walks_stopped()
+                    !reader.stopped()
                 },
             );
             let gone_on = match resumed {
@@ -553,7 +598,7 @@ impl TraiDagStore {
                     });
                 }
                 // Preserve progress if shutdown interrupts validation or traversal setup.
-                Err(_) if self.walks_stopped() => return Err(SnapshotExportError::Stopping.into()),
+                Err(_) if reader.stopped() => return Err(SnapshotExportError::Stopping.into()),
                 Err(error) => tracing::warn!(
                     height = locator.height(),
                     %error,
@@ -593,9 +638,9 @@ impl TraiDagStore {
         MAX_SNAPSHOT_SEGMENT_BYTES as usize
     }
 
-    /// Check for shutdown before the next export phase or segment.
-    fn export_goes_on(&self) -> Result<(), SnapshotExportError> {
-        if self.walks_stopped() {
+    /// Check for shutdown or the export's stop before the next export phase or segment.
+    fn export_goes_on(&self, stop: &AtomicBool) -> Result<(), SnapshotExportError> {
+        if self.walks_stopped() || stop.load(Ordering::Acquire) {
             return Err(SnapshotExportError::Stopping);
         }
         Ok(())
@@ -715,6 +760,8 @@ struct PackageAt<'a> {
     progress: &'a Path,
     reader: &'a StateNodeScanReader<'a>,
     limits: SnapshotStateNodeLimits,
+    /// The stored hold names this start, so what a stopped export left may be gone on from.
+    resumable: bool,
 }
 
 /// Package writer, progress log and optional resumed walk.
@@ -741,6 +788,20 @@ struct SnapshotRecords {
     committed: Option<Tsp2CommittedValues>,
     /// Start from scratch or continue after the verified prefix.
     start: SegmentStart,
+}
+
+const PACKAGE_FRAMES_DOMAIN: &[u8] = b"TRAI_PACKAGE_EXPORT_FRAMES";
+
+/// What a package export read at its start beside the state its hold keeps: the committees it
+/// carries and its continuation. A resumed export finds the same or starts again.
+fn package_frames(committees: &BTreeMap<Hash384, Vec<u8>>, continuation: Hash384) -> Hash384 {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + 2 * committees.len());
+    parts.push(continuation.as_bytes());
+    for (root, encoded) in committees {
+        parts.push(root.as_bytes());
+        parts.push(encoded);
+    }
+    sha384_domain_hash(PACKAGE_FRAMES_DOMAIN, &parts)
 }
 
 /// Takes the next node of a walked map as a frame, with how to mark it as the node a later walk

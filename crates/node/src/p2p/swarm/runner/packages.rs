@@ -30,7 +30,7 @@ pub(in crate::p2p::swarm) struct PackageLane {
     head_height: u64,
     /// The package of the newest end was looked for once after the start.
     looked_for_written: bool,
-    /// Checkpoint that a verified, served package can replace.
+    /// A checkpoint an earlier version took for an export, which no export reads any more.
     release: Option<u64>,
     releasing: bool,
     /// Pauses checkpoint cleanup when an export is due.
@@ -109,11 +109,12 @@ pub(in crate::p2p::swarm) fn cut_installed(
             crate::chain::snapshot_bridges::newest_bridge_target(rules, head.height())
             && let Ok(chain) = node.chain_store()
         {
+            release_earlier_hold(&chain, end);
             if crate::chain::snapshot_packages::package_written(&root, end) {
                 chain.store().note_package_anchors_read(end);
             } else {
-                // A checkpoint taken before the restart holds what the package reads.
-                if chain.store().has_export_checkpoint(end) {
+                // A hold from before the restart keeps what the package reads.
+                if holds_export_of(&chain, end) {
                     chain.store().note_package_anchors_read(end);
                 }
                 lane.passed =
@@ -132,32 +133,15 @@ pub(in crate::p2p::swarm) fn cut_installed(
 /// with a full disk. It stays due until the state of that end is gone.
 fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     let lane = &state.packages;
-    let (Some(root), Some(end)) = (lane.root.clone(), lane.passed) else {
+    let Some(root) = lane.root.clone() else {
         return;
     };
-    // A checkpoint keeps the files the store replaced since it was taken; with the disk short
-    // of room they go first.
-    if !lane.exporting
-        && !lane.releasing
-        && node.export_short_of_room()
-        && let Ok(chain) = node.chain_store()
-        && chain.store().has_export_checkpoint(end.height())
-    {
-        match chain.store().remove_export_checkpoints_except(None) {
-            Ok(()) => warn!(
-                height = end.height(),
-                "snapshot package checkpoint removed: the disk is short of room"
-            ),
-            Err(error) => warn!(%error, "snapshot package checkpoint could not be removed"),
-        }
+    if !lane.exporting && node.export_short_of_room() {
+        give_back_room(node, &root, lane.releasing);
     }
-    // Reclaim staging space under the same disk pressure.
-    if !lane.exporting
-        && node.export_short_of_room()
-        && let Err(error) = crate::chain::snapshot_packages::remove_staged_package(&root)
-    {
-        warn!(%error, "a stopped snapshot package export could not be removed");
-    }
+    let Some(end) = lane.passed else {
+        return;
+    };
     if lane.exporting
         || lane.checking
         || lane
@@ -240,7 +224,7 @@ fn check_waiting(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     );
 }
 
-/// Releases a covered export checkpoint while the package lane is idle.
+/// Releases a checkpoint an earlier version left while the package lane is idle.
 fn release_checkpoint(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     let lane = &state.packages;
     let Some(height) = lane.release else {
@@ -276,10 +260,7 @@ pub(in crate::p2p::swarm) fn released(
     lane.releasing = false;
     match result {
         Ok(true) => {
-            info!(
-                height,
-                "snapshot package checkpoint let go: the package of its epoch end is checked, published and served"
-            );
+            info!(height, "snapshot package checkpoint let go");
             if lane.release == Some(height) {
                 lane.release = None;
             }
@@ -387,9 +368,13 @@ pub(in crate::p2p::swarm) fn loaded(
                 match crate::p2p::swarm::settings::publish_bootstrap_retention_provider(
                     node, &responder,
                 ) {
-                    // What it serves is checked, published and in use, so the export
-                    // checkpoint of one of those epoch ends has nothing left to give.
-                    Ok(()) => state.packages.release = served_checkpoint(node, &responder),
+                    // What it serves is checked, published and in use, so the hold of the
+                    // export of one of those epoch ends has nothing left to keep.
+                    Ok(()) => {
+                        state.packages.refresh_due |= responder.refresh_after_publish();
+                        release_served_hold(node, &responder);
+                        state.packages.release = leftover_checkpoint(node);
+                    }
                     Err(error) => {
                         state.packages.refresh_due = true;
                         warn!(%error, "snapshot responder could not authorize history retirement");
@@ -406,13 +391,104 @@ pub(in crate::p2p::swarm) fn loaded(
     }
 }
 
-/// The epoch end among the served packages whose export checkpoint is still beside the store.
-fn served_checkpoint(node: &NodeHost, responder: &BootstrapPackageResponder) -> Option<u64> {
-    let chain = node.chain_store().ok()?;
-    responder
-        .targets()
-        .map(|target| target.height())
-        .find(|height| chain.store().holds_export_checkpoint(*height))
+/// Lets go of the hold of the export whose package is served.
+fn release_served_hold(node: &NodeHost, responder: &BootstrapPackageResponder) {
+    let Ok(chain) = node.chain_store() else {
+        return;
+    };
+    let Ok(Some(hold)) = chain.store().package_export_hold() else {
+        return;
+    };
+    let height = hold.locator().height();
+    if !responder.targets().any(|target| target.height() == height) {
+        return;
+    }
+    match chain.store().release_package_export_hold(height) {
+        Ok(()) => info!(
+            height,
+            "snapshot package hold released: the package of its epoch end is checked, published and served"
+        ),
+        Err(error) => {
+            warn!(height, %error, "snapshot package hold could not be released; the next load tries again")
+        }
+    }
+}
+
+/// The epoch end of a checkpoint an earlier version left beside the store.
+fn leftover_checkpoint(node: &NodeHost) -> Option<u64> {
+    node.chain_store()
+        .ok()?
+        .store()
+        .leftover_export_checkpoint()
+        .ok()
+        .flatten()
+}
+
+/// With the disk short of room and no export running, the hold an export left lets the store
+/// release its old states again, whichever epoch end it binds; a checkpoint an earlier version left
+/// goes, and so does what a stopped export staged. Reads the disk only when a hold is in force.
+fn give_back_room(node: &NodeHost, root: &std::path::Path, releasing: bool) {
+    let Ok(chain) = node.chain_store() else {
+        return;
+    };
+    let store = chain.store();
+    if store.holds_package_export() {
+        match store.package_export_hold() {
+            Ok(Some(hold)) => {
+                let height = hold.locator().height();
+                match store.release_package_export_hold(height) {
+                    Ok(()) => warn!(
+                        height,
+                        "snapshot package hold released: the disk is short of room"
+                    ),
+                    Err(error) => {
+                        warn!(height, %error, "snapshot package hold could not be released")
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => warn!(%error, "snapshot package hold could not be read"),
+        }
+    }
+    if !releasing && let Ok(Some(height)) = store.leftover_export_checkpoint() {
+        match store.remove_export_checkpoints_except(None) {
+            Ok(()) => warn!(
+                height,
+                "snapshot package checkpoint removed: the disk is short of room"
+            ),
+            Err(error) => warn!(%error, "snapshot package checkpoint could not be removed"),
+        }
+    }
+    if let Err(error) = crate::chain::snapshot_packages::remove_staged_package(root) {
+        warn!(%error, "a stopped snapshot package export could not be removed");
+    }
+}
+
+/// Lets go of a hold an export of an epoch end before `end` left, which keeps nothing a package
+/// still needs.
+fn release_earlier_hold(chain: &crate::chain::bootstrap::ChainStore, end: u64) {
+    let Ok(Some(hold)) = chain.store().package_export_hold() else {
+        return;
+    };
+    let height = hold.locator().height();
+    if height >= end {
+        return;
+    }
+    match chain.store().release_package_export_hold(height) {
+        Ok(()) => info!(
+            height,
+            end, "snapshot package hold released: a newer epoch end is due"
+        ),
+        Err(error) => warn!(height, %error, "snapshot package hold could not be released"),
+    }
+}
+
+/// Whether the store holds the states the export of the epoch end `end` reads.
+fn holds_export_of(chain: &crate::chain::bootstrap::ChainStore, end: u64) -> bool {
+    chain
+        .store()
+        .package_export_hold()
+        .is_ok_and(|hold| hold.is_some_and(|hold| hold.locator().height() == end))
 }
 
 #[cfg(test)]
@@ -566,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn an_export_short_of_its_room_waits_and_lets_its_checkpoint_go_while_ingress_stays_open() {
+    fn an_export_short_of_its_room_waits_and_lets_its_hold_go_while_ingress_stays_open() {
         use super::super::completion_tests::{ENGINE_FIXTURE_LOCK, queues, state, swarm};
         use crate::chain::engine::{
             EngineLock,
@@ -604,18 +680,56 @@ mod tests {
             let work = queues();
             let chain = node.chain_store().unwrap();
             let head = chain.finalized_head().unwrap();
-            chain
-                .store()
-                .write_export_checkpoint(head.height())
-                .unwrap();
+            let earlier = head.height().saturating_sub(1);
+            // What an export of the epoch end before `head` left: its hold, a checkpoint an earlier
+            // version took.
+            let left = |chain: &crate::chain::bootstrap::ChainStore| {
+                chain.store().write_export_checkpoint(earlier).unwrap();
+                let locator = tenrai_traidag_storage::FinalizedStateLocator::new(
+                    earlier,
+                    tenrai_primitives::Hash384([8; 48]),
+                    tenrai_primitives::Hash384([7; 48]),
+                );
+                chain
+                    .store()
+                    .hold_package_export(tenrai_traidag_storage::PackageExportHold::new(
+                        locator,
+                        earlier,
+                        tenrai_primitives::Hash384([9; 48]),
+                    ))
+                    .unwrap();
+            };
+            let given_back = |chain: &crate::chain::bootstrap::ChainStore, when: &str| {
+                assert!(
+                    !chain.store().holds_package_export(),
+                    "{when}: hold in force"
+                );
+                assert_eq!(
+                    chain.store().package_export_hold().unwrap(),
+                    None,
+                    "{when}: the store releases the states the export kept"
+                );
+                assert!(
+                    !chain.store().holds_export_checkpoint(earlier),
+                    "{when}: the checkpoint an earlier version left goes"
+                );
+            };
             state.packages = PackageLane::new(Some(path.join("packages")));
             state.packages.refresh_due = false;
             state.packages.head_height = head.height();
-            state.packages.passed = Some(head);
 
+            // No end is due: the hold still goes.
+            left(&chain);
             export_passed(&node, &mut state, &work);
             assert!(!state.packages.exporting);
-            assert!(!chain.store().has_export_checkpoint(head.height()));
+            given_back(&chain, "nothing due");
+
+            // A newer end is due and waits for room: the hold of the earlier one goes.
+            left(&chain);
+            state.packages.passed = Some(head);
+            export_passed(&node, &mut state, &work);
+            assert!(!state.packages.exporting);
+            given_back(&chain, "a newer end due");
             assert_eq!(state.packages.passed, Some(head), "the end stays due");
             assert!(node.require_optional_ingress().is_ok());
         }

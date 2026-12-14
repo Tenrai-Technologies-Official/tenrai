@@ -22,6 +22,11 @@ pub(in crate::chain) use retirement::*;
 mod selector;
 use selector::*;
 
+pub(in crate::chain) fn remove_retired_import(slot: &Path) -> Result<(), SnapshotSlotError> {
+    remove_optional_owned_directory(&slot.join(super::bootstrap::IMPORTED_PACKAGE))?;
+    Ok(())
+}
+
 const DATA_DIRECTORY_LOCK: &str = "traidag.node.lock";
 const ACTIVE_SLOT_FILE: &str = "traidag.active";
 pub(crate) const SLOT_DIRECTORY: &str = "traidag.slots";
@@ -104,6 +109,12 @@ pub(super) struct ResumedSnapshotRecovery {
 pub(super) struct DataDirectoryLock {
     _file: ExclusiveFileLock,
     key: PathBuf,
+}
+
+impl DataDirectoryLock {
+    pub(super) fn directory(&self) -> &Path {
+        &self.key
+    }
 }
 
 #[derive(Debug, Error)]

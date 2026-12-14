@@ -784,6 +784,9 @@ mod precheck_wait;
 #[path = "state_release/held_nodes.rs"]
 mod held_nodes;
 
+#[path = "state_release/export_hold.rs"]
+mod export_hold;
+
 #[test]
 fn the_node_cache_takes_a_cut_when_its_share_is_applied() {
     let path = test_directory("state-release-cached-later");

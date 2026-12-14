@@ -218,12 +218,14 @@ All modes keep current state, private recovery data and certified snapshot
 bridges. Validators can run in any mode. Read `/v1/storage` for the actual
 history floors, including after snapshot bootstrap.
 
-A node that writes snapshot packages takes a checkpoint of its store at each
-epoch end, in a folder beside it named `traidag.rocks.export-<height>`. It holds
-links to the store's files, so it needs disk room only for the files the store
-rewrites while the package is written. The package is written from it, also after
-a restart. The checkpoint goes once the package is written, when a newer epoch
-end replaces it, or when the disk runs short of room.
+A node that writes snapshot packages reads each epoch end from its own store
+while it writes the package. A hold kept in the store keeps the states the
+package reads until the package is done, also across a restart, after which the
+export goes on from the segments it noted. The hold goes once the package is
+checked and served, when a newer epoch end is exported, or when the disk runs
+short of room; the store then releases those states at its normal pace. A
+folder `traidag.rocks.export-<height>` that an earlier version left beside the
+store is removed at a limited rate.
 
 `storage.cache` in `node.json` sets the memory for the RocksDB block cache, the
 decoded state cache and its shallow part for the upper trie levels. Without it the

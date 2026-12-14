@@ -20,6 +20,38 @@ impl TransferPins {
 }
 
 impl TraiDagStore {
+    // A restore retains the certified anchor separately. Continuous history starts at H+1.
+    fn transfer_anchor_available(
+        &self,
+        floor: u64,
+        height: u64,
+        manifest: Hash384,
+    ) -> Result<bool, StoreError> {
+        if floor <= height {
+            return Ok(true);
+        }
+        if height.checked_add(1) != Some(floor) || self.imported_continuation()?.is_none() {
+            return Ok(false);
+        }
+        let Some(marker) = self.recovered_snapshot_marker().map_err(|_| corrupt())? else {
+            return Ok(false);
+        };
+        let head = tenrai_traidag::FinalizedHead::decode_record(&marker.head_record())
+            .map_err(|_| corrupt())?;
+        if marker.manifest_commitment() != manifest || head.height() != height {
+            return Ok(false);
+        }
+        let id = self
+            .db
+            .get_cf(&self.cf(schema::CF_CUT_HEIGHT)?, height.to_be_bytes())?;
+        let verified = self.db.get_cf(
+            &self.cf(schema::CF_VERIFIED_FINALITY)?,
+            head.cut_id().as_bytes(),
+        )?;
+        Ok(id.as_deref() == Some(head.cut_id().as_bytes().as_slice())
+            && verified.as_deref() == Some(marker.head_record().as_slice()))
+    }
+
     /// Loads only one bounded local lease row; no peer input establishes snapshot trust.
     pub fn configure_retention_transfer_policy(
         &self,
@@ -53,7 +85,11 @@ impl TraiDagStore {
             .map_err(|_| corrupt())?;
         for pin in &mut pins.entries {
             if raw_floor > pin.tail_floor
-                || compact_floor > pin.compact_floor()
+                || !self.transfer_anchor_available(
+                    compact_floor,
+                    pin.compact_floor(),
+                    pin.manifest,
+                )?
                 || serving_floor > pin.tail_floor.saturating_sub(1)
                 || (!pin.tail_started
                     && (!self.retention_package_installed(pin.height, pin.manifest)?
@@ -93,7 +129,11 @@ impl TraiDagStore {
         if !self.retention_package_installed(height, manifest)?
             || self.retention_provider_rejected(height, manifest)?
             || self.read_body_history_floor().map_err(|_| corrupt())? > height.saturating_add(1)
-            || self.read_compact_history_floor().map_err(|_| corrupt())? > height
+            || !self.transfer_anchor_available(
+                self.read_compact_history_floor().map_err(|_| corrupt())?,
+                height,
+                manifest,
+            )?
             || self
                 .read_history_serving_anchor_floor()
                 .map_err(|_| corrupt())?

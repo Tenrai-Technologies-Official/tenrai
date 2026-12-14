@@ -34,6 +34,7 @@ fn responder() -> BootstrapPackageResponder {
         bridge_bytes: 0,
         stored_bridges: None,
         metadata_deferred: false,
+        refresh_after_publish: false,
         waiting: Vec::new(),
     }
 }

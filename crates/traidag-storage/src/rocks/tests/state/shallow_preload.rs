@@ -345,6 +345,39 @@ fn a_preload_beside_a_reading_cut_takes_turns_and_reads_the_same() {
 }
 
 #[test]
+fn a_cut_that_begins_after_the_batch_was_chosen_leaves_only_the_reads_made_charged() {
+    let Maps { path, store, .. } = store_with_maps("shallow-preload-switch", 10, 10);
+    while store.walk_steps_back() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let rate = u32::try_from(crate::rocks::cut_reads::WALK_READS_PER_SECOND).unwrap();
+    let slot = |nodes: u64| Duration::from_secs(nodes) / rate;
+    let (turn, take) = store.preload_turn(512);
+    assert!(!turn.takes_turns());
+    assert_eq!(take, 512, "no cut reads: the whole batch");
+    drop(turn);
+    let before = store.walk_pace.next_start();
+    let cut = store.reading_for_a_cut();
+    let (turn, take) = store.preload_turn(512);
+    let returned = Instant::now();
+    let after = store.walk_pace.next_start();
+    assert!(turn.takes_turns());
+    assert_eq!(take, BATCH_BESIDE_CUTS);
+    let rounding = Duration::from_micros(1);
+    assert!(
+        after + rounding >= before + slot(16),
+        "the reads made stay charged"
+    );
+    assert!(
+        after <= returned + slot(16) + rounding,
+        "the reads not made went back to the rate"
+    );
+    drop((turn, cut));
+    drop(store);
+    remove_test_directory(path);
+}
+
+#[test]
 fn the_preload_reads_at_most_its_rate_and_earns_no_credit_while_it_waits_elsewhere() {
     let pace = Pace {
         per_second: 1_000,

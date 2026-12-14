@@ -169,6 +169,7 @@ pub(super) fn history_target(bounds: &HistoryBounds, predecessor_height: u64) ->
         Some(bounds.retain_from),
         Some(predecessor_height),
         bounds.retention,
+        bounds.export_hold,
         pinned,
         index,
     ]

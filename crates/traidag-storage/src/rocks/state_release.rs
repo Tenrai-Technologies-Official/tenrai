@@ -4,6 +4,7 @@ use super::{
     TraiDagStore,
     history_retirement::NamedHeights,
     lock_index::stored_lock_index_height,
+    package_export_hold::held_export_floor,
     pending_releases::PendingReleases,
     schema,
     tsp2_rows::{tsp2_anchor_height, tsp2_anchor_key},
@@ -62,6 +63,8 @@ const MAX_PRIVATE_VALUE_CUTS_PER_INSTALL: usize = 16;
 /// Release old state in whole heights. Cap each install's batch to spread
 /// reclamation work across cuts.
 const MAX_EXPIRED_PER_INSTALL: usize = 196_608;
+/// Heights the floor rises at most per install where releases wait: twice the usual pace.
+const FLOOR_STEP: u64 = 2;
 /// The walk over a cut's changed paths reads its written nodes, what they replace and a margin
 /// for removed subtrees; past this the cut's releases are skipped and its old nodes stay.
 const RELEASE_WALK_NODES_PER_WRITE: usize = 8;
@@ -104,6 +107,8 @@ pub(super) struct StateHistory {
     provider: Mutex<provider::ProviderGate>,
     /// Serializes immutable package publication with filesystem cleanup and its database records.
     provider_packages: Mutex<()>,
+    /// Serializes the writes of a package export's hold, so a release never takes a newer one.
+    holding: Mutex<()>,
     /// Built from the stored releases at the first plan after opening, then kept up to date by
     /// every install.
     pending: Mutex<Option<PendingReleases>>,
@@ -239,6 +244,8 @@ struct HistoryBounds {
     holds_from: u64,
     /// The oldest state the local retention snapshot and unfinished exports still read.
     retention: Option<u64>,
+    /// The oldest state a package export that reads the live store still reads.
+    export_hold: Option<u64>,
     /// Every state from here on is complete; below it nodes may be gone.
     floor: u64,
     pins: BTreeMap<u64, usize>,
@@ -256,6 +263,7 @@ impl StateHistory {
         Self {
             provider: Mutex::new(provider::ProviderGate::default()),
             provider_packages: Mutex::new(()),
+            holding: Mutex::new(()),
             bounds: Mutex::new(HistoryBounds {
                 recent: false,
                 retires_cuts: false,
@@ -265,6 +273,7 @@ impl StateHistory {
                 index: stored_lock_index_height(db),
                 holds_from: 0,
                 retention: None,
+                export_hold: held_export_floor(db, floor),
                 floor,
                 pins: BTreeMap::new(),
                 genesis: BTreeSet::new(),
@@ -291,6 +300,36 @@ impl StateHistory {
 
     fn lock(&self) -> Result<MutexGuard<'_, HistoryBounds>, StateHistoryError> {
         self.bounds
+            .lock()
+            .map_err(|_| StateHistoryError::LockPoisoned)
+    }
+
+    /// Keeps every state from `floor` on, and from the floor held before where that is lower, and
+    /// returns the floor held before; fails when the state at `floor` is no longer complete.
+    pub(super) fn hold_export_from(&self, floor: u64) -> Result<Option<u64>, StateHistoryError> {
+        let mut bounds = self.lock()?;
+        if floor < bounds.floor {
+            return Err(StateHistoryError::Released {
+                height: floor,
+                floor: bounds.floor,
+            });
+        }
+        let previous = bounds.export_hold;
+        bounds.export_hold = Some(previous.map_or(floor, |held| held.min(floor)));
+        Ok(previous)
+    }
+
+    pub(super) fn set_export_hold(&self, floor: Option<u64>) -> Result<(), StateHistoryError> {
+        self.lock()?.export_hold = floor;
+        Ok(())
+    }
+
+    pub(super) fn export_hold(&self) -> Result<Option<u64>, StateHistoryError> {
+        Ok(self.lock()?.export_hold)
+    }
+
+    pub(super) fn export_hold_writes(&self) -> Result<MutexGuard<'_, ()>, StateHistoryError> {
+        self.holding
             .lock()
             .map_err(|_| StateHistoryError::LockPoisoned)
     }

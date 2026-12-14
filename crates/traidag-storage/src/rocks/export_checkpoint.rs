@@ -61,6 +61,7 @@ impl TraiDagStore {
         checkpoint.cut_reads = Arc::clone(&self.cut_reads);
         checkpoint.walk_turns = Arc::clone(&self.walk_turns);
         checkpoint.slow_syncs = Arc::clone(&self.slow_syncs);
+        checkpoint.walk_pace = Arc::clone(&self.walk_pace);
         #[cfg(any(test, feature = "test-support"))]
         {
             checkpoint.package_view_hook = Arc::clone(&self.package_view_hook);
@@ -92,6 +93,31 @@ impl TraiDagStore {
             }
         }
         Ok(())
+    }
+
+    /// The epoch end of a finished or partial checkpoint beside the store, which no export reads
+    /// any more.
+    pub fn leftover_export_checkpoint(&self) -> Result<Option<u64>, StoreError> {
+        let db = self.db.path();
+        let (Some(parent), Some(name)) = (db.parent(), db.file_name()) else {
+            return Ok(None);
+        };
+        let store = name.to_string_lossy();
+        for entry in fs::read_dir(parent)? {
+            let named = entry?.file_name();
+            let named = named.to_string_lossy();
+            if export_checkpoint_store_name(&named) != Some(store.as_ref()) {
+                continue;
+            }
+            let height = named
+                .rsplit_once(CHECKPOINT_INFIX)
+                .and_then(|(_, height)| height.get(..20))
+                .and_then(|height| height.parse().ok());
+            if height.is_some() {
+                return Ok(height);
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the store has a finished or partial checkpoint at `height`.

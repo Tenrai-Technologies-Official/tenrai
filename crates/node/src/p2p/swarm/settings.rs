@@ -224,9 +224,15 @@ fn configured_bootstrap_responder(
         .require_retention_provider()
         .map_err(io_other)?;
     let Some(package_dir) = &config.snapshot_package_dir else {
-        // A node that writes no packages keeps no checkpoint for one.
-        node.chain_store()
-            .map_err(host_error)?
+        // A node that writes no packages keeps no hold or checkpoint for one.
+        let chain = node.chain_store().map_err(host_error)?;
+        if let Some(hold) = chain.store().package_export_hold().map_err(io_other)? {
+            chain
+                .store()
+                .release_package_export_hold(hold.locator().height())
+                .map_err(io_other)?;
+        }
+        chain
             .store()
             .remove_export_checkpoints_except(None)
             .map_err(io_other)?;
@@ -330,9 +336,16 @@ pub(in crate::p2p) fn load_bootstrap_responder(
                 })
                 .is_ok()
     });
-    let responder = responder
+    let mut responder = responder
         .require_installations(chain.store())
         .map_err(io_other)?;
+    if let Err(error) = responder.include_import(
+        &chain,
+        &heads,
+        crate::chain::snapshot_limits::bootstrap_package_limits().map_err(io_other)?,
+    ) {
+        tracing::warn!(%error, "could not load the imported snapshot package");
+    }
     let responder = responder.with_stored_bridges(chain);
     tracing::info!(
         newest = ?responder.retention_package().map(|(target, _)| target.height()),
@@ -448,6 +461,9 @@ pub(in crate::p2p) fn check_snapshot_package(
         }
         store
             .record_retention_package_install(*height, *manifest)
+            .map_err(io_other)?;
+        store
+            .note_checked_replacement(*height, *manifest, *continuation)
             .map_err(io_other)?;
     }
     Ok(checked)

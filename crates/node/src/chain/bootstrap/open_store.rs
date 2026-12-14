@@ -385,6 +385,34 @@ impl ChainStore {
         self.store.sample_memory(include_table_readers)
     }
 
+    pub(crate) fn imported_package_path(&self) -> PathBuf {
+        self.database_path.join(IMPORTED_PACKAGE)
+    }
+
+    pub(crate) fn clean_retired_import(&self) -> std::io::Result<()> {
+        if self.store.import_retired().map_err(std::io::Error::other)? {
+            snapshot_slot::remove_retired_import(&self.database_path)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_imported_package(
+        &self,
+        limits: tenrai_traidag_storage::BootstrapBundlePackageLimits,
+    ) -> Result<LocalMaskedBootstrapBundlePackage, ChainStoreError> {
+        let path = persistence_mask_key_path(self._data_directory_lock.directory());
+        let key = load_persistence_mask_key(&path)
+            .map_err(|source| ChainStoreError::PersistenceMask { source })?;
+        Ok(LocalMaskedBootstrapBundlePackage::load(
+            self.imported_package_path(),
+            key.copy_bytes(),
+            self.genesis,
+            self.rules,
+            limits,
+        )?)
+    }
+
     /// Path to the active RocksDB store.
     pub fn database_path(&self) -> &Path {
         &self.database_path

@@ -73,6 +73,13 @@ pub(super) async fn stage_from_pinned_peer_bootstrap(
             .await
         {
             Ok(found) => {
+                segment_budget
+                    .admit_import(found.physical_bytes())
+                    .map_err(|_| {
+                        PeerBootstrapOpenError::Transport(std::io::Error::other(
+                            "insufficient free disk space for snapshot import",
+                        ))
+                    })?;
                 let providers = found.source_peers().to_vec();
                 let walked = retarget
                     .discovery

@@ -7,7 +7,7 @@ use super::{
     FinalizedStateLocator, FinalizedStateStoreError, FinalizedStateView, HistoryError,
     StateHistoryError, StateNodeReader, TraiDagStore,
 };
-use crate::RetainedWork;
+use crate::{AvailableWorkRecord, RetainedWork};
 use crate::{BootstrapMetadataAdmissionError, BootstrapMetadataReservation};
 use std::{
     cell::RefCell,
@@ -15,7 +15,7 @@ use std::{
 };
 use tenrai_primitives::Hash384;
 use tenrai_traidag::{
-    AnchorClosureSource, BootstrapContinuation, BootstrapContinuationError,
+    AnchorClosureSource, AvailabilityQueueEntry, BootstrapContinuation, BootstrapContinuationError,
     BootstrapContinuationLimits, BootstrapContinuationRecord, BootstrapContinuationRecordKind,
     EpochSnapshotOrigin, EpochState, EpochStateError, GenesisDescriptor, RuleSchedule,
     SnapshotFrameVisitError, SnapshotNamespace, SnapshotStateNodeCollectionError,
@@ -41,6 +41,11 @@ pub enum BootstrapContinuationExportError {
     RetainedWorkMissing { block_id: Hash384 },
     #[error("bootstrap continuation has no available work for live block {block_id}")]
     AvailableWorkMissing { block_id: Hash384 },
+    #[error("availability history of live block {block_id} does not rebuild its work: {source}")]
+    AvailableWorkHistory {
+        block_id: Hash384,
+        source: Box<crate::AvailableWorkRecordError>,
+    },
     #[error("bootstrap continuation has conflicting bytes for one {kind:?} record")]
     RecordConflict {
         kind: BootstrapContinuationRecordKind,
@@ -209,12 +214,7 @@ impl TraiDagStore {
                 &mut records,
             )?;
             let block_id = descriptor.block_id();
-            let work = self
-                .available_work_record(rules, block_id)?
-                .ok_or(BootstrapContinuationExportError::AvailableWorkMissing { block_id })?;
-            if work.entry() != *entry {
-                return Err(BootstrapContinuationExportError::AvailableWorkMissing { block_id });
-            }
+            let work = self.snapshot_available_work(rules, *entry)?;
             records.insert(
                 BootstrapContinuationRecordKind::AvailableWork,
                 block_id,
@@ -238,6 +238,33 @@ impl TraiDagStore {
         include_private_anchors(self, genesis, rules, &finalized, &mut records)?;
 
         records.finish()
+    }
+}
+
+impl TraiDagStore {
+    /// The work of an availability entry as the snapshot's cut held it: the live record while
+    /// the entry still waits, otherwise the same record made again from the availability history,
+    /// since a later cut that selects or retires the block deletes the live one.
+    pub(in crate::rocks) fn snapshot_available_work(
+        &self,
+        rules: RuleSchedule,
+        entry: AvailabilityQueueEntry,
+    ) -> Result<AvailableWorkRecord, BootstrapContinuationExportError> {
+        let block_id = entry.descriptor().block_id();
+        if let Some(work) = self.available_work_record(rules, block_id)?
+            && work.entry() == entry
+        {
+            return Ok(work);
+        }
+        let (header, body) = self
+            .historical_available_work(rules, block_id)?
+            .ok_or(BootstrapContinuationExportError::AvailableWorkMissing { block_id })?;
+        AvailableWorkRecord::new(entry, header, body, rules).map_err(|source| {
+            BootstrapContinuationExportError::AvailableWorkHistory {
+                block_id,
+                source: Box::new(source),
+            }
+        })
     }
 }
 

@@ -420,6 +420,15 @@ fn outputs_segments(files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u
         .count()
 }
 
+/// Whether the store holds the states the export of `head` reads.
+fn held_for(chain: &ChainStore, head: FinalizedHead) -> bool {
+    chain
+        .store()
+        .package_export_hold()
+        .unwrap()
+        .is_some_and(|hold| hold.locator().height() == head.height())
+}
+
 /// Interrupt after the requested segment count and check the staged files.
 fn stopped_export(
     chain: &ChainStore,
@@ -519,8 +528,8 @@ fn a_package_export_that_stops_goes_on_to_the_same_bytes() {
                 "{why}"
             );
             assert!(
-                chain.store().has_export_checkpoint(head.height()),
-                "{why}: the checkpoint stays until the package is checked"
+                held_for(chain, head),
+                "{why}: the hold stays until the package is checked"
             );
             checked_in_full(&written, genesis, rules, head);
             assert!(files_below(&written) == expected, "{why}: the same package");
@@ -576,14 +585,14 @@ fn a_package_export_that_stops_goes_on_to_the_same_bytes() {
         );
         names.push("changed".to_owned());
 
-        // Rebuild an invalid resumed package from its retained checkpoint.
+        // Rebuild an invalid resumed package while its hold keeps the states it reads.
         let rejected = dir("rejected");
         stopped_export(&chain, head, &rejected, 2);
         let written = export_snapshot_package(&chain, head, &rejected, &|| false)
             .unwrap()
             .unwrap();
         assert_eq!(chain.store().package_went_on_after_for_test(), 2);
-        assert!(chain.store().has_export_checkpoint(head.height()));
+        assert!(held_for(&chain, head));
         std::fs::remove_dir_all(&written).unwrap();
         let again = export_snapshot_package(&chain, head, &rejected, &|| false)
             .unwrap()
@@ -597,11 +606,39 @@ fn a_package_export_that_stops_goes_on_to_the_same_bytes() {
             files_below(&again) == expected,
             "the package written again is the same"
         );
-        assert!(
-            !chain.store().has_export_checkpoint(head.height()),
-            "a package written whole lets its checkpoint go"
+        assert_eq!(
+            chain.store().package_export_hold().unwrap(),
+            None,
+            "a package written whole lets its hold go"
         );
         names.push("rejected".to_owned());
+
+        // A hold of the same end that names another start, as after a start that read other
+        // committees or another continuation, leaves nothing a stopped export wrote usable.
+        let rebound = dir("rebound");
+        stopped_export(&chain, head, &rebound, 3);
+        let held = chain.store().package_export_hold().unwrap().unwrap();
+        chain
+            .store()
+            .hold_package_export(tenrai_traidag_storage::PackageExportHold::new(
+                held.locator(),
+                held.floor(),
+                tenrai_primitives::Hash384([7; 48]),
+            ))
+            .unwrap();
+        let written = export_snapshot_package(&chain, head, &rebound, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            chain.store().package_went_on_after_for_test(),
+            0,
+            "notes written under another hold start the export again"
+        );
+        assert!(
+            files_below(&written) == expected,
+            "the same after a new start"
+        );
+        names.push("rebound".to_owned());
 
         let foreign = dir("foreign");
         stopped_export(&chain, head, &foreign, 3);

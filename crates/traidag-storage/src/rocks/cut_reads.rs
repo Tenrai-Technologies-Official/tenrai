@@ -10,10 +10,16 @@ use std::time::{Duration, Instant};
 /// its readers read at once.
 const WALK_READS_BESIDE_CUTS: usize = 2;
 
-/// How long a walk's read waits while the node's durable writes are slow or the disk stalls.
+/// How long a walk's read waits while the disk stalls.
 const WALK_PAUSE_UNDER_PRESSURE: Duration = Duration::from_millis(5);
 
-/// How long walks keep that pace after a durable write of the store was slow.
+/// Nodes the walks of a store and its export checkpoints read a second at most, all together.
+pub(super) const WALK_READS_PER_SECOND: u64 = 10_000;
+
+/// Their rate for a while after a durable write of the store was slow.
+const WALK_READS_AFTER_SLOW_SYNC: u64 = 2_000;
+
+/// How long walks keep that rate after a durable write of the store was slow.
 const SLOW_SYNC_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Use Linux PSI `full avg10` (%). The walk itself can keep `some` high.
@@ -63,6 +69,78 @@ fn elapsed_millis() -> u64 {
     u64::try_from(SINCE.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// One read rate for a store and its export checkpoints; time spent waiting earns no burst.
+pub(super) struct WalkPace {
+    per_second: u64,
+    after_slow_sync: u64,
+    next: Mutex<Instant>,
+}
+
+impl Default for WalkPace {
+    fn default() -> Self {
+        Self::new(
+            measured_rate("TENRAI_WALK_READS_PER_SECOND").unwrap_or(WALK_READS_PER_SECOND),
+            measured_rate("TENRAI_WALK_READS_AFTER_SLOW_SYNC")
+                .unwrap_or(WALK_READS_AFTER_SLOW_SYNC),
+        )
+    }
+}
+
+impl WalkPace {
+    fn new(per_second: u64, after_slow_sync: u64) -> Self {
+        Self {
+            per_second: per_second.max(1),
+            after_slow_sync: after_slow_sync.max(1),
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn start_at(&self, nodes: usize, slowed: bool, now: Instant) -> Instant {
+        let rate = if slowed {
+            self.after_slow_sync
+        } else {
+            self.per_second
+        };
+        let slot = Duration::from_secs_f64(nodes as f64 / rate as f64);
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = (*next).max(now);
+        *next = start + slot;
+        start
+    }
+
+    fn take(&self, nodes: usize, slowed: bool) {
+        let now = Instant::now();
+        let start = self.start_at(nodes, slowed, now);
+        if start > now {
+            std::thread::sleep(start - now);
+        }
+    }
+
+    /// Gives back the slot of reads charged and not made, at the higher rate, so never more
+    /// than they were charged.
+    pub(super) fn give_back(&self, nodes: usize) {
+        let rate = self.per_second.max(self.after_slow_sync);
+        let slot = Duration::from_secs_f64(nodes as f64 / rate as f64);
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(earlier) = next.checked_sub(slot) {
+            *next = earlier;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_start(&self) -> Instant {
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn measured_rate(name: &str) -> Option<u64> {
+    crate::measurement_text(name)?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|rate| *rate > 0)
+}
+
 /// The turns long walks of a view take to read while a cut reads.
 #[derive(Default)]
 pub(super) struct WalkTurns {
@@ -94,11 +172,16 @@ impl TraiDagStore {
     }
 
     /// Hold the guard for one read. Cut processing limits concurrent walk reads.
-    /// Slow writes and disk stalls delay each read even between cuts.
     pub(crate) fn walk_turn(&self) -> WalkTurn<'_> {
-        if self.walk_steps_back() {
+        self.walk_turn_for(1)
+    }
+
+    /// The same for `nodes` reads, which all walks take from one rate, lower after a slow write.
+    pub(crate) fn walk_turn_for(&self, nodes: usize) -> WalkTurn<'_> {
+        if disk_stalled() {
             std::thread::sleep(WALK_PAUSE_UNDER_PRESSURE);
         }
+        self.walk_pace.take(nodes, self.walk_steps_back());
         self.step_aside_for_cuts();
         if !self.walks_take_turns() {
             return WalkTurn { turns: None };
@@ -115,10 +198,9 @@ impl TraiDagStore {
         WalkTurn { turns: Some(turns) }
     }
 
-    /// Whether a walk's reads wait a moment now: for a while after a slow durable write of the
-    /// store, and while the whole disk stalls.
+    /// Whether walks read at their lower rate: for a while after a slow durable write of the store.
     pub(crate) fn walk_steps_back(&self) -> bool {
-        self.slow_syncs.within(SLOW_SYNC_BACKOFF) || disk_stalled()
+        self.slow_syncs.within(SLOW_SYNC_BACKOFF)
     }
 
     /// Whether a walk's reads take turns now: while a cut is read, checked or installed.

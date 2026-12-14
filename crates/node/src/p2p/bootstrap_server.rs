@@ -6,9 +6,11 @@ use super::bootstrap_wire::{
     MAX_BOOTSTRAP_BRIDGE_BYTES, MAX_BOOTSTRAP_BRIDGE_HOPS, artifact_descriptor_for_bytes,
     bootstrap_checkpoint_id, compare_snapshot_bridge_descriptors,
 };
+mod imported;
 #[path = "bootstrap_server/registry.rs"]
 pub(super) mod registry;
 mod transfers;
+use imported::PackageSource;
 pub(crate) use transfers::TransferProgress;
 pub(super) use transfers::acknowledge_transfer;
 #[cfg(test)]
@@ -54,6 +56,7 @@ pub(crate) struct BootstrapPackageResponder {
     /// The local store: every bridge it holds is offered and served as it is asked for.
     stored_bridges: Option<ChainStore>,
     metadata_deferred: bool,
+    refresh_after_publish: bool,
     /// Packages awaiting a full local check.
     waiting: Vec<PathBuf>,
 }
@@ -74,7 +77,7 @@ impl From<GenesisDescriptor> for BootstrapNetwork {
 }
 
 struct ServedBootstrapPackage {
-    package: BootstrapBundlePackage,
+    package: PackageSource,
     offer: BootstrapOffer,
     target: FinalizedHead,
     request: BootstrapOfferRequest,
@@ -126,6 +129,7 @@ impl BootstrapPackageResponder {
             bridge_bytes: 0,
             stored_bridges: None,
             metadata_deferred: false,
+            refresh_after_publish: false,
             waiting: Vec::new(),
         }
     }
@@ -260,6 +264,7 @@ impl BootstrapPackageResponder {
             bridge_bytes: 0,
             stored_bridges: None,
             metadata_deferred: loaded.metadata_deferred,
+            refresh_after_publish: false,
             waiting: loaded.waiting,
         };
         for package in loaded.verified {
@@ -288,7 +293,12 @@ impl BootstrapPackageResponder {
     ) -> Result<(), BootstrapPackageResponderError> {
         let package = BootstrapBundlePackage::load(root, genesis, rules, package_limits)?;
         let verified = package.verify(checkpoint, &[], semantic_limits)?;
-        self.insert_verified_package_parts(package, genesis, checkpoint, verified.head())
+        self.insert_verified_package_parts(
+            PackageSource::Export(Box::new(package)),
+            genesis,
+            checkpoint,
+            verified.head(),
+        )
     }
 
     fn insert_preverified_package(
@@ -297,12 +307,17 @@ impl BootstrapPackageResponder {
         genesis: GenesisDescriptor,
     ) -> Result<(), BootstrapPackageResponderError> {
         let (package, checkpoint, target) = package.into_parts();
-        self.insert_verified_package_parts(package, genesis, checkpoint, target)
+        self.insert_verified_package_parts(
+            PackageSource::Export(Box::new(package)),
+            genesis,
+            checkpoint,
+            target,
+        )
     }
 
     fn insert_verified_package_parts(
         &mut self,
-        package: BootstrapBundlePackage,
+        package: PackageSource,
         genesis: GenesisDescriptor,
         checkpoint: TrustedFinalizedCheckpoint,
         target: FinalizedHead,
@@ -407,6 +422,9 @@ impl BootstrapPackageResponder {
         store: &tenrai_traidag_storage::TraiDagStore,
     ) -> Result<Self, tenrai_traidag_storage::StoreError> {
         let _lifecycle = store.retention_package_lifecycle()?;
+        let replacing = store.imported_continuation()?.is_some();
+        let checked = store.checked_replacement()?;
+        let mut candidate = None;
         for served in std::mem::take(&mut self.packages) {
             let height = served.target.height();
             let manifest = served.package.manifest_commitment();
@@ -414,11 +432,36 @@ impl BootstrapPackageResponder {
                 continue;
             }
             match store.installed_retention_manifest(height)? {
-                Some(id) if id == manifest => self.packages.push(served),
+                Some(id) if id == manifest => {
+                    if replacing
+                        && let PackageSource::Export(package) = &served.package
+                        && checked != Some((height, manifest, package.continuation().commitment()))
+                    {
+                        if candidate
+                            .as_ref()
+                            .is_none_or(|(newest, _)| height > *newest)
+                        {
+                            candidate = Some((height, package.root().to_path_buf()));
+                        }
+                        continue;
+                    }
+                    self.packages.push(served);
+                }
                 Some(_) => {}
                 // A restart can fall between directory publication and the database write.
-                None => self.waiting.push(served.package.root().to_path_buf()),
+                None => {
+                    if let PackageSource::Export(package) = &served.package {
+                        self.waiting.push(package.root().to_path_buf());
+                    }
+                }
             }
+        }
+        if let Some((height, path)) = candidate
+            && self
+                .retention_package()
+                .is_none_or(|(head, _)| height > head.height())
+        {
+            self.waiting.insert(0, path);
         }
         Ok(self)
     }
@@ -660,12 +703,17 @@ impl BootstrapPackageResponder {
                     .segment(namespace, index)
                     .ok_or(false)?;
                 request.require_segment(descriptor).map_err(|_| false)?;
+                let PackageSource::Export(export) = &package.package else {
+                    return package
+                        .package
+                        .imported_chunk(request, descriptor, offset, length);
+                };
                 let mut checked = package.delivered_segments.lock().map_err(|_| true)?;
                 let fresh = checked
                     .get(&descriptor.segment_root())
                     .is_some_and(|when| when.elapsed() < Duration::from_secs(60));
                 if !fresh {
-                    let segment = package.package.load_segment(descriptor).map_err(|_| true)?;
+                    let segment = export.load_segment(descriptor).map_err(|_| true)?;
                     let chunk = Self::range(segment.bytes(), offset, length).map_err(|_| false)?;
                     if checked.len() >= 1_024 {
                         checked.clear();
@@ -674,8 +722,7 @@ impl BootstrapPackageResponder {
                     chunk
                 } else {
                     drop(checked);
-                    package
-                        .package
+                    export
                         .load_segment_range(
                             descriptor,
                             request.offset(),

@@ -122,6 +122,10 @@ fn newest_stored_links(
     let mut kept = store.retained_transfer_packages()?;
     if let Some((height, _)) = store.retained_provider_package()? {
         kept.push(height);
+    } else if let Some(anchor) = chain.recovery_snapshot_anchor()
+        && store.imported_continuation()?.is_some()
+    {
+        kept.push(anchor.height());
     }
     kept.sort_unstable();
     kept.dedup();

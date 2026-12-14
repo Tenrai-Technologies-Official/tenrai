@@ -394,8 +394,7 @@ pub(super) fn discard_owned_local_root(
 
 impl LocalMaskedBootstrapBundlePackage {
     /// Opens a local cache; missing or plain layouts are rejected.
-    #[cfg(test)]
-    pub(crate) fn load(
+    pub fn load(
         root: impl AsRef<Path>,
         mask_key: [u8; 32],
         genesis: GenesisDescriptor,
@@ -524,15 +523,17 @@ impl LocalMaskedBootstrapBundlePackage {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_segment(
+    /// Reads one declared segment and verifies its commitment before returning the bytes.
+    pub fn load_segment(
         &self,
         descriptor: SegmentDescriptor,
     ) -> Result<SnapshotSegment, LocalMaskedBootstrapBundlePackageError> {
-        if !self.manifest.segments().contains(&descriptor) {
-            return Err(LocalMaskedBootstrapBundlePackageError::Package(
-                BootstrapBundlePackageError::UndeclaredSegment,
-            ));
+        if self
+            .manifest
+            .segment(descriptor.namespace(), descriptor.index())
+            != Some(descriptor)
+        {
+            return Err(BootstrapBundlePackageError::UndeclaredSegment.into());
         }
         self.load_manifest_segment(descriptor)
     }

@@ -47,6 +47,14 @@ impl RecoverySegmentBudget {
         Ok(budget)
     }
 
+    // Restoring the database can no longer reclaim the download as scratch space.
+    pub(super) fn admit_import(
+        &mut self,
+        retained: u64,
+    ) -> Result<(), BootstrapSegmentAdmissionError> {
+        self.reserve_write_bytes(retained)
+    }
+
     pub(super) const fn has_verified_progress(&self) -> bool {
         self.verified_progress
     }

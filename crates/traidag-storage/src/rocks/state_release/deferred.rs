@@ -27,7 +27,7 @@ const BUSY_PAUSE: Duration = Duration::from_millis(50);
 /// counts as stuck: some three minutes at the target rate.
 const STALL_INSTALLS: u64 = 64;
 /// Due heights past which the job counts as too slow for this node: two epochs.
-pub(super) const MAX_DUE_HEIGHTS: u64 = 1_024;
+const MAX_DUE_HEIGHTS: u64 = 1_024;
 
 /// Reasons for returning release expiry to cut installs.
 const ENDED: u8 = 1;
@@ -43,6 +43,9 @@ pub(super) struct Deferred {
     log: Mutex<Log>,
     changed: Condvar,
     deletes_per_write: AtomicUsize,
+    /// Due heights past which the job counts as too slow: `MAX_DUE_HEIGHTS` unless a test sets
+    /// fewer.
+    max_due: AtomicU64,
     /// How fast the job deletes; no limit unless a measurement sets one.
     pace: pace::Pace,
     /// Parts the job has written, and what the installs saw of it: the count at their last look
@@ -121,6 +124,7 @@ impl Default for Deferred {
             log: Mutex::new(Log::default()),
             changed: Condvar::new(),
             deletes_per_write: AtomicUsize::new(DELETES_PER_WRITE),
+            max_due: AtomicU64::new(MAX_DUE_HEIGHTS),
             pace: pace::Pace::new(0),
             parts: AtomicU64::new(0),
             parts_seen: AtomicU64::new(0),
@@ -155,6 +159,11 @@ impl Log {
 }
 
 impl Deferred {
+    /// Due heights past which the job counts as too slow for this node.
+    pub(super) fn max_due(&self) -> u64 {
+        self.max_due.load(Ordering::Relaxed)
+    }
+
     pub(super) fn completed_writes(&self) -> u64 {
         self.parts.load(Ordering::Relaxed)
     }
@@ -181,7 +190,7 @@ impl Deferred {
         self.idle_installs.store(idle, Ordering::Release);
         if idle >= STALL_INSTALLS {
             self.hand_back(STALLED);
-        } else if due > MAX_DUE_HEIGHTS {
+        } else if due > self.max_due() {
             self.hand_back(BEHIND);
         }
         self.running()
@@ -713,6 +722,13 @@ impl TraiDagStore {
         deferred.deletes_per_write.store(deletes, Ordering::Relaxed);
         deferred.pace.set(0);
         deferred.running.store(true, Ordering::Release);
+    }
+
+    /// Sets the due heights past which the job hands expiry back and installs look past empty
+    /// heights.
+    pub(in crate::rocks) fn limit_due_heights_for_test(&self, heights: u64) {
+        let deferred = &self.state_history.deferred;
+        deferred.max_due.store(heights, Ordering::Relaxed);
     }
 
     /// Expires all due heights and returns their count.

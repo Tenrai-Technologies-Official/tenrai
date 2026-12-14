@@ -85,6 +85,8 @@ mod shallow_preload;
 pub use shallow_preload::{NewestRoots, ShallowPreload};
 mod shallow_saved;
 pub use shallow_saved::SavedShallow;
+mod package_export_hold;
+pub use package_export_hold::PackageExportHold;
 mod package_map_walk;
 #[path = "retention/pending_releases.rs"]
 mod pending_releases;
@@ -178,9 +180,6 @@ mod lock_index_tests;
 #[path = "tests/install/logged_writes.rs"]
 mod logged_writes_tests;
 #[cfg(test)]
-#[path = "tests/install/unsynced_barrier.rs"]
-mod unsynced_barrier_tests;
-#[cfg(test)]
 #[path = "tests/state/node_cache.rs"]
 mod node_cache_tests;
 #[cfg(test)]
@@ -219,6 +218,9 @@ mod state_node_frames_tests;
 mod state_release_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "tests/install/unsynced_barrier.rs"]
+mod unsynced_barrier_tests;
 #[cfg(test)]
 #[path = "tests/validator/validator_journal.rs"]
 mod validator_journal_tests;

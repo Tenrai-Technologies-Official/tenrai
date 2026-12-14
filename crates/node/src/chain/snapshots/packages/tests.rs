@@ -148,6 +148,14 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
         nothing_staged(&root),
         "the staged part of the package is gone"
     );
+    assert!(
+        chain
+            .store()
+            .package_export_hold()
+            .unwrap()
+            .is_some_and(|hold| hold.locator().height() == end),
+        "the hold keeps what the export reads for the restart"
+    );
     // An export that starts while the node stops ends before it writes anything.
     let error = export_snapshot_package(&chain, due, &root, &|| false).unwrap_err();
     assert!(error.to_string().contains("the node stops"), "{error}");
@@ -171,6 +179,11 @@ fn a_node_that_stops_ends_its_package_export_and_writes_it_again_after_the_resta
     .unwrap();
     assert!(package_written(&root, end) && nothing_staged(&root));
     assert!(missed_package_end(&chain, &root, end).is_none());
+    assert_eq!(
+        chain.store().package_export_hold().unwrap(),
+        None,
+        "the hold goes with the package written whole"
+    );
 }
 
 #[test]
@@ -224,9 +237,10 @@ fn a_disk_short_of_room_stops_the_package_export_and_takes_back_its_staging() {
         fs::symlink_metadata(staging_root(&root).unwrap()).is_err(),
         "the staged part of the package is gone"
     );
-    assert!(
-        chain.store().has_export_checkpoint(end),
-        "the checkpoint stays for the disk guard to keep or take back"
+    assert_eq!(
+        chain.store().package_export_hold().unwrap(),
+        None,
+        "the hold goes, so the store releases the states the export kept"
     );
 
     // Cuts go on, and with room again the package is written whole.

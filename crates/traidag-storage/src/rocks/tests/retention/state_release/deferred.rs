@@ -404,6 +404,174 @@ fn a_pin_holds_the_floor_while_the_job_expires() {
     remove(paths, chains);
 }
 
+/// Due heights past which the job hands expiry back in the tests that go past it, far fewer than
+/// a node allows so that they take few cuts.
+const DUE_LIMIT: u64 = 16;
+
+fn limit_due(chains: &[Chain; 2]) {
+    for chain in chains {
+        chain.store().limit_due_heights_for_test(DUE_LIMIT);
+    }
+}
+
+fn drain_cut(chains: &mut [Chain; 2], step: &mut u64) {
+    let before = chains[1].store().state_history_floor();
+    for chain in chains.iter_mut() {
+        quiet_cut(chain, *step);
+    }
+    *step += 1;
+    let floor = chains[1].store().state_history_floor();
+    assert!(
+        floor <= before + 2,
+        "the floor went from {before} to {floor} in one install"
+    );
+    assert_eq!(chains[0].store().state_history_floor(), floor);
+    assert_eq!(chains[1].store().deferred_expiry_handed_back(), None);
+}
+
+/// Once a hold over more heights than the job may have due goes, the floor follows in steps,
+/// through a restart and a newer pin, and the job keeps expiry.
+#[test]
+fn a_hold_past_the_due_limit_drains_in_steps() {
+    let (paths, mut chains) = pair("state-release-long-hold", 64);
+    limit_due(&chains);
+    for chain in &mut chains {
+        first_cut(chain);
+    }
+    let stores = chains.each_ref().map(|chain| chain.store().clone());
+    let pins = stores
+        .each_ref()
+        .map(|store| store.pin_state_history(1).unwrap());
+    let mut step = 16;
+    while chains[0].height() < 40 {
+        for chain in &mut chains {
+            quiet_cut(chain, step);
+        }
+        step += 1;
+    }
+    assert_eq!(chains[1].store().state_history_floor(), 1);
+    drop(pins);
+    drop(stores);
+    for _ in 0..6 {
+        drain_cut(&mut chains, &mut step);
+    }
+    let floor = chains[1].store().state_history_floor();
+    assert!(floor > 1, "the floor stayed at the hold");
+    for (chain, path) in chains.iter_mut().zip(&paths) {
+        chain.reopen(path);
+        chain.store().keep_recent_state_history_for_test();
+    }
+    chains[1].store().defer_state_expiry_for_test(64);
+    limit_due(&chains);
+    assert_eq!(chains[1].store().state_history_floor(), floor);
+    for _ in 0..4 {
+        drain_cut(&mut chains, &mut step);
+    }
+    let newer = chains[1].store().state_history_floor() + 8;
+    let stores = chains.each_ref().map(|chain| chain.store().clone());
+    let pins = stores
+        .each_ref()
+        .map(|store| store.pin_state_history(newer).unwrap());
+    for _ in 0..6 {
+        drain_cut(&mut chains, &mut step);
+    }
+    assert_eq!(chains[1].store().state_history_floor(), newer);
+    drop(pins);
+    drop(stores);
+    let mut installs = 0;
+    while chains[1].store().state_history_floor() + 2 < chains[1].height() {
+        drain_cut(&mut chains, &mut step);
+        installs += 1;
+    }
+    assert!(installs > 20, "the rest went in {installs} installs");
+    same_history(&chains[0], &chains[1], "after the hold");
+    remove(paths, chains);
+}
+
+/// A cut that changes no state, so its height holds no release, then a floor one below the head.
+fn still_cut(chain: &mut Chain) {
+    chain.cut((&[], &[]), (&[], &[]));
+    let height = chain.height();
+    chain.store().retain_state_history_from(height - 1, 0);
+}
+
+/// A release far above the cursor with only empty heights before it: once the hold below goes,
+/// the install moves the cursor up to it and leaves two heights due, and a pin among the empty
+/// heights keeps the cursor one past the floor.
+#[test]
+fn a_release_behind_empty_heights_leaves_two_heights_due() {
+    let (paths, mut chains) = pair("state-release-sparse", 64);
+    limit_due(&chains);
+    for chain in &mut chains {
+        first_cut(chain);
+    }
+    let stores = chains.each_ref().map(|chain| chain.store().clone());
+    let pins = stores
+        .each_ref()
+        .map(|store| store.pin_state_history(1).unwrap());
+    for chain in &mut chains {
+        while chain.height() < 29 {
+            still_cut(chain);
+        }
+        quiet_cut(chain, 16);
+        while chain.height() < 60 {
+            still_cut(chain);
+        }
+    }
+    drop(pins);
+    chains[1].holding = true;
+    for chain in &mut chains {
+        still_cut(chain);
+    }
+    for chain in &chains {
+        assert_eq!(chain.store().state_history_floor(), 31);
+    }
+    assert_eq!(chains[1].store().release_cursor().unwrap(), 30);
+    chains[1].holding = false;
+    chains[1].store().expire_deferred_for_test();
+    same_history(&chains[0], &chains[1], "after the first gap");
+
+    let pins = stores
+        .each_ref()
+        .map(|store| store.pin_state_history(31).unwrap());
+    for chain in &mut chains {
+        while chain.height() < 70 {
+            still_cut(chain);
+        }
+        quiet_cut(chain, 17);
+        while chain.height() < 110 {
+            still_cut(chain);
+        }
+    }
+    let inside = stores
+        .each_ref()
+        .map(|store| store.pin_state_history(50).unwrap());
+    drop(pins);
+    chains[1].holding = true;
+    for chain in &mut chains {
+        still_cut(chain);
+    }
+    for chain in &chains {
+        assert_eq!(chain.store().state_history_floor(), 50);
+        assert_eq!(chain.store().release_cursor().unwrap(), 51);
+    }
+    drop(inside);
+    drop(stores);
+    for chain in &mut chains {
+        still_cut(chain);
+    }
+    assert_eq!(chains[1].store().state_history_floor(), 72);
+    assert_eq!(chains[1].store().release_cursor().unwrap(), 71);
+    chains[1].holding = false;
+    chains[1].store().expire_deferred_for_test();
+    for chain in &mut chains {
+        still_cut(chain);
+    }
+    assert_eq!(chains[1].store().deferred_expiry_handed_back(), None);
+    same_history(&chains[0], &chains[1], "after the second gap");
+    remove(paths, chains);
+}
+
 #[test]
 fn a_job_on_its_own_thread_catches_up_and_hands_expiry_back_when_it_stops() {
     let paths = [
@@ -559,16 +727,17 @@ fn a_job_on_a_store_without_releases_below_it_goes_on() {
     let path = test_directory("state-release-from-a-snapshot");
     let mut chain = Chain::open(&path);
     chain.store().keep_recent_state_history_for_test();
+    chain.store().limit_due_heights_for_test(DUE_LIMIT);
     first_cut(&mut chain);
-    for step in 16..1_120 {
+    for step in 16..56 {
         quiet_cut(&mut chain, step);
     }
     let reached = chain.store().release_cursor().unwrap();
-    assert!(reached > 1_024, "the installs expired up to {reached}");
+    assert!(reached > DUE_LIMIT, "the installs expired up to {reached}");
     chain.store().forget_release_cursor_for_test();
     chain.deferred = true;
     chain.store().defer_state_expiry_for_test(64);
-    for step in 1_120..1_124 {
+    for step in 56..60 {
         quiet_cut(&mut chain, step);
     }
     assert_eq!(chain.store().deferred_expiry_handed_back(), None);
