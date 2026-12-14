@@ -172,9 +172,161 @@ fn a_pruned_provider_can_export_the_latest_epoch_end_after_activation() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// An export of the epoch end after an activation that stops after its first segment goes on after
+/// a restart: the node adds more cuts than its state history keeps and cleans up meanwhile, yet the
+/// hold keeps the state, the committee's origin cut stays, and the finished package checks out.
+#[test]
+fn a_pruned_provider_finishes_an_export_it_stopped_after_a_restart_and_cleanup() {
+    use crate::chain::snapshot_packages::{SnapshotPackageExportError, remove_interrupted_package};
+    use tenrai_traidag_storage::{SnapshotExportError, SnapshotPackageWriteError};
+
+    const SMALL_SEGMENT_BYTES: usize = 2_048;
+    let _guard = exclusive();
+    let fixture = short_day_fixture();
+    let path = directory("pruned-epoch-end-resume");
+    let packages = directory("pruned-epoch-end-resume-packages");
+    let storage = Kind::Pruned.storage();
+    let mut node = engine(&path, &fixture, storage);
+    node.keep_state_history_cuts(64);
+    node.chain()
+        .store()
+        .keep_private_values_for_test(SHORT_VALUE_WINDOW);
+    let mut coin = Coin {
+        outpoint: fixture.outpoint,
+        amount: fixture.amount,
+        spendable: true,
+    };
+    grow_to(&mut node, DAY_CUTS - 1);
+    crate::chain::snapshot_bridge_tests::store_bridge(node.chain(), DAY_CUTS - 1);
+    for epoch in 1..3 {
+        grow_to(&mut node, epoch * DAY_CUTS + 1);
+        let (transaction, change) = heartbeat(&node, &coin, &fixture.owner);
+        mine(&mut node, vec![transaction]);
+        while !holds(&node, change.outpoint) {
+            node.advance().unwrap();
+        }
+        coin = change;
+        let end = (epoch + 1) * DAY_CUTS - 1;
+        grow_to(&mut node, end);
+        crate::chain::snapshot_bridge_tests::store_bridge(node.chain(), end);
+    }
+    let end = node.chain().finalized_head().unwrap();
+    grow_to(&mut node, end.height() + 4);
+    drop(node);
+
+    let origin = DAY_CUTS - 2;
+    let held = |chain: &ChainStore| {
+        chain
+            .store()
+            .package_export_hold()
+            .unwrap()
+            .is_some_and(|hold| hold.locator().height() == end.height())
+    };
+    let chain = open(&path, &fixture);
+    chain
+        .store()
+        .keep_private_values_for_test(SHORT_VALUE_WINDOW);
+    chain
+        .store()
+        .cap_package_segments_for_test(SMALL_SEGMENT_BYTES);
+    passes_under(&chain, short_day_policy(), retention_limits().unwrap());
+    chain.store().stop_package_after_segments_for_test(1);
+    let stopped = export_snapshot_package(&chain, end, &packages, &|| false);
+    chain.store().stop_package_after_segments_for_test(0);
+    assert!(
+        matches!(
+            stopped,
+            Err(SnapshotPackageExportError::Package(
+                SnapshotPackageWriteError::Snapshot(SnapshotExportError::Stopping)
+            ))
+        ),
+        "the export stops after its first segment: {stopped:?}"
+    );
+    assert!(held(&chain), "the stopped export keeps its hold");
+    drop(chain);
+
+    let mut node = engine(&path, &fixture, storage);
+    node.keep_state_history_cuts(64);
+    node.chain()
+        .store()
+        .keep_private_values_for_test(SHORT_VALUE_WINDOW);
+    grow_to(&mut node, end.height() + 4 + 3 * 64);
+    drop(node);
+
+    let chain = open(&path, &fixture);
+    let store = chain.store();
+    store.keep_private_values_for_test(SHORT_VALUE_WINDOW);
+    store.cap_package_segments_for_test(SMALL_SEGMENT_BYTES);
+    passes_under(&chain, short_day_policy(), retention_limits().unwrap());
+    assert!(
+        held(&chain),
+        "the hold outlasts the restart and the cleanup"
+    );
+    assert!(
+        store.state_history_floor() <= end.height(),
+        "the state of the epoch end stays: floor {}",
+        store.state_history_floor()
+    );
+    assert!(
+        store.history_retirement_held().unwrap().contains(&origin),
+        "the origin of the committee stays"
+    );
+    remove_interrupted_package(&packages).unwrap();
+    let written = export_snapshot_package(&chain, end, &packages, &|| false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store.package_went_on_after_for_test() >= 1,
+        "the export goes on from the segment it wrote"
+    );
+
+    let (genesis, rules) = (chain.genesis(), chain.rules());
+    let package = BootstrapBundlePackage::open(
+        &written,
+        genesis,
+        rules,
+        bootstrap_package_limits().unwrap(),
+    )
+    .unwrap();
+    let bridge_limits = CertifiedSnapshotBridgeLimits::standard();
+    let mut anchor = crate::chain::snapshot_bridge_tests::genesis_anchor(&chain);
+    let bridges = store
+        .load_rooted_certified_snapshot_bridge_path_from_anchor(
+            genesis,
+            rules,
+            anchor,
+            bridge_limits,
+        )
+        .unwrap();
+    let mut committees = Vec::new();
+    for stored in bridges {
+        let (next, proven) = stored
+            .bridge()
+            .verify_committees_from_anchor(rules, genesis, anchor, bridge_limits)
+            .unwrap();
+        anchor = next;
+        committees.extend(proven);
+    }
+    let recovered = package
+        .verify(
+            anchor.trusted_checkpoint(),
+            &committees,
+            snapshot_semantic_limits().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(recovered.head(), end);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&packages);
+    let mut staging = packages.file_name().unwrap().to_os_string();
+    staging.push(".staging");
+    let _ = std::fs::remove_dir_all(packages.with_file_name(staging));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// While no successor covers enough stake the committee stays with its origin: old cuts retire past
-/// it, that one cut stays by itself, and a restart keeps it. A heartbeat brings a successor, and
-/// the origin goes when the head and the last exportable epoch end no longer need it.
+/// it, that one cut stays by itself, and a restart keeps it. A heartbeat brings a successor; the
+/// origin stays while the epoch end before the activation can still be exported and goes once the
+/// state floor passes that epoch end, within a bounded number of cuts.
 #[test]
 #[ignore = "acceptance: seven short days; minutes in a release build"]
 fn a_cut_an_extended_committee_names_stays_alone_and_goes_after_it() {
@@ -231,7 +383,37 @@ fn a_cut_an_extended_committee_names_stays_alone_and_goes_after_it() {
     }
     let head = node.chain().finalized_head().unwrap().height();
     let activation = next_epoch_start(next_epoch_start(head));
+    let last_end = activation - 1;
     grow_to(&mut node, activation + REGISTRATION_WINDOW_HEIGHTS);
+    let floor = node.chain().store().state_history_floor();
+    drop(node);
+
+    if floor <= last_end {
+        let chain = open(&path, &fixture);
+        passes_under(&chain, short_day_policy(), limits);
+        let held = chain.store().history_retirement_held().unwrap();
+        assert!(
+            held.contains(&origin),
+            "the state of the epoch end {last_end} stands from {floor} on, so its origin stays: {held:?}"
+        );
+        assert!(chain.store().cut_id_at_height(origin).unwrap().is_some());
+        drop(chain);
+    }
+
+    let mut node = engine(&path, &fixture, storage);
+    node.chain()
+        .store()
+        .keep_private_values_for_test(SHORT_VALUE_WINDOW);
+    let from = node.chain().finalized_head().unwrap().height();
+    while node.chain().store().state_history_floor() <= last_end {
+        node.advance().unwrap();
+        let added = node.chain().finalized_head().unwrap().height() - from;
+        assert!(
+            added <= 2 * REGISTRATION_WINDOW_HEIGHTS,
+            "the floor stays at {} after {added} more cuts",
+            node.chain().store().state_history_floor()
+        );
+    }
     drop(node);
 
     let chain = open(&path, &fixture);
