@@ -399,7 +399,36 @@ pub(in crate::chain) fn reset_database_layout(
     data_dir: &Path,
 ) -> Result<Vec<PathBuf>, SnapshotSlotError> {
     let lock = acquire_data_directory_lock(data_dir)?;
+    reset_locked(lock.key.as_path())
+}
+
+/// The reset a fresh node's snapshot start falls back to. Under the same lock as the reset, it
+/// leaves a data directory alone in which a journal, a selected slot, a store retirement or a
+/// store appeared; a reset that broke off goes on. Returns what it removed, if it reset.
+pub(in crate::chain) fn reset_fresh_database_layout(
+    data_dir: &Path,
+) -> Result<Option<Vec<PathBuf>>, SnapshotSlotError> {
+    let lock = acquire_data_directory_lock(data_dir)?;
     let data_dir = lock.key.as_path();
+    if !present(&reset_marker_path(data_dir))? {
+        match require_fresh_bootstrap_target(data_dir) {
+            Ok(()) => {}
+            Err(SnapshotSlotError::BootstrapTargetNotFresh) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    reset_locked(data_dir).map(Some)
+}
+
+fn present(path: &Path) -> Result<bool, SnapshotSlotError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn reset_locked(data_dir: &Path) -> Result<Vec<PathBuf>, SnapshotSlotError> {
     begin_or_resume_reset(data_dir)?;
 
     let [
@@ -415,6 +444,8 @@ pub(in crate::chain) fn reset_database_layout(
         history,
         history_check,
         history_check_temporary,
+        package_return,
+        package_return_temporary,
     ] = database_reset_target_paths(data_dir);
 
     // Validate the whole layout before deleting any data.
@@ -427,6 +458,8 @@ pub(in crate::chain) fn reset_database_layout(
     validate_optional_regular_file(&retirement_temporary)?;
     validate_optional_regular_file(&history_check)?;
     validate_optional_regular_file(&history_check_temporary)?;
+    validate_optional_regular_file(&package_return)?;
+    validate_optional_regular_file(&package_return_temporary)?;
     validate_optional_database_directory(&main_store)?;
     validate_optional_database_directory(&packages)?;
     validate_optional_database_directory(&history)?;
@@ -441,6 +474,8 @@ pub(in crate::chain) fn reset_database_layout(
     remove_optional_regular_file(&retirement_temporary, &mut deleted)?;
     remove_optional_regular_file(&history_check, &mut deleted)?;
     remove_optional_regular_file(&history_check_temporary, &mut deleted)?;
+    remove_optional_regular_file(&package_return, &mut deleted)?;
+    remove_optional_regular_file(&package_return_temporary, &mut deleted)?;
     remove_optional_slots_directory(&slots, &mut deleted)?;
     remove_optional_directory_tree(&history, &mut deleted)?;
     remove_optional_directory_tree(&packages, &mut deleted)?;
@@ -456,7 +491,8 @@ pub(in crate::chain) fn database_reset_targets(data_dir: &Path) -> Vec<PathBuf> 
     Vec::from(database_reset_target_paths(data_dir))
 }
 
-fn database_reset_target_paths(data_dir: &Path) -> [PathBuf; 12] {
+fn database_reset_target_paths(data_dir: &Path) -> [PathBuf; 14] {
+    let [package_return, package_return_temporary] = package_return_paths(data_dir);
     [
         crate::p2p::bootstrap_client::walked_bridges_path(data_dir),
         data_dir.join(super::super::bootstrap::CHAIN_DATABASE_DIRECTORY),
@@ -470,6 +506,8 @@ fn database_reset_target_paths(data_dir: &Path) -> [PathBuf; 12] {
         super::super::bootstrap::history_store_root(data_dir),
         super::super::history_journal::path(data_dir),
         super::super::history_journal::temporary_path(data_dir),
+        package_return,
+        package_return_temporary,
     ]
 }
 
@@ -642,6 +680,8 @@ pub(in crate::chain) fn reclaim_unnamed_slots(data_dir: &Path) -> Result<(), Sna
 }
 
 pub(super) fn reclaim_inactive_slots(data_dir: &Path) -> Result<(), SnapshotSlotError> {
+    return_moved_package(data_dir)?;
+    let noted = read_package_return(data_dir)?;
     let root = slots_root(data_dir);
     let metadata = match fs::symlink_metadata(&root) {
         Ok(metadata) => metadata,
@@ -662,7 +702,7 @@ pub(super) fn reclaim_inactive_slots(data_dir: &Path) -> Result<(), SnapshotSlot
         let entry = entry?;
         let id =
             slot_of_directory_entry(&entry.file_name()).ok_or(SnapshotSlotError::SlotContents)?;
-        if Some(id) != active && Some(id) != recovery {
+        if Some(id) != active && Some(id) != recovery && Some(id) != noted {
             remove_directory_tree(&entry.path())?;
         }
     }

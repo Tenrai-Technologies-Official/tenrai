@@ -83,6 +83,18 @@ impl ChainStore {
         Ok(snapshot_slot::reset_database_layout(data_dir)?)
     }
 
+    /// The reset a fresh node's snapshot start falls back to: it leaves the data directory alone
+    /// if a journal, a selected slot, a store retirement or a store appeared there. Returns
+    /// whether it reset.
+    pub(crate) fn reset_fresh_database_layout(
+        data_dir: impl AsRef<Path>,
+    ) -> Result<bool, ChainStoreError> {
+        let data_dir = data_dir.as_ref();
+        fs::create_dir_all(data_dir)
+            .map_err(|error| ChainStoreError::DataDirectory(error.to_string()))?;
+        Ok(snapshot_slot::reset_fresh_database_layout(data_dir)?.is_some())
+    }
+
     /// Installs a checked snapshot in a fresh slot, then switches the active slot atomically.
     pub fn restore_from_verified_snapshot(
         data_dir: impl AsRef<Path>,

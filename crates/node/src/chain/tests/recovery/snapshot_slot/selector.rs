@@ -528,6 +528,8 @@ fn database_reset_targets_exclude_the_lock_and_marker() {
             super::super::super::bootstrap::history_store_root(&data_dir),
             super::super::super::history_journal::path(&data_dir),
             super::super::super::history_journal::temporary_path(&data_dir),
+            data_dir.join("traidag.package-return"),
+            data_dir.join(".traidag.package-return.tmp"),
         ]
     );
 }

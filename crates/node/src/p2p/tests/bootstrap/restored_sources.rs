@@ -782,11 +782,14 @@ fn a_walk_goes_on_from_what_checks_out_and_ends_in_the_store() {
             walked.push(encoded, *reached).unwrap();
         }
 
-        // Remove the staging file after committing the complete path.
+        // The staging file stays after the complete path is committed, until a journal names the
+        // slot and the download's leftovers go.
         let target = directory("kinds-walk-file-target");
         let store = ChainStore::open(&target, &funded.manifest).unwrap();
         walked.into_store(store.store(), rules, descriptor).unwrap();
         assert_eq!(path_end(&store), last);
+        assert!(file.exists());
+        crate::p2p::bootstrap_client::discard_download_stages(&data).unwrap();
         assert!(!file.exists());
         drop(store);
         for dir in [&built, &data, &target] {

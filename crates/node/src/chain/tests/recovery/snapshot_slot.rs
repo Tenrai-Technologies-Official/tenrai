@@ -4,6 +4,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "snapshot_slot/package_return.rs"]
+mod package_return;
 #[path = "snapshot_slot/preserved.rs"]
 mod preserved;
 #[path = "snapshot_slot/selector.rs"]

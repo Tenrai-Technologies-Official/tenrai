@@ -79,7 +79,9 @@ impl PeerBootstrapController {
                 .await
             {
                 Ok(recovery) => return Ok(recovery),
-                Err(error @ PeerBootstrapError::Admission(_)) => return Err(error),
+                Err(error @ (PeerBootstrapError::Admission(_) | PeerBootstrapError::Room(_))) => {
+                    return Err(error);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -216,15 +218,14 @@ impl PeerBootstrapController {
             .iter()
             .filter(|descriptor| staging.expects_segment(**descriptor))
             .count();
-        let mut progress = JobProgress::new(
-            descriptors.iter().map(bytes_of).sum(),
-            descriptors
-                .iter()
-                .filter(|descriptor| !staging.expects_segment(**descriptor))
-                .map(bytes_of)
-                .sum(),
-            PROGRESS_EVERY,
-        );
+        let total: u64 = descriptors.iter().map(bytes_of).sum();
+        let present: u64 = descriptors
+            .iter()
+            .filter(|descriptor| !staging.expects_segment(**descriptor))
+            .map(bytes_of)
+            .sum();
+        admission.admit_package(total, present)?;
+        let mut progress = JobProgress::new(total, present, PROGRESS_EVERY);
         let peers = match candidate.peers.len() {
             1 => "1 peer".to_owned(),
             peers => format!("{peers} peers"),

@@ -250,7 +250,12 @@ async fn require_recovery_disk_headroom(monitor: &DiskPressureMonitor) -> io::Re
     monitor
         .allows_durable_commit()
         .then_some(())
-        .ok_or_else(|| io::Error::other("insufficient free disk space for snapshot recovery"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                "insufficient free disk space for snapshot recovery",
+            )
+        })
 }
 
 pub(super) async fn require_snapshot_download_disk_headroom(
@@ -263,7 +268,12 @@ pub(super) async fn require_snapshot_download_disk_headroom(
     monitor
         .allows_optional_ingress()
         .then_some(())
-        .ok_or_else(|| io::Error::other("snapshot download paused by disk pressure"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                "snapshot download paused by disk pressure",
+            )
+        })
 }
 
 pub(super) fn spawn_recovery_disk_monitor(

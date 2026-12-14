@@ -500,6 +500,11 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
     if let SnapshotPeers::Known(peers) = &sources {
         validate_snapshot_peers(peers)?;
     }
+    // A crash or a failed install can leave the checked download in a slot no journal owns: it goes
+    // back before anything measures the disk or stages a download.
+    TraiDagChainStore::begin_session(data_dir, rules, genesis.clone())
+        .and_then(|session| session.return_moved_package())
+        .map_err(io::Error::other)?;
     let automatic_target = if intent.selects_automatic_target() {
         let session = TraiDagChainStore::begin_session(data_dir, rules, genesis.clone())
             .map_err(io::Error::other)?;
@@ -593,11 +598,31 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
             warn!(%error, "the checked snapshot stays staged; the next start replays its tail");
             Err(error)
         }
-        // A fresh node can fall back to genesis if snapshot startup fails.
-        // Discard the files left by that incomplete attempt.
+        // A failure of this machine's disk or files: a fall back to genesis would throw away a
+        // download that is fine, and the next start would only fetch it again into the same disk.
+        Err(error) if fresh && keeps_the_download(&error) => {
+            let free = tenrai_platform::available_disk_bytes(data_dir)
+                .map_or_else(|_| "unknown".to_owned(), tenrai_traidag_storage::size_text);
+            warn!(
+                %error,
+                "the snapshot start stopped on this machine's disk or files with {free} free; the downloaded package stays and the next start goes on from it"
+            );
+            Err(error)
+        }
+        // A fresh node can fall back to genesis if snapshot startup fails, and discard the files
+        // left by that incomplete attempt. Once a journal, a selected slot or a store holds state,
+        // the reset leaves it alone and the next start goes on from it.
         Err(error) if fresh => {
+            if !TraiDagChainStore::reset_fresh_database_layout(data_dir)
+                .map_err(io::Error::other)?
+            {
+                warn!(
+                    %error,
+                    "the snapshot start stopped after its state was staged; the next start goes on from it"
+                );
+                return Err(error);
+            }
             warn!(%error, "no snapshot start; syncing from genesis");
-            TraiDagChainStore::reset_database_layout(data_dir).map_err(io::Error::other)?;
             discard_download_stages(data_dir)?;
             Ok(None)
         }
@@ -605,12 +630,85 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
     }
 }
 
-/// Keep a verified snapshot if its pinned peers are temporarily unavailable.
+/// Keep the download when the start failed on this machine and not on the package: a full disk,
+/// a local read or write, a step the disk cannot hold, or the install of a package that passed
+/// its checks.
+fn keeps_the_download(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    if let Some(chain) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ChainStoreError>())
+    {
+        return install_failed_here(chain);
+    }
+    let Some(open) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<PeerBootstrapOpenError>())
+    else {
+        return false;
+    };
+    match open {
+        PeerBootstrapOpenError::Transport(error) => error.kind() == io::ErrorKind::StorageFull,
+        PeerBootstrapOpenError::Download(error) => download_failed_here(error),
+        PeerBootstrapOpenError::Install(PeerBootstrapInstallError::LocalPackage(error)) => {
+            error.is_local_failure()
+        }
+        PeerBootstrapOpenError::Chain(chain)
+        | PeerBootstrapOpenError::Install(PeerBootstrapInstallError::Chain(chain)) => {
+            install_failed_here(chain)
+        }
+        _ => false,
+    }
+}
+
+fn download_failed_here(error: &PeerBootstrapError) -> bool {
+    use tenrai_traidag_storage::LocalMaskedBootstrapBundlePackageStagingError as Staging;
+    match error {
+        PeerBootstrapError::Admission(_)
+        | PeerBootstrapError::Room(_)
+        | PeerBootstrapError::PersistenceMask { .. }
+        | PeerBootstrapError::Resume(super::bootstrap_client::BootstrapResumeError::Io(_))
+        | PeerBootstrapError::LocalStaging(Staging::Aborted) => true,
+        PeerBootstrapError::Package(error) => error.is_local_failure(),
+        PeerBootstrapError::LocalPackage(error)
+        | PeerBootstrapError::LocalStaging(Staging::Package(error)) => error.is_local_failure(),
+        _ => false,
+    }
+}
+
+fn install_failed_here(error: &ChainStoreError) -> bool {
+    match error {
+        ChainStoreError::SnapshotNodeSink(sink) => sink.is_local_failure(),
+        ChainStoreError::LocalPeerSnapshotVerification(error) => error.is_local_failure(),
+        ChainStoreError::LocalPeerSnapshotPackage(error) => error.is_local_failure(),
+        ChainStoreError::SnapshotRecovery(_)
+        | ChainStoreError::SnapshotSlot(_)
+        | ChainStoreError::SnapshotRoom(_)
+        | ChainStoreError::DataDirectory(_) => true,
+        _ => false,
+    }
+}
+
+/// Keep a verified snapshot if its pinned peers are temporarily unavailable, or if its tail stopped
+/// on this machine's disk.
 fn keeps_the_staged_snapshot(error: &io::Error) -> bool {
     error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<StagedTailRecoveryError>())
-        .is_some_and(StagedTailRecoveryError::is_transient)
+        .is_some_and(|error| error.is_transient() || tail_failed_here(error))
+}
+
+fn tail_failed_here(error: &StagedTailRecoveryError) -> bool {
+    match error {
+        StagedTailRecoveryError::Host(super::host::HostError::StoragePressure) => true,
+        StagedTailRecoveryError::Activation(chain)
+        | StagedTailRecoveryError::Host(super::host::HostError::Chain(chain)) => {
+            install_failed_here(chain)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

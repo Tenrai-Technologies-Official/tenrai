@@ -110,6 +110,14 @@ pub enum LocalMaskedBootstrapBundlePackageError {
     Package(#[from] BootstrapBundlePackageError),
 }
 
+impl LocalMaskedBootstrapBundlePackageError {
+    /// See [`BootstrapBundlePackageError::is_local_failure`]; a frame that fails its mask is the
+    /// package's fault.
+    pub fn is_local_failure(&self) -> bool {
+        matches!(self, Self::Package(error) if error.is_local_failure())
+    }
+}
+
 /// Failure while verifying a local masked package into a caller-owned sink.
 #[derive(Debug, Error)]
 pub enum LocalMaskedBootstrapBundlePackageSinkVerificationError<E>

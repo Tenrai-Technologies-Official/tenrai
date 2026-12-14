@@ -76,6 +76,15 @@ pub(crate) trait BootstrapSegmentAdmission {
 
     /// Called only after the manifest-bound local segment was verified and durably written.
     fn verified_segment(&mut self, _: SegmentDescriptor) {}
+
+    /// Called once the manifest is known, before the rest of the package downloads.
+    fn admit_package(
+        &mut self,
+        _package: u64,
+        _present: u64,
+    ) -> Result<(), crate::SnapshotRoomError> {
+        Ok(())
+    }
 }
 
 impl<F> BootstrapSegmentAdmission for F
@@ -183,6 +192,8 @@ pub(crate) enum PeerBootstrapError {
     PersistenceMask { source: std::io::Error },
     #[error(transparent)]
     Admission(#[from] BootstrapSegmentAdmissionError),
+    #[error(transparent)]
+    Room(#[from] crate::SnapshotRoomError),
     #[error(transparent)]
     Resume(#[from] BootstrapResumeError),
     #[error(transparent)]

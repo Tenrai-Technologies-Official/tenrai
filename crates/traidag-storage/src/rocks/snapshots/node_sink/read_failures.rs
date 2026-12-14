@@ -42,5 +42,32 @@ impl RocksSnapshotStateNodeSinkError {
     }
 }
 
+impl
+    crate::LocalMaskedBootstrapBundlePackageSinkVerificationError<RocksSnapshotStateNodeSinkError>
+{
+    /// A check that failed on this machine, such as on a full disk, and not on the package: the
+    /// package stays for the next attempt. Every failure the package causes returns false.
+    pub fn is_local_failure(&self) -> bool {
+        use crate::{
+            BootstrapContinuationModelError as Continuation, BootstrapRecoveryError as Recovery,
+            BootstrapRecoveryStreamError as Stream,
+            LocalMaskedBootstrapBundlePackageSinkVerificationError as Verify,
+        };
+        use tenrai_traidag::{
+            DirectBootstrapSinkError as Direct, SnapshotPayloadSinkError as Payload,
+        };
+        match self {
+            Verify::Package(error) => error.is_local_failure(),
+            Verify::Recovery(Stream::Direct(Direct::Snapshot(
+                Payload::Insert(error) | Payload::BeginClosure(error) | Payload::Closure(error),
+            ))) => error.is_local_failure(),
+            Verify::Recovery(Stream::Recovery(Recovery::Continuation(
+                Continuation::MetadataAdmission(_),
+            ))) => true,
+            Verify::Recovery(_) => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

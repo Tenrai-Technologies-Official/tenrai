@@ -59,12 +59,27 @@ fn empty_segments_do_not_turn_day_zero_absence_into_a_permanent_retry_loop() {
 }
 
 #[test]
-fn import_respects_the_disk_reserve_even_after_a_resumed_download() {
-    let mut budget = RecoverySegmentBudget::sampled_for_test(recovery_monitor(1101)).unwrap();
+fn import_needs_room_for_the_checked_state_beside_the_package_and_the_disk_reserve() {
+    let mut budget = RecoverySegmentBudget::sampled_for_test(recovery_monitor(2100)).unwrap();
     budget.admit_import(1000).unwrap();
     assert_eq!(budget.reserved_bytes, 1000);
-    assert!(budget.admit_import(1001).is_err());
+    assert!(matches!(
+        budget.admit_import(1001),
+        Err(PeerBootstrapError::Room(room)) if (room.needed, room.free) == (2102, 2100)
+    ));
     assert!(budget.admit_import(u64::MAX).is_err());
     budget.probe = |_| Ok(100);
-    assert!(budget.admit_import(1).is_err());
+    assert!(matches!(
+        budget.admit_import(1),
+        Err(PeerBootstrapError::Admission(_))
+    ));
+}
+
+#[test]
+fn a_download_starts_only_with_room_for_its_rest_and_the_check_after_it() {
+    let mut budget = RecoverySegmentBudget::sampled_for_test(recovery_monitor(3100)).unwrap();
+    BootstrapSegmentAdmission::admit_package(&mut budget, 1000, 0).unwrap();
+    let error = BootstrapSegmentAdmission::admit_package(&mut budget, 1001, 0).unwrap_err();
+    assert_eq!((error.needed, error.free), (3103, 3100));
+    BootstrapSegmentAdmission::admit_package(&mut budget, 1001, 1001).unwrap();
 }

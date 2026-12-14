@@ -81,9 +81,16 @@ impl RecoveredSlotReservation {
         Ok(())
     }
 
-    /// Removes the reserved slot only while it cannot have been selected.
+    /// Removes the reserved slot only while it cannot have been selected. A checked download that
+    /// moved into it goes back first; if it cannot, the slot stays.
     pub(in crate::chain) fn cleanup(&mut self) -> Result<(), SnapshotSlotError> {
         if !self.cleanup_armed {
+            return Ok(());
+        }
+        return_moved_package(&self.data_dir)?;
+        if read_package_return(&self.data_dir)? == Some(self.id) {
+            // Its download folder is taken: the slot keeps the package, and the note keeps the slot.
+            self.cleanup_armed = false;
             return Ok(());
         }
         remove_reserved_slot(&self.data_dir, self.id)?;

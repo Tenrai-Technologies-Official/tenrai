@@ -9,6 +9,7 @@ mod disk_pressure;
 mod genesis;
 mod identity;
 mod p2p;
+mod snapshot_room;
 mod storage_mode;
 
 pub use api::{
@@ -67,6 +68,7 @@ pub use genesis::manifest::{
 };
 pub use identity::mldsa::{load_or_create_mldsa_identity, mldsa_identity_path};
 pub use p2p::host::{Acceptance, HistoryRecoveryNotice, HostError, NodeHost};
+pub use snapshot_room::{SnapshotRoomError, SnapshotRoomStep};
 pub use p2p::timings::{CutStep, CutTimings, ProposalGrace};
 pub use p2p::{
     AddressPeer, AddressPeerSettings, AttachedValidatorOverlay, PeerSnapshotRuntime,

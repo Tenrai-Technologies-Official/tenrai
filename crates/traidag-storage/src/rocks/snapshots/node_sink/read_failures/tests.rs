@@ -75,3 +75,38 @@ fn duplicate_peer_rows_and_missing_peer_nodes_do_not_latch_a_local_storage_failu
     assert!(!failed.load(Ordering::Acquire));
     sink.close_and_remove().unwrap();
 }
+
+#[test]
+fn only_a_failure_of_this_machine_keeps_a_package_for_another_check() {
+    use crate::{
+        BootstrapBundlePackageError as Package, BootstrapRecoveryError as Recovery,
+        BootstrapRecoveryStreamError as Stream, LocalMaskedBootstrapBundlePackageError as Local,
+        LocalMaskedBootstrapBundlePackageSinkVerificationError as Verify,
+    };
+    use std::io::{Error, ErrorKind};
+    use tenrai_traidag::{DirectBootstrapSinkError as Direct, SnapshotPayloadSinkError as Payload};
+    type Checked = Verify<RocksSnapshotStateNodeSinkError>;
+    let inserted =
+        |error| Checked::Recovery(Stream::Direct(Direct::Snapshot(Payload::Insert(error))));
+    let closed =
+        |error| Checked::Recovery(Stream::Direct(Direct::Snapshot(Payload::Closure(error))));
+    let read = |error| Checked::Package(Local::Package(Package::Io(error)));
+
+    assert!(
+        inserted(RocksSnapshotStateNodeSinkError::Io(Error::from(
+            ErrorKind::StorageFull
+        )))
+        .is_local_failure()
+    );
+    assert!(inserted(RocksSnapshotStateNodeSinkError::Stopped).is_local_failure());
+    assert!(closed(RocksSnapshotStateNodeSinkError::LocalReadFailure).is_local_failure());
+    assert!(read(Error::other("the disk failed a read")).is_local_failure());
+
+    assert!(!inserted(RocksSnapshotStateNodeSinkError::DuplicateNode).is_local_failure());
+    assert!(!inserted(RocksSnapshotStateNodeSinkError::NodeBytes).is_local_failure());
+    assert!(!closed(RocksSnapshotStateNodeSinkError::ClosureMismatch).is_local_failure());
+    assert!(!read(Error::from(ErrorKind::UnexpectedEof)).is_local_failure());
+    assert!(!Checked::Package(Local::Package(Package::ArtifactChanged)).is_local_failure());
+    assert!(!Checked::Package(Local::Authentication).is_local_failure());
+    assert!(!Checked::Recovery(Stream::Recovery(Recovery::GenesisCheckpoint)).is_local_failure());
+}

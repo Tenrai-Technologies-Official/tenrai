@@ -773,9 +773,17 @@ fn recovery_budget_rejects_missing_or_failed_disk_samples() {
 }
 
 #[test]
-fn only_a_tail_its_peers_could_not_answer_keeps_the_staged_snapshot() {
+fn only_a_tail_its_peers_or_this_disk_stopped_keeps_the_staged_snapshot() {
     assert!(keeps_the_staged_snapshot(&io::Error::other(
         StagedTailRecoveryError::Unavailable
+    )));
+    assert!(keeps_the_staged_snapshot(&io::Error::other(
+        StagedTailRecoveryError::Host(crate::HostError::StoragePressure)
+    )));
+    assert!(keeps_the_staged_snapshot(&io::Error::other(
+        StagedTailRecoveryError::Activation(ChainStoreError::SnapshotSlot(SnapshotSlotError::Io(
+            io::Error::from(io::ErrorKind::StorageFull)
+        )))
     )));
     assert!(!keeps_the_staged_snapshot(&io::Error::other(
         StagedTailRecoveryError::NoBridgePeer
@@ -786,4 +794,75 @@ fn only_a_tail_its_peers_could_not_answer_keeps_the_staged_snapshot() {
     assert!(!keeps_the_staged_snapshot(&io::Error::other(
         "a snapshot segment failed its checks"
     )));
+}
+
+#[test]
+fn only_a_failure_of_this_machine_keeps_the_download_from_the_genesis_fallback() {
+    use tenrai_traidag::{DirectBootstrapSinkError as Direct, SnapshotPayloadSinkError as Payload};
+    use tenrai_traidag_storage::{
+        BootstrapInstallError, BootstrapRecoveryStreamError as Stream,
+        LocalMaskedBootstrapBundlePackageSinkVerificationError as Verify,
+        RocksSnapshotStateNodeSinkError as Sink,
+    };
+    let wrapped = |error: PeerBootstrapOpenError| io::Error::other(error);
+    let installed = |error: ChainStoreError| {
+        wrapped(PeerBootstrapOpenError::Install(
+            PeerBootstrapInstallError::Chain(error),
+        ))
+    };
+    let inserted = |error: Sink| {
+        ChainStoreError::LocalPeerSnapshotVerification(Verify::Recovery(Stream::Direct(
+            Direct::Snapshot(Payload::Insert(error)),
+        )))
+    };
+    let room = crate::SnapshotRoomError {
+        step: crate::SnapshotRoomStep::Check,
+        needed: 2,
+        free: 1,
+        path: "data".into(),
+    };
+
+    assert!(keeps_the_download(&io::Error::from(
+        io::ErrorKind::StorageFull
+    )));
+    assert!(keeps_the_download(&installed(
+        ChainStoreError::SnapshotNodeSink(Sink::LocalReadFailure)
+    )));
+    assert!(keeps_the_download(&wrapped(PeerBootstrapOpenError::Chain(
+        ChainStoreError::SnapshotNodeSink(Sink::LocalReadFailure)
+    ))));
+    assert!(keeps_the_download(&installed(inserted(Sink::Io(
+        io::Error::from(io::ErrorKind::StorageFull)
+    )))));
+    assert!(keeps_the_download(&installed(
+        ChainStoreError::SnapshotRecovery(BootstrapInstallError::RecoveryHistoryFloorOverflow)
+    )));
+    assert!(keeps_the_download(&installed(
+        ChainStoreError::SnapshotRoom(room)
+    )));
+    assert!(keeps_the_download(&wrapped(
+        PeerBootstrapOpenError::Download(PeerBootstrapError::Admission(
+            BootstrapSegmentAdmissionError
+        ))
+    )));
+    assert!(keeps_the_download(&wrapped(
+        PeerBootstrapOpenError::Transport(io::Error::from(io::ErrorKind::StorageFull))
+    )));
+
+    assert!(!keeps_the_download(&installed(inserted(
+        Sink::DuplicateNode
+    ))));
+    assert!(!keeps_the_download(&installed(
+        ChainStoreError::SnapshotNodeSink(Sink::ClosureMismatch)
+    )));
+    assert!(!keeps_the_download(&wrapped(
+        PeerBootstrapOpenError::NoNewerSnapshot
+    )));
+    assert!(!keeps_the_download(&wrapped(
+        PeerBootstrapOpenError::Download(PeerBootstrapError::NoOffer)
+    )));
+    assert!(!keeps_the_download(&wrapped(
+        PeerBootstrapOpenError::Transport(io::Error::other("the peers went away"))
+    )));
+    assert!(!keeps_the_download(&io::Error::other("no snapshot")));
 }

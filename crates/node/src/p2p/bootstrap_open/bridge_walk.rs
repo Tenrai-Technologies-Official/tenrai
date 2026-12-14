@@ -143,7 +143,12 @@ where
     monitor
         .allows_durable_commit()
         .then_some(())
-        .ok_or_else(|| io::Error::other("insufficient free disk space for snapshot recovery"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                "insufficient free disk space for snapshot recovery",
+            )
+        })
 }
 
 async fn recover_peer_snapshot(

@@ -1,4 +1,6 @@
 use super::*;
+use crate::snapshot_room::SnapshotRoom;
+use tenrai_primitives::params::node::DISK_HARD_FREE_BYTES;
 
 impl ChainStoreSession {
     pub(crate) fn matches_target(&self, rules: RuleSchedule, genesis: &GenesisState) -> bool {
@@ -101,6 +103,13 @@ impl ChainStoreSession {
         .is_some_and(|journal| {
             journal.preserves_active_store() && journal.preserved_activation_authorized()
         }))
+    }
+
+    /// Hands a checked download back to its download folder from a slot no journal owns, as a
+    /// crash or a failed install left it. Runs before a start measures or stages anything.
+    pub(crate) fn return_moved_package(&self) -> Result<bool, ChainStoreError> {
+        self.store_lock()?;
+        Ok(snapshot_slot::return_moved_package(&self.data_dir)?)
     }
 
     /// Removes an unfinished preserved replacement before a fresh handoff.
@@ -319,7 +328,7 @@ impl ChainStoreSession {
         walked: Option<WalkedBridges>,
     ) -> Result<StagedSnapshotRecovery, ChainStoreError> {
         let (checkpoint, committees, semantic_limits) = trust;
-        self.stage_peer_snapshot_stream_with_active_store_policy(
+        let staged = self.stage_peer_snapshot_stream_with_active_store_policy(
             storage_config,
             preserve_active_store,
             walked,
@@ -327,19 +336,27 @@ impl ChainStoreSession {
                 let local_read_failure = sink.local_read_failure();
                 let verified =
                     package.verify_into_sink(checkpoint, committees, semantic_limits, sink);
+                // A failure of this machine, such as a full disk, says nothing about the package:
+                // it stays for the next start. Only a package that failed its checks goes.
                 if local_read_failure.load(std::sync::atomic::Ordering::Acquire) {
-                    package.discard()?;
                     return Err(RocksSnapshotStateNodeSinkError::LocalReadFailure.into());
                 }
                 match verified {
                     Ok(recovery) => Ok((recovery, Some(package))),
+                    Err(error) if error.is_local_failure() => Err(error.into()),
                     Err(error) => {
                         package.discard()?;
                         Err(error.into())
                     }
                 }
             },
-        )
+        )?;
+        // The journal names the slot now. The download's binding and walk stayed for a start after
+        // a crash before it.
+        if let Err(error) = crate::p2p::bootstrap_client::discard_download_stages(&self.data_dir) {
+            tracing::warn!(%error, "what the finished snapshot download left behind stays on disk");
+        }
+        Ok(staged)
     }
 
     fn stage_peer_snapshot_stream_with_active_store_policy(
@@ -358,6 +375,7 @@ impl ChainStoreSession {
         >,
     ) -> Result<StagedSnapshotRecovery, ChainStoreError> {
         let persistence_mask_key = self.persistence_mask_key.copy_bytes();
+        let data_dir = self.data_dir.clone();
         self.stage_recovered_install(
             storage_config,
             preserve_active_store,
@@ -373,37 +391,41 @@ impl ChainStoreSession {
                     let (verified, package) = verify(sink)?;
                     let recovery = verified.into_parts();
                     let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
-                    let started = std::time::Instant::now();
-                    tracing::info!(
-                        height = recovery.head.height(),
-                        "writing the checked snapshot state into the store"
-                    );
-                    let restored =
-                        TraiDagStore::restore_verified_snapshot_stream_to_fresh_path_masked(
-                            slot_path,
-                            rules,
-                            genesis.bundle(),
-                            &nodes,
-                            &recovery,
-                            persistence_mask_key,
+                    let restored = (|| -> Result<TraiDagStore, ChainStoreError> {
+                        let state = recovery.state_nodes.node_bytes()?;
+                        SnapshotRoom::install(state, DISK_HARD_FREE_BYTES).require_on(slot_path)?;
+                        let started = std::time::Instant::now();
+                        tracing::info!(
+                            height = recovery.head.height(),
+                            "writing the checked snapshot state into the store"
                         );
-                    if restored.is_ok() {
+                        let store =
+                            TraiDagStore::restore_verified_snapshot_stream_to_fresh_path_masked(
+                                slot_path,
+                                rules,
+                                genesis.bundle(),
+                                &nodes,
+                                &recovery,
+                                persistence_mask_key,
+                            )?;
                         tracing::info!(
                             height = recovery.head.height(),
                             seconds = started.elapsed().as_secs(),
                             "the checked snapshot state is in the store"
                         );
-                    }
+                        Ok(store)
+                    })();
                     let sink_cleanup = recovery.state_nodes.close_and_remove();
                     match (restored, sink_cleanup) {
                         (Ok(store), Ok(())) => {
                             if let Some(package) = package {
-                                // The slot owns the verified download. A failed tail discards both.
-                                tenrai_platform::install_directory_durably(
+                                // The slot owns the verified download. A failed tail discards both;
+                                // until a journal owns the slot, a failure hands the download back.
+                                snapshot_slot::move_package_into_slot(
+                                    &data_dir,
+                                    slot_path,
                                     package.root(),
-                                    &slot_path.join(IMPORTED_PACKAGE),
-                                )
-                                .map_err(SnapshotSlotError::from)?;
+                                )?;
                                 store
                                     .record_imported_package(
                                         recovery.head.height(),
@@ -420,7 +442,7 @@ impl ChainStoreSession {
                             Ok(store)
                         }
                         (Ok(_), Err(error)) => Err(error.into()),
-                        (Err(error), _) => Err(error.into()),
+                        (Err(error), _) => Err(error),
                     }
                 })();
                 installation
@@ -635,6 +657,9 @@ impl ChainStoreSession {
         }
         reservation.retain_for_recovery();
         tenrai_traidag_storage::crash_point("journal-written");
+        if let Err(error) = snapshot_slot::settle_package_return(&self.data_dir, slot.id()) {
+            tracing::warn!(%error, "the note to hand the snapshot package back stays until the next start");
+        }
         let chain = self.finish_store_open(chain)?;
         Ok(StagedSnapshotRecovery {
             chain,

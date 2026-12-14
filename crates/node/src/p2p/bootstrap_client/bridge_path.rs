@@ -179,8 +179,8 @@ impl WalkedBridges {
         Ok(Some(encoded))
     }
 
-    /// Stores the whole walk in `store`, checking every link once more on its way in, and removes
-    /// the file. A slot that holds them only then gets its name, so a crash here costs the slot.
+    /// Stores the whole walk in `store`, checking every link once more on its way in. The file
+    /// stays until a journal names the slot, so a start after a crash before that still has it.
     pub(crate) fn into_store(
         mut self,
         store: &TraiDagStore,
@@ -195,12 +195,6 @@ impl WalkedBridges {
             let stored = source.store_on(store, rules, genesis, &bridge, self.limits)?;
             source = SnapshotBridgeSource::Anchor(stored.target());
             offset += LENGTH_BYTES + encoded.len() as u64;
-        }
-        let Self { path, file, .. } = self;
-        drop(file);
-
-        if let Some(data_dir) = path.parent() {
-            super::discard_download_stages(data_dir)?;
         }
         Ok(())
     }

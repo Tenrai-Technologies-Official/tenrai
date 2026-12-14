@@ -10,7 +10,7 @@ use thiserror::Error;
 
 const BINDING_FILE: &str = ".traidag-bootstrap-resume.binding";
 const TEMPORARY_FILE: &str = ".traidag-bootstrap-resume.binding.tmp";
-const STAGING_DIRECTORY: &str = ".traidag-bootstrap-resume";
+const STAGING_DIRECTORY: &str = crate::chain::bootstrap::SNAPSHOT_DOWNLOAD_DIRECTORY;
 const MAGIC: &[u8] = b"TRAI_BOOTSTRAP_RESUME_V1";
 const CHECKSUM_DOMAIN: &[u8] = b"TRAI_BOOTSTRAP_RESUME_CHECKSUM_V1";
 const RECORD_BYTES: usize = MAGIC.len() + 48 + 48 + 48;

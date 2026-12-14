@@ -15,6 +15,8 @@ use tenrai_traidag::{FINALIZED_HEAD_RECORD_BYTES, FinalizedHead, GenesisDescript
 use tenrai_traidag_storage::{RecoveredSnapshotMarker, TraiDagStore};
 use thiserror::Error;
 
+mod package_return;
+pub(in crate::chain) use package_return::*;
 mod preserved;
 pub(in crate::chain) use preserved::*;
 mod retirement;
@@ -153,6 +155,8 @@ pub enum SnapshotSlotError {
     PreservedRecoveryActivationBlocked,
     #[error("the database reset is incomplete; run the database reset again")]
     ResetInProgress,
+    #[error("the note to hand a snapshot package back is malformed")]
+    PackageReturnMalformed,
     #[error("the database reset marker is malformed")]
     ResetMarkerMalformed,
     #[error("a database reset target is a symbolic link or has an unexpected type")]

@@ -48,6 +48,8 @@ use stages::*;
 pub const CHAIN_DATABASE_DIRECTORY: &str = "traidag.rocks";
 /// Where a node keeps its snapshot packages unless told otherwise.
 pub(super) const IMPORTED_PACKAGE: &str = "verified-bootstrap";
+/// Where a snapshot download is staged until its install takes it into a slot.
+pub(crate) const SNAPSHOT_DOWNLOAD_DIRECTORY: &str = ".traidag-bootstrap-resume";
 pub(crate) const SNAPSHOT_PACKAGE_DIRECTORY: &str = "snapshots";
 
 #[derive(Clone)]
@@ -150,6 +152,8 @@ pub enum ChainStoreError {
     StorageConfig(#[from] StorageConfigError),
     #[error(transparent)]
     SnapshotSlot(#[from] SnapshotSlotError),
+    #[error(transparent)]
+    SnapshotRoom(#[from] crate::SnapshotRoomError),
     #[error("the recovered chain did not reach its fixed certified recovery target")]
     SnapshotRecoveryTargetMismatch,
     #[error("the chain store session has already opened a database")]

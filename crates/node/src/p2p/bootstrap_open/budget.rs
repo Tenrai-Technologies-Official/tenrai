@@ -1,5 +1,6 @@
 use super::*;
 use crate::p2p::bootstrap_sync::BootstrapSegmentAdmission;
+use crate::snapshot_room::SnapshotRoom;
 
 pub(super) struct RecoverySegmentBudget {
     monitor: DiskPressureMonitor,
@@ -48,11 +49,22 @@ impl RecoverySegmentBudget {
     }
 
     // Restoring the database can no longer reclaim the download as scratch space.
-    pub(super) fn admit_import(
-        &mut self,
-        retained: u64,
-    ) -> Result<(), BootstrapSegmentAdmissionError> {
-        self.reserve_write_bytes(retained)
+    pub(super) fn admit_import(&mut self, retained: u64) -> Result<(), PeerBootstrapError> {
+        self.reserve_write_bytes(retained)?;
+        self.require_room(SnapshotRoom::check(
+            retained,
+            self.monitor.config().hard_free_bytes(),
+        ))?;
+        Ok(())
+    }
+
+    /// Measures the disk again and stops a step it cannot hold.
+    fn require_room(&mut self, room: SnapshotRoom) -> Result<(), crate::SnapshotRoomError> {
+        let measured = (self.probe)(&self.monitor);
+        let free = measured.as_ref().ok().copied();
+        self.monitor.observe_probe_result(measured);
+        // With the free space unknown, the segment admission holds the download back instead.
+        free.map_or(Ok(()), |free| room.require(self.monitor.path(), free))
     }
 
     pub(super) const fn has_verified_progress(&self) -> bool {
@@ -146,6 +158,18 @@ impl BootstrapSegmentAdmission for RecoverySegmentBudget {
         self.verified_progress |= descriptor.encoded_bytes() != 0;
         #[cfg(test)]
         crate::p2p::bootstrap_rollover_tests::verified_segment(self.monitor.path(), descriptor);
+    }
+
+    fn admit_package(
+        &mut self,
+        package: u64,
+        present: u64,
+    ) -> Result<(), crate::SnapshotRoomError> {
+        self.require_room(SnapshotRoom::download(
+            package,
+            present,
+            self.monitor.config().hard_free_bytes(),
+        ))
     }
 }
 

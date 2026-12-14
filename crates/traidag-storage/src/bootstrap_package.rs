@@ -149,6 +149,21 @@ pub enum BootstrapBundlePackageError {
     Io(#[from] std::io::Error),
 }
 
+impl BootstrapBundlePackageError {
+    /// A read or memory failure of this machine, after which the package's files may well be
+    /// whole. A file of the wrong length or content is the package's own fault.
+    pub fn is_local_failure(&self) -> bool {
+        match self {
+            Self::Io(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+            ),
+            Self::MetadataAdmission(_) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Failure while binding a complete package to a pinned finalized checkpoint.
 #[derive(Debug, Error)]
 pub enum BootstrapBundlePackageVerificationError {
