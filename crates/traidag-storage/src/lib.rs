@@ -21,6 +21,8 @@ mod finalized_transaction;
 mod identity;
 mod measurement;
 pub use measurement::{measurement, measurement_text};
+mod progress;
+pub use progress::{BACKGROUND_PROGRESS_EVERY, JobProgress, PROGRESS_EVERY, amount_in, size_text};
 mod retention;
 mod retention_checkpoint;
 mod rocks;

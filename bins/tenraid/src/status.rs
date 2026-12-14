@@ -275,13 +275,16 @@ fn take_sample(node: &NodeHost, engine: &SharedCutEngine) -> Option<Sample> {
     })
 }
 
+/// Within this many cuts of its peers a node follows them; only a larger gap is a sync.
+const FOLLOWING_CUTS: u64 = 8;
+
 fn behind(sample: Sample) -> Option<u64> {
     match sample.peers {
         Some(Peers {
             synced: false,
             best_height: Some(best),
             ..
-        }) if best > sample.height => Some(best),
+        }) if best > sample.height.saturating_add(FOLLOWING_CUTS) => Some(best),
         _ => None,
     }
 }

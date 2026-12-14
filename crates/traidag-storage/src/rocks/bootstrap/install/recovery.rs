@@ -486,13 +486,37 @@ pub(super) fn append_snapshot_nodes_from_sink(
     state_nodes: &RocksSnapshotStateNodeSink,
 ) -> Result<(), BootstrapInstallError> {
     let mut writer = BoundedRecoveryWriteBatch::without_log(store);
-    let copied = state_nodes
-        .for_each_state_node(|id, bytes| writer.put(schema::CF_STATE_NODE, id.as_bytes(), bytes));
+    let mut progress = state_nodes
+        .node_bytes()
+        .ok()
+        .map(|total| crate::JobProgress::new(total, 0, crate::PROGRESS_EVERY));
+    if let Some(progress) = &progress {
+        tracing::info!(
+            "copying the checked snapshot state into the store: {}",
+            progress.size()
+        );
+    }
+    let mut copied_nodes = 0_u64;
+    let copied = state_nodes.for_each_state_node(|id, bytes| {
+        writer.put(schema::CF_STATE_NODE, id.as_bytes(), bytes)?;
+        copied_nodes += 1;
+        if let Some(progress) = progress.as_mut() {
+            progress.add(bytes.len() as u64);
+            if copied_nodes.is_multiple_of(4_096) && progress.due() {
+                tracing::info!(
+                    "copying the checked snapshot state into the store: {}",
+                    progress.line()
+                );
+            }
+        }
+        Ok(())
+    });
     match copied {
         Ok(()) => writer.finish()?,
         Err(RocksSnapshotStateNodeVisitError::Sink(error)) => return Err(error.into()),
         Err(RocksSnapshotStateNodeVisitError::Visitor(error)) => return Err(error),
     }
+    tracing::info!("writing the copied snapshot state to disk");
     let nodes = store.cf(schema::CF_STATE_NODE)?;
     store.db.flush_cf(&nodes).map_err(StoreError::from)?;
     Ok(())

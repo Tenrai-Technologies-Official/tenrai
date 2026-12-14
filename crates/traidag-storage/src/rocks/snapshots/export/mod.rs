@@ -441,6 +441,28 @@ impl TraiDagStore {
             limits: limits.state_nodes(),
             resumable,
         })?;
+        let mut segments = kept_segments.len();
+        let mut bytes: u64 = kept_segments
+            .iter()
+            .map(|descriptor| u64::from(descriptor.encoded_bytes()))
+            .sum();
+        tracing::info!(
+            "exporting the snapshot package of cut {}{}{}",
+            locator.height(),
+            if segments > 0 {
+                format!(", going on after {segments} segments an earlier run wrote")
+            } else {
+                String::new()
+            },
+            earlier
+                .map(|package| format!(
+                    "; the newest package here has {}",
+                    crate::size_text(package.total_bytes())
+                ))
+                .unwrap_or_default()
+        );
+        let writing = Instant::now();
+        let (mut told, written_before) = (writing, bytes);
         records.start = SegmentStart {
             kept: kept_segments,
             max_bytes: self.package_segment_bytes(),
@@ -451,6 +473,17 @@ impl TraiDagStore {
             |segment, mark| {
                 self.export_goes_on(stop)?;
                 package.write_segment_beside(&segment, earlier)?;
+                segments += 1;
+                bytes += segment.bytes().len() as u64;
+                if told.elapsed() >= crate::BACKGROUND_PROGRESS_EVERY {
+                    told = Instant::now();
+                    tracing::info!(
+                        "exporting the snapshot package of cut {}: {segments} segments with {}, {} written in this run",
+                        locator.height(),
+                        crate::size_text(bytes),
+                        crate::amount_in(bytes - written_before, writing.elapsed())
+                    );
+                }
                 if let Some(mark) = mark {
                     package.sync_segment_names()?;
                     noted

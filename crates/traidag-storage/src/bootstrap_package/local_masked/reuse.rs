@@ -60,6 +60,9 @@ impl LocalMaskedBootstrapBundlePackageStaging {
                 // Authenticate and parse the complete new continuation before installing it.
                 drop(expected);
                 if root.join(BOOTSTRAP_PACKAGE_READY_FILE).exists() {
+                    tracing::info!(
+                        "checking the snapshot package an earlier run downloaded before using it"
+                    );
                     let package = LocalMaskedBootstrapBundlePackage::load_with_key(
                         root,
                         key.duplicate(),
@@ -77,6 +80,9 @@ impl LocalMaskedBootstrapBundlePackageStaging {
                         admit,
                     );
                 }
+                tracing::info!(
+                    "checking the parts of the snapshot package an earlier run downloaded before the download goes on"
+                );
                 let opened = owned_stage(root, &key, genesis, rules, limits, current)?;
                 migrate_opened(opened, &previous, &key, genesis, rules, limits, admit)
             }

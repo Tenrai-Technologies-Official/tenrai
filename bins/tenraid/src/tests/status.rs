@@ -142,6 +142,26 @@ fn sync_progress_is_scoped_to_verified_cuts() {
 }
 
 #[test]
+fn a_node_a_few_cuts_behind_its_peers_follows_without_sync_lines() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
+    monitor.observe(at(100, peers(3, true, Some(100))), TICK);
+    for (height, best, synced) in [(103, 104, false), (106, 106, true), (108, 116, false)] {
+        let lines = monitor.observe(at(height, peers(3, synced, Some(best))), TICK);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            matches!(&lines[0], Line::Info(text) if text.starts_with(&format!("height {height}, "))),
+            "{lines:?}"
+        );
+    }
+
+    let lines = monitor.observe(at(108, peers(3, false, Some(117))), TICK);
+    assert_eq!(
+        lines[0],
+        Line::Info("syncing again from height 108 to verified cut 117".into())
+    );
+}
+
+#[test]
 fn elapsed_time_includes_missed_ticks_and_disconnects() {
     let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000).unwrap());
     monitor.observe(syncing(10, 90, 0), TICK);

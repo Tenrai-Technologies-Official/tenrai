@@ -241,32 +241,49 @@ where
     )
     .map_err(BootstrapPackageSinkStreamError::Recovery)?;
     let total = manifest.segments().len();
-    let started = std::time::Instant::now();
-    let mut reported = started;
+    let mut progress = crate::JobProgress::new(
+        manifest
+            .segments()
+            .iter()
+            .map(|descriptor| u64::from(descriptor.encoded_bytes()))
+            .sum(),
+        0,
+        crate::PROGRESS_EVERY,
+    );
+    tracing::info!(
+        "checking the snapshot package: {total} segments, {}",
+        progress.size()
+    );
     for (done, descriptor) in manifest.segments().iter().enumerate() {
         let segment =
             load_segment(*descriptor).map_err(BootstrapPackageSinkStreamError::Package)?;
         verifier = verifier
             .accept_segment(&segment)
             .map_err(BootstrapPackageSinkStreamError::Recovery)?;
-        if reported.elapsed() >= std::time::Duration::from_secs(60) {
-            reported = std::time::Instant::now();
+        progress.add(u64::from(descriptor.encoded_bytes()));
+        tracing::debug!(
+            namespace = ?descriptor.namespace(),
+            index = descriptor.index(),
+            bytes = descriptor.encoded_bytes(),
+            "checked a snapshot package segment"
+        );
+        if progress.due() {
             tracing::info!(
-                checked = done + 1,
-                segments = total,
-                seconds = started.elapsed().as_secs(),
-                "snapshot package: segments checked"
+                "checking the snapshot package: {} of {total} segments, {}",
+                done + 1,
+                progress.line()
             );
         }
     }
     tracing::info!(
-        segments = total,
-        seconds = started.elapsed().as_secs(),
-        "snapshot package: all segments checked"
+        "checked the {total} segments of the snapshot package, {}; checking that its state is complete",
+        progress.finished()
     );
-    verifier
+    let verified = verifier
         .finish()
-        .map_err(BootstrapPackageSinkStreamError::Recovery)
+        .map_err(BootstrapPackageSinkStreamError::Recovery)?;
+    tracing::info!("the snapshot package passed every check");
+    Ok(verified)
 }
 
 pub(crate) fn create_package_root(root: &Path) -> Result<PathBuf, BootstrapBundlePackageError> {

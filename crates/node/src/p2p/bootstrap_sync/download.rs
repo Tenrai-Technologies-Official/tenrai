@@ -1,4 +1,6 @@
 use super::*;
+use std::time::Instant;
+use tenrai_traidag_storage::{JobProgress, PROGRESS_EVERY};
 
 impl PeerBootstrapController {
     pub(crate) fn new(target: PeerBootstrapTarget) -> Self {
@@ -208,12 +210,43 @@ impl PeerBootstrapController {
                 descriptor.index(),
             )
         });
+        let height = staging.manifest().anchor_height();
+        let bytes_of = |descriptor: &SegmentDescriptor| u64::from(descriptor.encoded_bytes());
+        let left = descriptors
+            .iter()
+            .filter(|descriptor| staging.expects_segment(**descriptor))
+            .count();
+        let mut progress = JobProgress::new(
+            descriptors.iter().map(bytes_of).sum(),
+            descriptors
+                .iter()
+                .filter(|descriptor| !staging.expects_segment(**descriptor))
+                .map(bytes_of)
+                .sum(),
+            PROGRESS_EVERY,
+        );
+        let peers = match candidate.peers.len() {
+            1 => "1 peer".to_owned(),
+            peers => format!("{peers} peers"),
+        };
+        if left == descriptors.len() {
+            tracing::info!(
+                "downloading the snapshot package of cut {height}: {} in {left} segments from {peers}",
+                progress.size()
+            );
+        } else {
+            tracing::info!(
+                "downloading the snapshot package of cut {height}: {} already here, {left} segments to go from {peers}",
+                progress.there_before()
+            );
+        }
         let mut progress_bytes = 0_u64;
         for descriptor in descriptors {
             if !staging.expects_segment(descriptor) {
                 admission.verified_segment(descriptor);
                 continue;
             }
+            let started = Instant::now();
             // An error keeps the authenticated incomplete cache for a later retry.
             self.stage_segment(
                 transport,
@@ -224,6 +257,20 @@ impl PeerBootstrapController {
                 admission,
             )
             .await?;
+            progress.add(bytes_of(&descriptor));
+            tracing::debug!(
+                namespace = ?descriptor.namespace(),
+                index = descriptor.index(),
+                bytes = descriptor.encoded_bytes(),
+                millis = started.elapsed().as_millis(),
+                "fetched a snapshot package segment"
+            );
+            if progress.due() {
+                tracing::info!(
+                    "downloading the snapshot package of cut {height}: {}",
+                    progress.line()
+                );
+            }
             progress_bytes = progress_bytes.saturating_add(u64::from(descriptor.encoded_bytes()));
             if progress_bytes >= 16 * 1024 * 1024 {
                 BootstrapResumeStage::refresh_progress_binding(
@@ -239,6 +286,10 @@ impl PeerBootstrapController {
             }
         }
         let package = staging.finish()?;
+        tracing::info!(
+            "downloaded the snapshot package of cut {height}: {}",
+            progress.finished()
+        );
         self.complete_candidate(candidate, package)
     }
 
