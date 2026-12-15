@@ -26,6 +26,8 @@ use thiserror::Error;
 
 mod anchors;
 mod cache;
+#[cfg(test)]
+mod flush_tests;
 mod private_recovery;
 mod read_failures;
 mod validation;
@@ -230,6 +232,9 @@ impl RocksSnapshotStateNodeSink {
         let native_path = super::database_path::existing(path)?;
         let mut options = database_options();
         if let Some(rate) = limits.write_bytes_per_second {
+            // The live store and the throttled snapshot check share RocksDB's flush pool.
+            // Each schedules one flush at a time.
+            rocksdb::Env::new()?.set_high_priority_background_threads(2);
             options.set_ratelimiter(i64::try_from(rate).unwrap_or(i64::MAX), 100_000, 10);
         }
         let db = DB::open_cf_descriptors(&options, native_path.as_ref(), descriptors())?;
