@@ -393,7 +393,9 @@ impl ChainStoreSession {
                     let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
                     let restored = (|| -> Result<TraiDagStore, ChainStoreError> {
                         let state = recovery.state_nodes.node_bytes()?;
-                        SnapshotRoom::install(state, DISK_HARD_FREE_BYTES).require_on(slot_path)?;
+                        let count = recovery.state_nodes.node_count()?;
+                        SnapshotRoom::install(state, count, DISK_HARD_FREE_BYTES)
+                            .require_on(slot_path)?;
                         let started = std::time::Instant::now();
                         tracing::info!(
                             height = recovery.head.height(),

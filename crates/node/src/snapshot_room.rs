@@ -4,12 +4,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use tenrai_traidag_storage::size_text;
 
-/// Beside its package, the check and the install need at least twice the package: the checked
-/// state, then the store copied from it.
-const LEAST_TENTHS: u64 = 20;
+/// Beside its package, the checked state and the store copied from it take nearly three times the
+/// package by the end of the install.
+const LEAST_TENTHS: u64 = 29;
 
-/// At their peak they took up to two and a half times the package.
-const AMPLE_TENTHS: u64 = 25;
+/// With room over that for the table merges that run meanwhile.
+const AMPLE_TENTHS: u64 = 32;
+
+/// Beside its bytes, each node takes about this much in the store: its key in its blob record and
+/// in the key tables, the record header and the table entry.
+const STORE_BYTES_PER_NODE: u64 = 176;
 
 /// The steps of a snapshot start that first make sure the disk can hold them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,13 +83,15 @@ impl SnapshotRoom {
         Self::beside(SnapshotRoomStep::Check, package, reserve)
     }
 
-    /// Before the checked state is copied into the store, which takes at least as much again.
-    pub(crate) fn install(state: u64, reserve: u64) -> Self {
-        let least = state.saturating_add(reserve);
+    /// Before the checked state is copied into the store, which keeps each node with its key twice.
+    pub(crate) fn install(state: u64, nodes: u64, reserve: u64) -> Self {
+        let least = state
+            .saturating_add(nodes.saturating_mul(STORE_BYTES_PER_NODE))
+            .saturating_add(reserve);
         Self {
             step: SnapshotRoomStep::Install,
             least,
-            ample: least.saturating_add(state / 4),
+            ample: least.saturating_add(least / 8),
         }
     }
 
