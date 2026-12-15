@@ -299,6 +299,8 @@ where
         self,
     ) -> Result<VerifiedBootstrapRecoveryStream<S>, BootstrapRecoveryStreamError<S::Error>> {
         let (state_nodes, metadata) = self.direct.finish_into_sink()?;
+        let started = std::time::Instant::now();
+        tracing::info!("checking the anchors, queues and committees the snapshot records");
         let verified = verify_recovery_metadata(
             self.genesis,
             self.rules,
@@ -310,6 +312,10 @@ where
             self.head,
             self.limits,
         )?;
+        tracing::info!(
+            "checked the anchors, queues and committees in {}",
+            crate::progress::duration_text(started.elapsed())
+        );
         Ok(VerifiedBootstrapRecoveryStream {
             genesis: self.genesis,
             rules: self.rules,

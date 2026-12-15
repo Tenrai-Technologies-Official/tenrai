@@ -143,6 +143,11 @@ fn rate_text(bytes_per_second: u64) -> String {
     }
 }
 
+/// For example "12 min".
+pub(crate) fn duration_text(elapsed: Duration) -> String {
+    duration(elapsed.as_secs())
+}
+
 fn duration(seconds: u64) -> String {
     match seconds {
         0..=59 => format!("{seconds} s"),

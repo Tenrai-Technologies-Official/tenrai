@@ -110,3 +110,102 @@ fn only_a_failure_of_this_machine_keeps_a_package_for_another_check() {
     assert!(!Checked::Package(Local::Authentication).is_local_failure());
     assert!(!Checked::Recovery(Stream::Recovery(Recovery::GenesisCheckpoint)).is_local_failure());
 }
+
+#[test]
+fn the_state_check_counts_every_read_and_still_finds_a_node_it_missed() {
+    let path = test_directory("snapshot-state-read-repeated");
+    let sink =
+        RocksSnapshotStateNodeSink::create(&path, RocksSnapshotStateNodeSinkLimits::default())
+            .unwrap();
+    let (first, second, walked) = (Hash384([41; 48]), Hash384([42; 48]), Hash384([43; 48]));
+    sink.insert(first, &[7; 10]).unwrap();
+    sink.insert(second, &[7; 11]).unwrap();
+    sink.insert_walked(walked, &[7; 12]).unwrap();
+    assert!(sink.checking.lock().unwrap().is_none());
+    sink.begin_validation().unwrap();
+    for _ in 0..3 {
+        assert!(sink.read(first).unwrap().is_some());
+    }
+    assert!(sink.read(walked).unwrap().is_some());
+    assert!(sink.read(Hash384([44; 48])).unwrap().is_none());
+    let read = sink
+        .checking
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|read| read.bytes);
+    assert_eq!(read, Some(42));
+    assert!(matches!(
+        sink.require_closure(),
+        Err(RocksSnapshotStateNodeSinkError::ClosureMismatch)
+    ));
+    sink.close_and_remove().unwrap();
+}
+
+#[test]
+fn the_state_check_ends_once_every_node_was_read() {
+    let path = test_directory("snapshot-state-read-complete");
+    let sink =
+        RocksSnapshotStateNodeSink::create(&path, RocksSnapshotStateNodeSinkLimits::default())
+            .unwrap();
+    let ids = [Hash384([45; 48]), Hash384([46; 48])];
+    for id in ids {
+        sink.insert(id, &[7; 10]).unwrap();
+    }
+    sink.begin_validation().unwrap();
+    for id in [ids[0], ids[1], ids[0]] {
+        assert!(sink.read(id).unwrap().is_some());
+    }
+    sink.require_closure().unwrap();
+    assert!(sink.checking.lock().unwrap().is_none());
+    sink.close_and_remove().unwrap();
+}
+
+#[test]
+fn a_stopping_node_ends_the_closure_scan() {
+    let path = test_directory("snapshot-state-read-stopped");
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink =
+        RocksSnapshotStateNodeSink::create(&path, RocksSnapshotStateNodeSinkLimits::default())
+            .unwrap()
+            .stopping_with(Arc::clone(&stop));
+    let id = Hash384([47; 48]);
+    sink.insert(id, &[7; 10]).unwrap();
+    sink.begin_validation().unwrap();
+    assert!(sink.read(id).unwrap().is_some());
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        sink.require_closure(),
+        Err(RocksSnapshotStateNodeSinkError::Stopped)
+    ));
+    stop.store(false, Ordering::Release);
+    sink.close_and_remove().unwrap();
+}
+
+#[test]
+fn the_merge_teller_ends_with_the_merge() {
+    let path = test_directory("snapshot-merge-teller");
+    std::fs::create_dir_all(&path).unwrap();
+    let started = std::time::Instant::now();
+    let mut merged = false;
+    super::super::validation::telling_while(&path, started, || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        merged = true;
+    });
+    assert!(merged);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn a_merge_that_panics_ends_its_progress_lines() {
+    let path = test_directory("snapshot-merge-teller-panic");
+    std::fs::create_dir_all(&path).unwrap();
+    let started = std::time::Instant::now();
+    let merged = std::panic::catch_unwind(|| {
+        super::super::validation::telling_while(&path, started, || panic!("the merge failed"));
+    });
+    assert!(merged.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(path);
+}

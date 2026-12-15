@@ -149,6 +149,8 @@ struct PendingVisits {
 struct SinkStats {
     nodes: u64,
     bytes: u64,
+    state_nodes: u64,
+    state_bytes: u64,
 }
 
 /// A fresh RocksDB-backed source for one snapshot's authenticated nodes.
@@ -163,6 +165,8 @@ pub struct RocksSnapshotStateNodeSink {
     pending_walked: Mutex<PendingWalked>,
     pending_visits: Mutex<PendingVisits>,
     stats: Mutex<SinkStats>,
+    // What the check of the state has read so far.
+    checking: Mutex<Option<validation::StateRead>>,
     /// Set when the node stops; a check beside it then ends instead of holding the stop up.
     stop: Option<Arc<AtomicBool>>,
 }
@@ -240,6 +244,7 @@ impl RocksSnapshotStateNodeSink {
             pending_walked: Mutex::new(PendingWalked::default()),
             pending_visits: Mutex::new(PendingVisits::default()),
             stats: Mutex::new(SinkStats::default()),
+            checking: Mutex::new(None),
             stop: None,
         })
     }
@@ -277,6 +282,14 @@ impl RocksSnapshotStateNodeSink {
             .lock()
             .map_err(|_| RocksSnapshotStateNodeSinkError::LockPoisoned)?
             .nodes)
+    }
+
+    fn state_counts(&self) -> Result<(u64, u64), RocksSnapshotStateNodeSinkError> {
+        let stats = self
+            .stats
+            .lock()
+            .map_err(|_| RocksSnapshotStateNodeSinkError::LockPoisoned)?;
+        Ok((stats.state_nodes, stats.state_bytes))
     }
 
     pub fn node_bytes(&self) -> Result<u64, RocksSnapshotStateNodeSinkError> {
@@ -388,12 +401,19 @@ impl RocksSnapshotStateNodeSink {
                 .nodes
                 .checked_add(1)
                 .ok_or(RocksSnapshotStateNodeSinkError::CounterOverflow)?;
+            let length = u64::try_from(bytes.len())
+                .map_err(|_| RocksSnapshotStateNodeSinkError::CounterOverflow)?;
             stats.bytes = stats
                 .bytes
-                .checked_add(
-                    u64::try_from(bytes.len())
-                        .map_err(|_| RocksSnapshotStateNodeSinkError::CounterOverflow)?,
-                )
+                .checked_add(length)
+                .ok_or(RocksSnapshotStateNodeSinkError::CounterOverflow)?;
+            stats.state_nodes = stats
+                .state_nodes
+                .checked_add(1)
+                .ok_or(RocksSnapshotStateNodeSinkError::CounterOverflow)?;
+            stats.state_bytes = stats
+                .state_bytes
+                .checked_add(length)
                 .ok_or(RocksSnapshotStateNodeSinkError::CounterOverflow)?;
         }
         if self
