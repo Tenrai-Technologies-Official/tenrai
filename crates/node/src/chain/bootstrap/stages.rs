@@ -635,20 +635,24 @@ impl ChainStoreSession {
         };
         if let Some(head) = signer_head {
             let anchor = chain.finalized_head()?;
-            let permitted_span = rules.at(head.height()).epoch_rules().cuts_per_epoch();
-            if head
-                .height()
-                .checked_sub(anchor.height())
-                .is_none_or(|span| span > permitted_span)
-                || (head.height() == anchor.height() && head.encode() != anchor.encode())
-            {
-                drop(chain);
-                reservation.cleanup()?;
-                return Err(SnapshotSlotError::ValidatorJournalPreservationRequired.into());
+            // A journal below the anchor moves whole onto the replacement when it activates. One
+            // at or above it waits until the replacement reaches its head, at most an epoch on.
+            if head.height() >= anchor.height() {
+                let permitted_span = rules.at(head.height()).epoch_rules().cuts_per_epoch();
+                if head
+                    .height()
+                    .checked_sub(anchor.height())
+                    .is_none_or(|span| span > permitted_span)
+                    || (head.height() == anchor.height() && head.encode() != anchor.encode())
+                {
+                    drop(chain);
+                    reservation.cleanup()?;
+                    return Err(SnapshotSlotError::ValidatorJournalPreservationRequired.into());
+                }
+                journal = journal
+                    .catching_up(RecoveryTarget::new(head.height(), head.cut_id()))
+                    .map_err(|_| ChainStoreError::SnapshotRecoveryTargetMismatch)?;
             }
-            journal = journal
-                .catching_up(RecoveryTarget::new(head.height(), head.cut_id()))
-                .map_err(|_| ChainStoreError::SnapshotRecoveryTargetMismatch)?;
         }
         if let Err(error) =
             snapshot_slot::write_recovery_journal(&self.data_dir, genesis, rules, journal)

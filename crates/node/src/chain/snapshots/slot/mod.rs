@@ -147,6 +147,8 @@ pub enum SnapshotSlotError {
     ValidatorJournalPreservationRequired,
     #[error("the predecessor's validator journals could not be checked: {0}")]
     ValidatorJournalInspection(#[source] tenrai_traidag_storage::StoreError),
+    #[error("the predecessor's validator store is halted; it stays in place with its journal")]
+    ValidatorJournalHalted,
     #[error("peer snapshot recovery is incomplete; resume recovery or reset the chain database")]
     RecoveryInProgress,
     #[error(

@@ -313,7 +313,10 @@ impl SnapshotRecoveryActivation {
     ) -> Result<u64, ChainStoreError> {
         let signer_head =
             snapshot_slot::replacement_journal_head(&self.data_dir, self.genesis, self.slot)?;
-        if let Some(head) = signer_head {
+        // A journal below the anchor moves onto any certified tail; one at or above it bounds it.
+        if let Some(head) = signer_head
+            && head.height() >= self.anchor_target()?.height()
+        {
             if target != RecoveryTarget::new(head.height(), head.cut_id()) {
                 return Err(ChainStoreError::SnapshotRecoveryTargetMismatch);
             }

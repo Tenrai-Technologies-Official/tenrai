@@ -56,8 +56,12 @@ pub enum StoreError {
     FinalizedHeadGenesisMismatch,
     #[error("stored current finalized head does not match the descriptor chain ID")]
     FinalizedHeadChainId,
-    #[error("validator journal recovery requires the same finalized head in both stores")]
+    #[error(
+        "validator journal recovery requires the same finalized head or a later one in the replacement store"
+    )]
     ValidatorRecoveryHead,
+    #[error("a halted validator store keeps its journal and its halt; it is not replaced")]
+    ValidatorRecoveryHalted,
     #[error("validator journal record differs in the replacement store")]
     ValidatorRecoveryConflict,
     #[error("archive verification checkpoint is invalid: {0}")]

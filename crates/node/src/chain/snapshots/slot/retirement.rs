@@ -149,13 +149,20 @@ pub(in crate::chain) fn preserve_replacement_journal(
     chain
         .store()
         .transfer_validator_recovery_state(&path, mask_key.copy_bytes(), genesis, chain.rules())
-        .map_err(|error| match error {
-            tenrai_traidag_storage::StoreError::ValidatorRecoveryHead => {
-                SnapshotSlotError::ValidatorJournalPreservationRequired
-            }
-            other => SnapshotSlotError::ValidatorJournalInspection(other),
-        })?;
+        .map_err(journal_error)?;
     Ok(())
+}
+
+fn journal_error(error: tenrai_traidag_storage::StoreError) -> SnapshotSlotError {
+    match error {
+        tenrai_traidag_storage::StoreError::ValidatorRecoveryHead => {
+            SnapshotSlotError::ValidatorJournalPreservationRequired
+        }
+        tenrai_traidag_storage::StoreError::ValidatorRecoveryHalted => {
+            SnapshotSlotError::ValidatorJournalHalted
+        }
+        other => SnapshotSlotError::ValidatorJournalInspection(other),
+    }
 }
 
 pub(in crate::chain) fn replacement_journal_head(
@@ -164,10 +171,7 @@ pub(in crate::chain) fn replacement_journal_head(
     successor: RecoveredSlot,
 ) -> Result<Option<tenrai_traidag::DecodedFinalizedHeadRecord>, SnapshotSlotError> {
     replacement_journal_path(data_dir, genesis, successor)?
-        .map(|path| {
-            TraiDagStore::validator_recovery_head(&path, genesis)
-                .map_err(SnapshotSlotError::ValidatorJournalInspection)
-        })
+        .map(|path| TraiDagStore::validator_recovery_head(&path, genesis).map_err(journal_error))
         .transpose()
 }
 

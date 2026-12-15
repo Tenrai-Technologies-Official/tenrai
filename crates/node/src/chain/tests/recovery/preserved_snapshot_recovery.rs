@@ -406,3 +406,81 @@ fn invalid_tail_never_selects_or_replaces_the_preserved_store() {
     );
     fixture.cleanup();
 }
+
+/// A validator journal below the package anchor puts no bound on the tail: the whole journal moves
+/// onto the store at the tail's head, and the old store goes.
+#[test]
+fn a_journal_below_the_anchor_moves_onto_the_store_at_the_tail() {
+    use tenrai_traidag::{WorkBody, WorkHeader};
+    use tenrai_traidag_storage::VotedWorkError;
+
+    let mut fixture = fixture("journal-below-anchor");
+    let signer = seats().remove(0).seed.public_key();
+    let old = ChainStore::open_with_storage_mode(
+        &fixture.target_path,
+        &fixture.manifest,
+        fixture.storage,
+    )
+    .unwrap();
+    old.store()
+        .require_validator_signer_continuity(signer.as_bytes(), true)
+        .unwrap();
+    assert_eq!(old.finalized_head().unwrap(), fixture.old_head);
+    let old_path = old.database_path().to_path_buf();
+    drop(old);
+    let tail_head = FinalizedHead::from_candidate(fixture.tail.candidate);
+    let (chain, mut activation) = stage_then_restart(&mut fixture);
+
+    assert_eq!(
+        activation
+            .maximum_tail_span(RecoveryTarget::from_head(tail_head), 77)
+            .unwrap(),
+        77
+    );
+    activation
+        .begin_catch_up(RecoveryTarget::from_head(tail_head))
+        .unwrap();
+    let mut recovered = CutEngine::new(chain.clone(), seats()).unwrap();
+    assert_eq!(
+        recovered
+            .apply_certified_cut(fixture.tail.clone())
+            .unwrap()
+            .head,
+        tail_head
+    );
+    drop(recovered);
+    activation.authorize_preserved_replacement(&chain).unwrap();
+    activation.activate_for_chain(&chain).unwrap();
+    assert!(
+        chain
+            .store()
+            .has_validator_signer_continuity(signer.as_bytes())
+            .unwrap()
+    );
+    // The old store closed its custody at its own head; the replacement keeps its own.
+    assert!(matches!(
+        chain.store().record_voted_work(
+            tail_head.height(),
+            std::iter::empty::<(&WorkHeader, &WorkBody)>()
+        ),
+        Err(VotedWorkError::ClosedHeight)
+    ));
+    drop(chain);
+
+    let reopened = ChainStore::open_with_storage_mode(
+        &fixture.target_path,
+        &fixture.manifest,
+        fixture.storage,
+    )
+    .unwrap();
+    assert_eq!(reopened.finalized_head().unwrap(), tail_head);
+    assert!(!old_path.exists());
+    assert!(
+        reopened
+            .store()
+            .has_validator_signer_continuity(signer.as_bytes())
+            .unwrap()
+    );
+    drop(reopened);
+    fixture.cleanup();
+}

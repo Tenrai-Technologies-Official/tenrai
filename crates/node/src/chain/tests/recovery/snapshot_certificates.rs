@@ -3,7 +3,7 @@
 //! certificate, which must be a quorum of the committee that finalized the cut.
 
 use crate::StorageConfig;
-use crate::chain::bootstrap::{ChainStore, ChainStoreError, SnapshotSlotError};
+use crate::chain::bootstrap::{ChainStore, SnapshotSlotError};
 use crate::chain::engine::CutEngine;
 use crate::chain::engine::tests::{directory, manifest, seats};
 use crate::chain::snapshot_fixture::{forge_cut_certificates, stage_snapshot};
@@ -59,7 +59,7 @@ fn a_continuation_cut_with_a_forged_certificate_never_stages() {
 }
 
 #[test]
-fn a_valid_snapshot_cannot_replace_the_local_validator_journal() {
+fn a_valid_snapshot_past_the_local_validator_journal_carries_it() {
     let root = directory("snapshot-validator-journal");
     let source = source(&root.join("source"));
     let manifest = manifest();
@@ -73,24 +73,26 @@ fn a_valid_snapshot_cannot_replace_the_local_validator_journal() {
     let local_head = local.finalized_head().unwrap();
     let local_path = local.database_path().to_path_buf();
     drop(local);
+    let snapshot_head = source.chain().finalized_head().unwrap();
+    assert!(snapshot_head.height() > local_head.height());
 
-    let staged = stage_snapshot(
+    let carried = stage_snapshot(
         &source,
         genesis.clone(),
         &target,
         &root.join("package"),
         StorageConfig::default(),
         |continuation| continuation,
-    );
-    assert!(matches!(
-        staged,
-        Err(ChainStoreError::SnapshotSlot(
-            SnapshotSlotError::ValidatorJournalPreservationRequired
-        ))
-    ));
+    )
+    .unwrap()
+    .activate_at_snapshot()
+    .unwrap();
+    assert_eq!(carried.finalized_head().unwrap(), snapshot_head);
+    assert_ne!(carried.database_path(), local_path);
+    drop(carried);
     let local = ChainStore::open(&target, &manifest).unwrap();
-    assert_eq!(local.database_path(), local_path);
-    assert_eq!(local.finalized_head().unwrap(), local_head);
+    assert_eq!(local.finalized_head().unwrap(), snapshot_head);
+    assert!(!local_path.exists());
     assert!(
         local
             .store()
