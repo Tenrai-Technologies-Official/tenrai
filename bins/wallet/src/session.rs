@@ -323,15 +323,29 @@ impl Session {
 
     /// Also rereads the files other processes on this vault may have changed.
     pub(crate) async fn begin(&mut self, reload_coins: bool) -> Result<OperationLock> {
+        let operation = self.begin_local().await?;
+        self.refresh_for_operation(&operation, reload_coins).await?;
+        Ok(operation)
+    }
+
+    pub(crate) async fn begin_local(&mut self) -> Result<OperationLock> {
         let operation = OperationLock::wait(&self.vault_file).await?;
         self.public_state.intent = None;
         self.reload_outbox()?;
         self.book.reload()?;
+        Ok(operation)
+    }
+
+    pub(crate) async fn refresh_for_operation(
+        &mut self,
+        operation: &OperationLock,
+        reload_coins: bool,
+    ) -> Result<()> {
         if reload_coins || self.account.indexed_height() < self.public_spend_floor {
-            let settled = self.refresh_with(Some(&operation)).await?;
+            let settled = self.refresh_with(Some(operation)).await?;
             announce(&settled.done);
         }
-        Ok(operation)
+        Ok(())
     }
 
     /// Between two reads only this process changes the list, unless another one works on the vault too.

@@ -4,7 +4,7 @@ use crate::daemon::methods::quote::{QuoteManyParams, quote_for_session};
 use tenrai_traidag::{UtxoRecord, UtxoSource};
 use tenrai_wallet::Rules;
 
-async fn fixture() -> (Harness, Session, Rules, String) {
+pub(crate) async fn fixture() -> (Harness, Session, Rules, String) {
     let harness = Harness::with_wallet(|wallet| {
         Proofs::new(9, |sent| {
             vec![
@@ -21,6 +21,14 @@ async fn fixture() -> (Harness, Session, Rules, String) {
     })
     .await;
     let mut session = harness.session().await;
+    refresh_coins(&harness, &mut session).await;
+    let rules = Rules::from_profile(fixture::Basis::new().rules.at(9), 9).unwrap();
+    let recipient = tenrai_primitives::Address::new(SpendLock::key_mldsa65([76; 40]).unwrap())
+        .to_text(session.network());
+    (harness, session, rules, recipient)
+}
+
+pub(crate) async fn refresh_coins(harness: &Harness, session: &mut Session) {
     let owner = tenrai_primitives::Address::new(session.wallet.get().unwrap().lock())
         .to_text(session.network());
     let record = UtxoRecord::new(
@@ -33,11 +41,8 @@ async fn fixture() -> (Harness, Session, Rules, String) {
     .unwrap();
     harness.coin_snapshot(&session.account.addresses(), &owner, record);
     session.account.refresh(&session.service).await.unwrap();
-    let rules = Rules::from_profile(fixture::Basis::new().rules.at(9), 9).unwrap();
-    let recipient = tenrai_primitives::Address::new(SpendLock::key_mldsa65([76; 40]).unwrap())
-        .to_text(session.network());
-    (harness, session, rules, recipient)
 }
+
 fn params(recipient: &str, subtract: bool) -> QuoteManyParams {
     serde_json::from_value(
         serde_json::json!({"recipients":[{"address":recipient,"amount":"0.5"}],
@@ -45,6 +50,7 @@ fn params(recipient: &str, subtract: bool) -> QuoteManyParams {
     )
     .unwrap()
 }
+
 #[tokio::test]
 async fn repeated_unsigned_quotes_create_no_original_or_hold_and_leave_inputs_available_to_send() {
     let (harness, mut session, rules, recipient) = fixture().await;

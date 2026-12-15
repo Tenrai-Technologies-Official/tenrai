@@ -29,6 +29,7 @@ struct Source {
     poison: Mutex<Option<fn(&mut serde_json::Value)>>,
     signer: ResponseSigner,
     posts: AtomicUsize,
+    payment_wires: Mutex<Vec<String>>,
     cuts: AtomicUsize,
 }
 async fn answer(
@@ -57,6 +58,13 @@ async fn answer(
                     let posted: serde_json::Value = serde_json::from_slice(&request).unwrap();
                     assert_eq!(posted["bytes"], hex::encode(&proofs.sent.wire));
                     assert!(proofs.sent.registration_frame().unwrap().is_some());
+                } else {
+                    let posted: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                    source
+                        .payment_wires
+                        .lock()
+                        .unwrap()
+                        .push(posted["wire_hex"].as_str().unwrap().to_owned());
                 }
                 source.posts.fetch_add(1, Ordering::SeqCst);
                 serde_json::json!({"message":"uncertain original POST"})
@@ -80,12 +88,11 @@ async fn answer(
     );
     if let Some(reply) = source.replies.lock().unwrap().get(path) {
         document = reply.clone();
-    }
-    if matches!(path, "/v1/transactions" | "/v1/private/registrations") {
+    } else if matches!(path, "/v1/transactions" | "/v1/private/registrations") {
         status = StatusCode::GATEWAY_TIMEOUT;
-        if source.delay_posts.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+    }
+    if status == StatusCode::GATEWAY_TIMEOUT && source.delay_posts.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     if path == "/v1/proofs/utxo-presence"
         && let Some(poison) = *source.poison.lock().unwrap()
@@ -175,6 +182,7 @@ impl Harness {
             poison: Mutex::new(None),
             signer: ResponseSigner::new(MlDsa65KeygenSeed::from_bytes([83; 32])),
             posts: AtomicUsize::new(0),
+            payment_wires: Mutex::new(Vec::new()),
             cuts: AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,6 +199,57 @@ impl Harness {
             task,
             directory,
         }
+    }
+    pub fn acknowledge(&self, sent: &tenrai_wallet::Sent) {
+        use tenrai_client_api::{TransactionLifecycle, TransactionSubmissionReceipt};
+        let receipt = TransactionSubmissionReceipt {
+            api_version: ApiVersion::V1,
+            transaction_id: Hash384Hex::new(sent.transaction_id),
+            lifecycle: TransactionLifecycle::Processing,
+        };
+        self.server.replies.lock().unwrap().insert(
+            "/v1/transactions".into(),
+            serde_json::to_value(receipt).unwrap(),
+        );
+    }
+
+    pub fn payment_wires(&self) -> Vec<String> {
+        self.server.payment_wires.lock().unwrap().clone()
+    }
+
+    pub fn serve_manifest(&self) {
+        use tenrai_client_api::{
+            AtomAmount, TransactionLimitsDto, TransactionManifest, TransactionMassRulesDto,
+        };
+        use tenrai_primitives::params::consensus::{
+            MAX_TRANSACTION_VALIDITY_CUTS, MAX_TRANSPARENT_PAYLOAD_BYTES,
+        };
+        let profile = Basis::new().rules.at(self.source.head.height());
+        let execution = profile.execution_rules();
+        let ledger = execution.ledger();
+        let manifest = TransactionManifest {
+            api_version: ApiVersion::V1,
+            network: Network::Development,
+            chain_id: Hash384Hex::new(execution.chain_id()),
+            protocol_version: execution.protocol_version(),
+            params_hash: Hash384Hex::new(profile.params_hash()),
+            ledger_rules_hash: Hash384Hex::new(ledger.hash()),
+            finalized: self.source.anchor(),
+            transaction_limits: TransactionLimitsDto::try_from_wire(ledger.transaction_limits())
+                .unwrap(),
+            transaction_mass_rules: TransactionMassRulesDto::from_wire(ledger.mass_rules()),
+            minimum_fee_per_mass: AtomAmount::new(ledger.fee_rules().minimum_fee_per_mass),
+            max_transaction_mass: execution
+                .work_mass()
+                .maximum_single_transaction_mass()
+                .unwrap(),
+            max_transparent_payload_bytes: MAX_TRANSPARENT_PAYLOAD_BYTES as u32,
+            max_validity_cuts: MAX_TRANSACTION_VALIDITY_CUTS,
+        };
+        self.server.replies.lock().unwrap().insert(
+            "/v1/transactions/manifest".into(),
+            serde_json::to_value(manifest).unwrap(),
+        );
     }
     pub fn registration_responses(&self, proofs: &Proofs, alternate_cut: bool) {
         *self.server.replies.lock().unwrap() = proofs.registration_views().into_iter().collect();

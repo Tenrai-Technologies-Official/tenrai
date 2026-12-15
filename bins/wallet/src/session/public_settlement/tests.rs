@@ -565,7 +565,7 @@ async fn a_slow_inventory_cohort_does_not_pin_financial_closure_to_an_old_point_
 
 mod selected_inputs;
 
-mod quotes;
+pub(crate) mod quotes;
 
 #[test]
 fn open_sends_are_checked_at_once_first_then_ever_less_often_up_to_five_minutes() {

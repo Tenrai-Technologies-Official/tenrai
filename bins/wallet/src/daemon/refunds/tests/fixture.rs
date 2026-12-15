@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::daemon::test_state as state;
 
 pub(super) fn point() -> OutPoint {
     OutPoint {
@@ -22,29 +23,6 @@ pub(super) async fn harness(height: u64) -> Harness {
         })
     })
     .await
-}
-pub(super) fn state(session: Session) -> State {
-    let signing = session.wallet.gate();
-    let (events, _) = tokio::sync::broadcast::channel(8);
-    let (watch, _) = tokio::sync::mpsc::unbounded_channel();
-    State {
-        session: Arc::new(tokio::sync::Mutex::new(session)),
-        events,
-        watch,
-        token: zeroize::Zeroizing::new("test-only".into()),
-        live: std::sync::atomic::AtomicBool::new(false),
-        started_at_millis: 0,
-        auto: crate::daemon::auto::Auto::refund_fixture(),
-        clients: Arc::new(tokio::sync::Semaphore::new(1)),
-        poke: tokio::sync::Notify::new(),
-        signing,
-        refunds: Runtime::new(true),
-        private_trust: crate::private_scan::Trust::default(),
-        private_prover: None,
-        private_accept_unreviewed: false,
-        private_scan: tokio::sync::Mutex::new(()),
-        status: crate::daemon::StatusCache::default(),
-    }
 }
 pub(super) async fn enroll(
     session: &mut Session,

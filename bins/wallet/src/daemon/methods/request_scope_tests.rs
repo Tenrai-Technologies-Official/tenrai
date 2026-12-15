@@ -83,6 +83,229 @@ fn missing_archived_receipts_have_a_typed_reason_distinct_from_transient_unknown
     assert!(busy["data"].get("reason").is_none());
 }
 
+async fn mock_connection(session: &mut Session) -> tokio::net::TcpListener {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    session.service =
+        tenrai_wallet::Service::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    listener
+}
+
+async fn wait_for_manifest(listener: tokio::net::TcpListener) {
+    use tokio::io::AsyncBufReadExt;
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert!(line.starts_with("GET /v1/transactions/manifest "));
+}
+
+async fn payout_rpc(state: &State, request: Value) -> Result<Value, Fault> {
+    let doc = Box::pin(send_many(state, params(request)?)).await?;
+    Ok(serde_json::to_value(doc).unwrap())
+}
+
+fn payout_request(session: &mut Session, recipient: &str) -> Value {
+    json!({
+        "recipients": [{"address":recipient,"amount":"0.5"}],
+        "fee":"minimum", "max_fee":"0.1", "subtract_fee":false, "dry_run":false,
+        "request_id":"payout-retry", "allow_preflight_deferral":true,
+        "expected_request_archive_id":session.public_archive_identity().unwrap(),
+        "expected_account":session.account.account(),
+        "expected_chain_id":session.chain_id().to_hex(), "recovery_only":false
+    })
+}
+
+#[tokio::test]
+async fn payout_recovers_after_disconnect_during_required_coin_refresh() {
+    use crate::daemon::test_state;
+    use crate::session::{
+        OperationLock,
+        public_settlement::tests::{fixture::Proofs, harness::Harness},
+    };
+    let harness = Harness::new(Proofs::new(9, |_| Vec::new())).await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(vec![harness.source.sent.clone()], &operation)
+        .unwrap();
+    drop(operation);
+    let settled = session.settle().await.unwrap();
+    assert_eq!(settled.done[0].1, tenrai_wallet::Settlement::Unknown);
+    drop(session);
+
+    let mut session = harness.session().await;
+    let recipient = session.receive_address().unwrap();
+    let mut request = payout_request(&mut session, &recipient.address);
+    let listener = mock_connection(&mut session).await;
+    let disconnect = tokio::spawn(async move {
+        let _ = listener.accept().await.unwrap();
+    });
+    let wallet = test_state(session);
+    let receipt = payout_rpc(&wallet, request.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    tokio::time::timeout(std::time::Duration::from_secs(10), disconnect)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt["outcome"], "deferred");
+    assert_eq!(receipt["reason"], "node_sync");
+    drop(wallet);
+    let wallet = test_state(harness.session().await);
+    request["recovery_only"] = json!(true);
+    let recovered = payout_rpc(&wallet, request)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(recovered, receipt);
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn payout_restart_while_awaiting_the_node_keeps_the_same_reservation() {
+    use crate::daemon::test_state;
+    use crate::session::public_settlement::tests::quotes::fixture;
+
+    let (harness, mut session, _, recipient) = fixture().await;
+    let mut request = payout_request(&mut session, &recipient);
+    let listener = mock_connection(&mut session).await;
+    let wallet = test_state(session);
+    {
+        let pending = payout_rpc(&wallet, request.clone());
+        tokio::select! {
+            result = pending => panic!("payment finished before disconnect: {:?}", result.map_err(|e| e.code)),
+            () = wait_for_manifest(listener) => {}
+        }
+    }
+    drop(wallet);
+    request["recovery_only"] = json!(true);
+    let wallet = test_state(harness.session().await);
+    let result = payout_rpc(&wallet, request.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(result["outcome"], "deferred");
+    assert_eq!(result["request_id"], request["request_id"]);
+    assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn payout_restart_during_submission_only_resends_the_archived_bytes() {
+    use crate::daemon::test_state;
+    use crate::session::public_settlement::tests::quotes::fixture;
+
+    let (harness, mut session, _, recipient) = fixture().await;
+    harness.serve_manifest();
+    harness.delay_posts();
+    let mut request = payout_request(&mut session, &recipient);
+    let wallet = test_state(session);
+    tokio::select! {
+        result = payout_rpc(&wallet, request.clone()) => panic!("unexpected receipt: {:?}", result.map_err(|e| e.code)),
+        () = harness.post_observed() => {}
+    }
+    drop(wallet);
+    let session = harness.session().await;
+    let original = session.waiting().next().unwrap();
+    let wire = hex::encode(&original.wire);
+    harness.acknowledge(original);
+    let reopened = test_state(session);
+    request["recovery_only"] = json!(true);
+    let result = payout_rpc(&reopened, request)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(result["duplicate"], true);
+    assert_eq!(harness.payment_wires(), vec![wire; 2]);
+}
+
+#[tokio::test]
+async fn payout_recovers_the_same_request_after_manifest_disconnect_and_lost_replies() {
+    use crate::daemon::test_state;
+    use crate::session::public_settlement::tests::quotes::{fixture, refresh_coins};
+
+    let (harness, mut session, _, recipient) = fixture().await;
+    let mut request = payout_request(&mut session, &recipient);
+    let listener = mock_connection(&mut session).await;
+    let disconnect = tokio::spawn(wait_for_manifest(listener));
+    let wallet = test_state(session);
+    let receipt = payout_rpc(&wallet, request.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    tokio::time::timeout(std::time::Duration::from_secs(10), disconnect)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(wallet);
+    let retry = test_state(harness.session().await);
+    request["recovery_only"] = json!(true);
+    let second = payout_rpc(&retry, request.clone()).await;
+    assert_eq!(receipt["outcome"], "deferred");
+    assert_eq!(receipt["reason"], "node_sync");
+    assert_eq!(second.unwrap_or_else(|e| panic!("{}", e.message)), receipt);
+    assert_eq!(harness.posts(), 0);
+    let mut unrecorded = request.clone();
+    unrecorded["request_id"] = json!("unknown-payment");
+    assert_eq!(
+        payout_rpc(&retry, unrecorded).await.unwrap_err().code,
+        -32002
+    );
+    let mut opted_out = request.clone();
+    opted_out["allow_preflight_deferral"] = json!(false);
+    assert_eq!(
+        payout_rpc(&retry, opted_out).await.unwrap_err().code,
+        -32002
+    );
+    let mut changed = request.clone();
+    changed["recipients"][0]["amount"] = json!("0.6");
+    assert_eq!(payout_rpc(&retry, changed).await.unwrap_err().code, -32602);
+    drop(retry);
+
+    harness.serve_manifest();
+    let mut synced = harness.session().await;
+    refresh_coins(&harness, &mut synced).await;
+    let ready = test_state(synced);
+    request["recovery_only"] = json!(false);
+    let error = payout_rpc(&ready, request.clone()).await.unwrap_err();
+    assert_eq!(error.code, -32002, "{}", error.message);
+    assert_eq!(harness.posts(), 1);
+    let original = ready.session.lock().await.waiting().next().unwrap().clone();
+    drop(ready);
+
+    harness.acknowledge(&original);
+    let reopened = test_state(harness.session().await);
+    request["recovery_only"] = json!(true);
+    let recovered = payout_rpc(&reopened, request.clone()).await;
+    let recovered = recovered.unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(recovered["outcome"], "pending");
+    assert_eq!(recovered["duplicate"], true);
+    assert_eq!(recovered["transaction"], original.transaction_id.to_hex());
+    assert_eq!(
+        harness.payment_wires(),
+        vec![hex::encode(&original.wire); 2]
+    );
+    let params = params(request).unwrap_or_else(|e| panic!("{}", e.message));
+    let inspection = inspect_send_many(&reopened, params)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let inspection = serde_json::to_value(inspection).unwrap();
+    assert_eq!(inspection["state"], "archived");
+    assert_eq!(inspection["signed_artifacts"], 1);
+    let session = reopened.session.lock().await;
+    let kept: Vec<_> = session.waiting().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].wire, original.wire);
+}
+
+#[test]
+fn only_typed_node_outages_with_no_submission_can_defer_a_payment() {
+    use crate::private_pending::PublicDeferral;
+
+    let unavailable = anyhow::Error::new(ServiceError::Unreachable("offline".into()));
+    assert_eq!(sync_deferral(&unavailable), Some(PublicDeferral::NodeSync));
+    assert!(sync_deferral(&unavailable.context(OutcomeUnknown)).is_none());
+    assert!(sync_deferral(&ServiceError::Signature.into()).is_none());
+    assert!(sync_deferral(&anyhow::anyhow!("offline")).is_none());
+}
+
 #[test]
 fn only_the_typed_public_index_error_is_retryable_for_the_certified_floor() {
     let message = "public coins are behind a certified spend; refresh from an up-to-date node before planning";

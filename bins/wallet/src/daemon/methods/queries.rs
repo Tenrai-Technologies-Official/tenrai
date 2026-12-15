@@ -190,10 +190,35 @@ async fn spend_payment(
         check_request_id(request).map_err(Fault::invalid)?;
     }
     let mut session = state.session.lock().await;
-    let operation = session.begin(false).await?;
+    let deferral_request = request.filter(|_| {
+        allow_preflight_deferral
+            && !dry_run
+            && !compound_first
+            && request_scope.is_some_and(|scope| !scope.recovery_only())
+    });
+    let operation = if deferral_request.is_some() {
+        session.begin_local().await?
+    } else {
+        session.begin(false).await?
+    };
     session.begin_public_request(request, intent, request_scope)?;
     if let Some(receipt) = session.public_budget_outcome(request, maximum_fee)? {
         return Ok(receipt);
+    }
+    if let Some(id) = deferral_request {
+        // A restart can interrupt the first node read before it returns an error.
+        let unsigned = session
+            .public_request_recovery(id)?
+            .is_some_and(|sends| sends.is_empty());
+        if unsigned {
+            session.defer_public_request(id, PublicDeferral::NodeSync)?;
+        }
+        if let Err(error) = session.refresh_for_operation(&operation, false).await {
+            if unsigned && let Some(cause) = sync_deferral(&error) {
+                return defer_payment(&mut session, id, cause);
+            }
+            return Err(error.into());
+        }
     }
     let prior = if dry_run {
         transfer::earlier_export(&mut session, request, &operation).await
@@ -217,14 +242,18 @@ async fn spend_payment(
             return Err(error.into());
         }
     }
-    let rules = transfer::rules(&session).await?;
+    let rules = match transfer::rules(&session).await {
+        Ok(rules) => rules,
+        Err(error) => {
+            if let Some(id) = deferral_request
+                && let Some(cause) = sync_deferral(&error)
+            {
+                return defer_payment(&mut session, id, cause);
+            }
+            return Err(error.into());
+        }
+    };
     let (payments, payload, outgoing) = build(&session, &rules)?;
-    let deferral_request = request.filter(|_| {
-        allow_preflight_deferral
-            && !dry_run
-            && !compound_first
-            && request_scope.is_some_and(|scope| !scope.recovery_only())
-    });
     let step = transfer::pay(
         &session,
         &rules,
@@ -297,7 +326,7 @@ async fn spend_payment(
         return Ok(receipt);
     }
     let result = execute(state, &mut session, &operation, &rules, vec![step], dry_run).await;
-    // Both sync errors are checked before the signed originals are archived.
+    // A lost submission reply must recover the archived transaction.
     if let Some(id) = deferral_request
         && let Err(error) = &result
         && let Some(cause) = sync_deferral(error)
@@ -313,7 +342,7 @@ pub(super) fn sync_deferral(error: &anyhow::Error) -> Option<PublicDeferral> {
     }
     if error.is::<PublicCoinIndexBehind>() {
         Some(PublicDeferral::CoinIndexBehind)
-    } else if error.is::<NotSynced>() {
+    } else if error.is::<NotSynced>() || transient(error) {
         Some(PublicDeferral::NodeSync)
     } else {
         None
