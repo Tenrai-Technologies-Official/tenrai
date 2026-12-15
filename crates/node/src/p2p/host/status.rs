@@ -116,6 +116,7 @@ impl NodeHost {
         Ok(self.chain.rules())
     }
 
+    #[cfg(test)]
     pub(crate) fn storage_status(&self) -> Result<crate::StorageStatus, HostError> {
         self.read(|engine| engine.chain().storage_status())?
             .map_err(HostError::from)
@@ -123,6 +124,16 @@ impl NodeHost {
 
     pub(crate) fn storage_capability(&self) -> StorageCapability {
         StorageCapability::from_config(self.chain.storage_config(), self.chain.archive_capable())
+    }
+
+    pub(crate) fn permits_automatic_history_recovery(&self) -> bool {
+        self.chain.permits_automatic_history_recovery()
+    }
+
+    /// Never queue the swarm behind the engine or the store's install lock.
+    pub(crate) fn try_storage_status(&self) -> Result<crate::StorageStatus, HostError> {
+        self.try_read(|engine| engine.chain().try_storage_status())?
+            .map_err(nonblocking_chain_error)
     }
 
     pub(crate) fn sync_history_anchor_floor(&self) -> Result<u64, HostError> {

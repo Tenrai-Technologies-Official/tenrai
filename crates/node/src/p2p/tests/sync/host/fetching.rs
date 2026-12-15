@@ -608,3 +608,78 @@ fn a_successor_race_requires_a_historical_recheck() {
         CutEngineError::Follow(FollowError::Predecessor)
     )));
 }
+
+#[test]
+fn the_history_recovery_check_answers_while_an_install_holds_the_engine() {
+    let path = directory("recovery-check-beside-install");
+    let shared = Arc::new(EngineLock::new(engine(&path)));
+    let node = NodeHost::new(Arc::clone(&shared));
+    let expected = node
+        .storage_status()
+        .unwrap()
+        .permits_automatic_history_recovery();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel();
+    let holder = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _guard = shared.write_first().unwrap();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        })
+    };
+    holding.recv().unwrap();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let asking = {
+        let node = node.clone();
+        std::thread::spawn(move || {
+            let _ = answer.send((
+                node.permits_automatic_history_recovery(),
+                matches!(node.try_storage_status(), Err(HostError::Busy)),
+            ));
+        })
+    };
+    let answered = answered.recv_timeout(std::time::Duration::from_secs(5));
+    drop(release);
+    holder.join().unwrap();
+    asking.join().unwrap();
+    assert_eq!(
+        answered,
+        Ok((expected, true)),
+        "the check waited for the engine, or the full status read past the install"
+    );
+    assert_eq!(
+        node.try_storage_status()
+            .unwrap()
+            .permits_automatic_history_recovery(),
+        expected
+    );
+    drop((node, shared));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn the_history_recovery_check_defers_while_the_store_is_installing() {
+    let path = directory("recovery-check-beside-store-install");
+    let node = NodeHost::new(Arc::new(EngineLock::new(engine(&path))));
+    let chain = node.chain_store().unwrap();
+    let expected = node.storage_status().unwrap();
+    assert_eq!(expected.mode, crate::StorageMode::Full);
+    let worker = node.clone();
+    let (asking, result) = chain.store().with_install_lock_for_test(|| {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let asking = std::thread::spawn(move || {
+            let busy = matches!(worker.try_storage_status(), Err(HostError::Busy));
+            let _ = answer.send(busy);
+        });
+        (
+            asking,
+            answered.recv_timeout(std::time::Duration::from_secs(5)),
+        )
+    });
+    asking.join().unwrap();
+    assert_eq!(result, Ok(true), "the status read waited for the store");
+    assert_eq!(node.try_storage_status().unwrap(), expected);
+    drop((chain, node));
+    let _ = std::fs::remove_dir_all(path);
+}

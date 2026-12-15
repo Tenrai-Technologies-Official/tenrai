@@ -394,13 +394,7 @@ pub(in crate::p2p::swarm) fn maybe_emit_history_recovery_after_empty_range(
 }
 
 fn emit_history_recovery(node: &NodeHost, state: &RunnerState, peer: PeerId, gap_held: bool) {
-    if !node.has_history_recovery_subscriber() {
-        return;
-    }
-    let Ok(status) = node.storage_status() else {
-        return;
-    };
-    if !status.permits_automatic_history_recovery() {
+    if !node.has_history_recovery_subscriber() || !node.permits_automatic_history_recovery() {
         return;
     }
     let Ok(head) = node.try_head() else {
@@ -430,6 +424,9 @@ fn emit_history_recovery(node: &NodeHost, state: &RunnerState, peer: PeerId, gap
         return;
     }
     let Some(first_unserved_height) = head.height().checked_add(1) else {
+        return;
+    };
+    let Ok(status) = node.try_storage_status() else {
         return;
     };
     let _ = node.notify_history_recovery_at(

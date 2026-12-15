@@ -440,10 +440,21 @@ impl ChainStore {
 
     /// Reports the earliest finalized cut whose body remains locally available.
     pub fn storage_status(&self) -> Result<StorageStatus, ChainStoreError> {
+        self.storage_status_with(|| self.store.retained_body_history_floor(self.genesis))
+    }
+
+    pub(crate) fn try_storage_status(&self) -> Result<StorageStatus, ChainStoreError> {
+        self.storage_status_with(|| self.store.try_retained_body_history_floor(self.genesis))
+    }
+
+    fn storage_status_with(
+        &self,
+        read_floor: impl FnOnce() -> Result<u64, RetentionStoreError>,
+    ) -> Result<StorageStatus, ChainStoreError> {
         let mut status = self.storage_status;
         let serving_anchor_floor = self.history_serving_anchor_floor.load(Ordering::Acquire);
         let retained_floor = if matches!(status.mode, StorageMode::Full | StorageMode::Pruned) {
-            self.store.retained_body_history_floor(self.genesis)?
+            read_floor()?
         } else {
             0
         };
@@ -479,6 +490,13 @@ impl ChainStore {
     pub(crate) fn archive_capable(&self) -> bool {
         self.storage_status.archive_capable
             && self.history_serving_anchor_floor.load(Ordering::Acquire) == 0
+    }
+
+    /// Recovery eligibility does not depend on the retained body floor.
+    pub(crate) fn permits_automatic_history_recovery(&self) -> bool {
+        let mut status = self.storage_status;
+        status.archive_capable = self.archive_capable();
+        status.permits_automatic_history_recovery()
     }
 
     /// Only a stored cut can be unservable; every range ends at a height without one yet.
