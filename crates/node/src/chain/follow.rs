@@ -49,6 +49,23 @@ pub struct CutAnnouncement {
     pub private: Tsp2CutItems,
 }
 
+/// A missing cut above the initial head could be installed before the gap is recorded.
+pub(crate) fn read_cut_range<E>(
+    first: u64,
+    head: u64,
+    maximum: usize,
+    mut read: impl FnMut(u64) -> Result<Option<CutAnnouncement>, E>,
+) -> Result<Vec<CutAnnouncement>, E> {
+    let mut cuts = Vec::new();
+    for height in (first..=head).take(maximum) {
+        let Some(cut) = read(height)? else {
+            break;
+        };
+        cuts.push(cut);
+    }
+    Ok(cuts)
+}
+
 /// A fetched sync body checked against its stage under the engine lock. Its transactions are
 /// authorized outside the lock before it joins the stage.
 pub(crate) struct PreparedSyncWork {

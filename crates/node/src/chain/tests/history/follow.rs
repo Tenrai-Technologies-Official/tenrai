@@ -10,6 +10,31 @@ mod replay;
 #[path = "follow/unowned_stage.rs"]
 mod unowned_stage;
 
+#[test]
+fn a_history_range_never_probes_past_its_initial_head() {
+    let path = directory("history-fixed-head");
+    let mut node = engine(&path);
+    let head = advance_with_receipt(&mut node).head.height();
+    let cuts = read_cut_range(head, head, 2, |height| {
+        assert_eq!(height, head, "this request must not read the next cut");
+        let cut = node.cuts_from(height, 1)?.pop();
+        advance_with_receipt(&mut node);
+        Ok::<_, CutEngineError>(cut)
+    })
+    .unwrap();
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].candidate.commitment().height(), head);
+    assert_eq!(node.cuts_from(head + 1, 1).unwrap().len(), 1);
+    assert_eq!(node.chain().sync_history_anchor_floor().unwrap(), 0);
+
+    let ahead = read_cut_range::<()>(head + 1, head, 1, |_| panic!("future read"));
+    assert!(ahead.unwrap().is_empty());
+    let last = read_cut_range::<()>(u64::MAX, u64::MAX, 2, |_| Ok(Some(cuts[0].clone())));
+    assert_eq!(last.unwrap().len(), 1);
+    drop(node);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 /// Two nodes on the same genesis: one produces, the other only follows.
 struct Pair {
     producer: CutEngine,

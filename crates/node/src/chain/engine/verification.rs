@@ -625,18 +625,17 @@ impl CutEngine {
         }
         let rules = self.chain.rules();
         let genesis = self.chain.genesis();
-        let mut run = Vec::new();
-        let mut height = from_height;
-        while run.len() < maximum {
+        let head = self.chain.finalized_head()?.height();
+        super::super::follow::read_cut_range(from_height, head, maximum, |height| {
             let Some(retained) = self
                 .chain
                 .store()
                 .servable_historical_cut(genesis, rules, height)?
             else {
                 self.chain.note_unservable_history(height)?;
-                break;
+                return Ok(None);
             };
-            run.push(super::super::follow::CutAnnouncement {
+            Ok(Some(super::super::follow::CutAnnouncement {
                 candidate: retained.candidate,
                 certificate: retained.certificate,
                 parent_precommit_receipt: retained.parent_precommit_receipt,
@@ -644,10 +643,8 @@ impl CutEngine {
                 registrations: retained.registrations,
                 availability_receipt: retained.availability_receipt,
                 private: retained.private,
-            });
-            height = height.saturating_add(1);
-        }
-        Ok(run)
+            }))
+        })
     }
 
     /// Derives work metadata from the checked incoming state and DAA before durability.

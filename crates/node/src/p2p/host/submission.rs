@@ -1,4 +1,5 @@
 use super::*;
+use crate::chain::follow::read_cut_range;
 
 impl NodeHost {
     pub fn submit_transaction_bytes(&self, bytes: &[u8]) -> Result<Hash384, HostError> {
@@ -237,24 +238,14 @@ impl NodeHost {
     ) -> Result<Vec<CutAnnouncement>, HostError> {
         // The worker may wait for a live install, but it must still reject a
         // poisoned engine or a store whose finality has been halted.
-        self.head()?;
+        let head = self.head()?.height();
         let chain = &self.chain;
-        if from_height <= chain.sync_history_anchor_floor()? {
+        if from_height > head || from_height <= chain.sync_history_anchor_floor()? {
             return Ok(Vec::new());
         }
-        let mut cuts = Vec::new();
-        let mut height = from_height;
-        while cuts.len() < maximum {
-            let Some(cut) = historical_cut(chain, height)? else {
-                break;
-            };
-            cuts.push(cut);
-            let Some(next) = height.checked_add(1) else {
-                break;
-            };
-            height = next;
-        }
-        Ok(cuts)
+        read_cut_range(from_height, head, maximum, |height| {
+            historical_cut(chain, height)
+        })
     }
 
     /// Tests nonblocking history reads; production serving waits on its bounded worker.
@@ -265,29 +256,18 @@ impl NodeHost {
         maximum: usize,
     ) -> Result<Vec<CutAnnouncement>, HostError> {
         let chain = &self.chain;
-        let floor = self.try_sync_status()?.history_floor;
-        if from_height <= floor {
+        let status = self.try_sync_status()?;
+        if from_height <= status.history_floor {
             return Ok(Vec::new());
         }
-        let mut cuts = Vec::new();
-        let mut height = from_height;
-        while cuts.len() < maximum {
-            let Some(cut) = historical_cut_after_floor(
+        read_cut_range(from_height, status.head.height(), maximum, |height| {
+            historical_cut_after_floor(
                 chain,
                 height,
-                floor,
+                status.history_floor,
                 ChainStore::try_note_unservable_history,
-            )?
-            else {
-                break;
-            };
-            cuts.push(cut);
-            let Some(next) = height.checked_add(1) else {
-                break;
-            };
-            height = next;
-        }
-        Ok(cuts)
+            )
+        })
     }
 
     /// Reads a retained cut without waiting behind a finality transition.

@@ -266,6 +266,12 @@ fn try_historical_cut(
     chain: &ChainStore,
     height: u64,
 ) -> Result<Option<CutAnnouncement>, HostError> {
+    let head = chain
+        .try_finalized_head()
+        .map_err(nonblocking_chain_error)?;
+    if height > head.height() {
+        return Ok(None);
+    }
     let floor = chain
         .try_sync_history_anchor_floor()
         .map_err(nonblocking_chain_error)?;
