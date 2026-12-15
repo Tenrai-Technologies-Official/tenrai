@@ -53,19 +53,16 @@ pub const MAINNET: ConsensusParams = ConsensusParams {
     transactions_per_work_block: 10,
     registration_block_cap: 250,
     execution_block_cap: 256,
-    max_active_validators: 64,
+    max_active_validators: super::staking::MAX_VALIDATOR_RECORDS,
     full_tenq_dataset: true,
     private_transfers: true,
 };
 
-/// Available to the release schedule without changing any genesis profile.
-pub const MAINNET_COMMITTEE_256: ConsensusParams = ConsensusParams {
-    max_active_validators: super::staking::MAX_VALIDATOR_RECORDS,
-    ..MAINNET
-};
+pub const MAINNET_COMMITTEE_256: ConsensusParams = MAINNET;
 
-/// Runs the mainnet values but private transfers, which are decided for testnet on its own.
+/// Testnet retains its original committee size and transfer rules.
 pub const TESTNET: ConsensusParams = ConsensusParams {
+    max_active_validators: 64,
     private_transfers: false,
     ..MAINNET
 };
@@ -86,8 +83,7 @@ pub const TESTNET_100: ConsensusParams = ConsensusParams {
 /// transfers start by an upgrade or with the genesis set its manifest names.
 pub const DEVELOPMENT: ConsensusParams = ConsensusParams {
     full_tenq_dataset: false,
-    private_transfers: false,
-    ..MAINNET
+    ..TESTNET
 };
 
 /// Testnet100 timing on the test dataset, for development chains that pass through an upgrade.

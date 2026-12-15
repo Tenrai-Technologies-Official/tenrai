@@ -11,7 +11,16 @@ fn mainnet_v1_rules_reproduce_the_compiled_genesis_anchor() {
     let (rules, state) = manifest.build().unwrap();
     let profile = rules.genesis();
 
-    assert_eq!(profile.rule_set_parameters(), RuleSetParameters::v1());
+    assert_eq!(
+        profile.rule_set_parameters(),
+        RuleSetParameters::v1().for_committee(256)
+    );
+    assert_eq!(profile.committee_limits().max_active_validators, 256);
+    assert_eq!(rules.private_transfers_from(), Some(0));
+    assert_eq!(
+        state.descriptor().chain_id().to_hex(),
+        include_str!("../../../../../config/mainnet.chain-id").trim()
+    );
     assert_eq!(state.descriptor().params_hash(), profile.params_hash());
     assert_eq!(
         state.descriptor().genesis_id().to_hex(),

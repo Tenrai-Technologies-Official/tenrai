@@ -47,7 +47,7 @@ impl Network {
 
     /// Native state-transition rules the network starts with.
     pub const fn rule_set_parameters(self) -> RuleSetParameters {
-        RuleSetParameters::v1()
+        RuleSetParameters::v1().for_committee(self.params().max_active_validators)
     }
 
     /// Every parameter set a rule set of this network may run: its genesis set and those its
@@ -57,7 +57,7 @@ impl Network {
             Self::Development => &[consensus::DEVELOPMENT, consensus::DEVELOPMENT_100],
             Self::Testnet => &[consensus::TESTNET],
             Self::Testnet100 => &[consensus::TESTNET_100],
-            Self::Mainnet => &[consensus::MAINNET, consensus::MAINNET_COMMITTEE_256],
+            Self::Mainnet => &[consensus::MAINNET],
         }
     }
 
