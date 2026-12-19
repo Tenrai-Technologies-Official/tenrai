@@ -96,7 +96,7 @@ async fn malformed_or_vanished_plaintext_outbox_cannot_erase_sealed_public_holds
     assert_eq!(harness.posts(), 0);
 }
 
-async fn settlement_batch() -> (Harness, [Sent; 2], Sent) {
+pub(crate) async fn settlement_batch() -> (Harness, [Sent; 2], Sent) {
     let basis = Basis::new();
     let second = basis.sent_with_inputs([point(6), point(7)]);
     let held = basis.sent_with_inputs([point(8), point(9)]);
@@ -137,6 +137,32 @@ async fn settlement_batch_updates_the_advisory_outbox_and_keeps_unsettled_inputs
     assert_eq!(restored.waiting().collect::<Vec<_>>(), vec![&held]);
     assert_eq!(restored.reserved(), held.spends.iter().copied().collect());
     assert_eq!(harness.posts(), 0);
+}
+
+#[tokio::test]
+async fn awaited_sends_settle_and_go_out_again_while_the_caller_holds_the_operation_lock() {
+    let (harness, [first, second], held) = settlement_batch().await;
+    let mut session = harness.session().await;
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    session
+        .remember(
+            vec![first.clone(), second.clone(), held.clone()],
+            &operation,
+        )
+        .unwrap();
+
+    assert!(session.settle().await.unwrap().done.is_empty());
+    let settled = session.settle_awaited(&operation).await.unwrap();
+    assert_eq!(settled.done.len(), 2);
+    assert_eq!(session.waiting().collect::<Vec<_>>(), vec![&held]);
+    assert_eq!(harness.payment_wires(), vec![hex::encode(&held.wire)]);
+
+    for sent in [&first, &second] {
+        session
+            .wait_public(sent, crate::output::Format::Json, &operation)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

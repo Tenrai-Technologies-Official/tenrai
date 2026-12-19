@@ -506,6 +506,15 @@ impl Session {
             }
         }
     }
+    /// Settles and resends for a caller that holds the operation lock while it waits.
+    pub(crate) async fn settle_awaited(&mut self, operation: &OperationLock) -> Result<Settled> {
+        let settled = self.settle_with(Some(operation)).await?;
+        let open = self.waiting().cloned().collect::<Vec<_>>();
+        let height = self.public_state.verified_height().unwrap_or(self.tip);
+        self.retry_public(&open, height, &FinalityPollBudget::default())
+            .await;
+        Ok(settled)
+    }
     pub(crate) async fn wait_public(
         &mut self,
         original: &Sent,
@@ -515,42 +524,37 @@ impl Session {
         let started = Instant::now();
         let id = original.transaction_id;
         loop {
-            let settled = self.refresh_with(Some(operation)).await?;
-            if let Some((_, outcome)) = settled
-                .done
-                .iter()
-                .find(|(sent, _)| sent.transaction_id == id)
-            {
+            if let Some(receipt) = self.public_closed(original)? {
+                let (outcome, result) = match receipt.outcome {
+                    ClosedOutcome::Finalized { .. } => (Settlement::Finalized, Ok(())),
+                    ClosedOutcome::ExpiredUnused => (
+                        Settlement::Expired,
+                        Err(crate::transfer::RequestExpiredUnused(id.to_hex()).into()),
+                    ),
+                    ClosedOutcome::Unknown => (
+                        Settlement::Unknown,
+                        Err(anyhow!(
+                            "the signed interval closed; historical payment outcome is unknown"
+                        )
+                        .context(crate::transfer::OutcomeUnknown)),
+                    ),
+                };
                 crate::output::print(
                     format,
                     &Doc::new()
                         .put("transaction", id.to_hex())
                         .put("verified", true)
-                        .put("outcome", settlement_name(*outcome)),
+                        .put("outcome", settlement_name(outcome)),
                 );
-                return match outcome {
-                    Settlement::Finalized => Ok(()),
-                    Settlement::Expired => {
-                        Err(crate::transfer::RequestExpiredUnused(id.to_hex()).into())
-                    }
-                    Settlement::Unknown => Err(anyhow!(
-                        "the signed interval closed; historical payment outcome is unknown"
-                    )
-                    .context(crate::transfer::OutcomeUnknown)),
-                };
+                return result;
             }
-            // A prior poll may already have durably closed it before this wait entered.
-            if let Some(receipt) = self.public_closed(original)? {
-                match receipt.outcome {
-                    ClosedOutcome::Finalized { .. } => return Ok(()),
-                    ClosedOutcome::ExpiredUnused => {
-                        return Err(crate::transfer::RequestExpiredUnused(id.to_hex()).into());
-                    }
-                    ClosedOutcome::Unknown => {
-                        return Err(anyhow!("the original transaction has an unknown outcome")
-                            .context(crate::transfer::OutcomeUnknown));
-                    }
-                }
+            let settled = self.refresh_with(Some(operation)).await?;
+            if settled
+                .done
+                .iter()
+                .any(|(sent, _)| sent.transaction_id == id)
+            {
+                continue;
             }
             anyhow::ensure!(
                 started.elapsed() < Duration::from_secs(600),

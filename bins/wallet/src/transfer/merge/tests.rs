@@ -13,6 +13,26 @@ fn compound_capacity_stops_at_the_run_limit() {
     assert!(compound_capacity(MAX_COMPOUND_TRANSFERS_PER_RUN + 1).is_err());
 }
 
+#[tokio::test]
+async fn the_wait_before_a_payment_ends_once_its_compounds_are_final() {
+    let (harness, finalized, _) =
+        crate::session::public_settlement::tests::settlement_batch().await;
+    let mut session = harness.session().await;
+    let addresses = session.account.addresses();
+    harness.coin_snapshots(&addresses, &addresses[0], &[]);
+    let operation = OperationLock::acquire(&harness.vault).unwrap();
+    let ids = finalized.each_ref().map(|sent| sent.transaction_id);
+    session.remember(finalized.to_vec(), &operation).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        wait_final(&mut session, &operation, &ids),
+    )
+    .await
+    .expect("the wait never saw its finalized compounds")
+    .unwrap();
+    assert_eq!(session.waiting().count(), 0);
+}
+
 #[test]
 fn payout_wave_uses_the_largest_inputs_that_fit_its_capacity() {
     let lock =

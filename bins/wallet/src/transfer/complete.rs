@@ -476,7 +476,9 @@ async fn run(
         }
         submitted.push(step.id.to_hex());
         show_submission(step, submit, format);
-        if submit.wait {
+    }
+    if submit.wait {
+        for step in &prepared {
             session.wait_public(&step.sent, format, operation).await?;
         }
     }

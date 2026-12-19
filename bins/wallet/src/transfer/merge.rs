@@ -2,7 +2,7 @@ use super::{Outgoing, Step, complete, explain, fee_policy, sweep_outgoing};
 use crate::{
     Submit,
     output::{self, Doc, Format, trai},
-    session::{OperationLock, Session},
+    session::{OperationLock, PublicCoinIndexBehind, Session},
 };
 use anyhow::{Result, bail};
 use std::{
@@ -128,8 +128,7 @@ pub(crate) async fn compound_first(
                 "NOTE: {} earlier compounds are not final yet; waiting for them first.",
                 earlier.len()
             ));
-            wait_final(session, &earlier).await?;
-            session.refresh().await?;
+            wait_final(session, operation, &earlier).await?;
         }
     }
     let mut sent_steps = 0_usize;
@@ -280,8 +279,7 @@ pub(crate) async fn compound_first(
         output::note(&format!(
             "NOTE: {outputs} outputs are compounded in {steps} transactions before {scope}; waiting until cuts finalize them."
         ));
-        wait_final(session, &sent).await?;
-        session.refresh().await?;
+        wait_final(session, operation, &sent).await?;
         if sent_steps == MAX_COMPOUND_TRANSFERS_PER_RUN {
             output::note(&format!(
                 "NOTE: one run sends at most {MAX_COMPOUND_TRANSFERS_PER_RUN} compound transactions; repeat it if the payment still needs more inputs."
@@ -298,12 +296,17 @@ fn compound_capacity(sent_steps: usize) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("the compound transaction count cannot be represented"))
 }
 
-/// Settling also sends again what the node does not know, such as a send it answered busy.
-async fn wait_final(session: &mut Session, sent: &[Hash384]) -> Result<()> {
+/// Waits until cuts finalized `sent` and the account's coins include them. Settling also sends
+/// again what the node does not know, such as a send it answered busy.
+async fn wait_final(
+    session: &mut Session,
+    operation: &OperationLock,
+    sent: &[Hash384],
+) -> Result<()> {
     let until = Instant::now() + FINAL_WAIT;
     let mut open = sent.iter().copied().collect::<BTreeSet<_>>();
     while !open.is_empty() {
-        match session.settle().await {
+        match session.settle_awaited(operation).await {
             Ok(settled) => {
                 for (gone, outcome) in &settled.done {
                     if !open.remove(&gone.transaction_id) {
@@ -336,7 +339,15 @@ async fn wait_final(session: &mut Session, sent: &[Hash384]) -> Result<()> {
         }
         tokio::time::sleep(CHECK).await;
     }
-    Ok(())
+    loop {
+        session.refresh().await?;
+        match session.ensure_public_coins_current() {
+            Err(error) if error.is::<PublicCoinIndexBehind>() && Instant::now() <= until => {
+                tokio::time::sleep(CHECK).await;
+            }
+            current => return current,
+        }
+    }
 }
 
 #[cfg(test)]
