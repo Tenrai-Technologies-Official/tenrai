@@ -33,6 +33,7 @@ mod private_values;
 pub(in crate::rocks) mod provider;
 mod release_walk;
 mod taken_back;
+mod work;
 use changes::*;
 pub use deferred::DeferredExpiryJob;
 use plan::{decode_height, decode_height_key, decode_ids, encode_ids, height_key, node_key};
@@ -126,6 +127,7 @@ pub(super) struct StateHistory {
     /// each commit. A check that found a node stored lets an install skip writing it again only
     /// while this count stays as it was before the check read it.
     node_deletions: AtomicU64,
+    work: Mutex<work::History>,
 }
 
 struct PrecheckInput {
@@ -284,6 +286,7 @@ impl StateHistory {
             prechecked_ready: Condvar::new(),
             deferred: deferred::Deferred::default(),
             node_deletions: AtomicU64::new(0),
+            work: Mutex::default(),
         }
     }
 

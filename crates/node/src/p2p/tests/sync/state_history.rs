@@ -53,6 +53,9 @@ pub(super) enum Kind {
     Pruned,
 }
 
+#[path = "work_indexes.rs"]
+mod work_indexes;
+
 const KINDS: [Kind; 4] = [Kind::Validator, Kind::Full, Kind::Archive, Kind::Pruned];
 
 impl Kind {

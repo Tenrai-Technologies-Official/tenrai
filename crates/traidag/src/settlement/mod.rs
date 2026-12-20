@@ -11,6 +11,9 @@ mod state;
 mod state_record;
 mod types;
 mod validation;
+mod work_nodes;
+pub use work_nodes::WorkIndexCache;
+pub(crate) use work_nodes::work_index;
 
 #[cfg(test)]
 #[path = "tests/state.rs"]

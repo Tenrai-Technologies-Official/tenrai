@@ -135,6 +135,9 @@ async fn run(
 ) {
     let mut next_height = 0;
     let mut due = true;
+    let mut sweep_due = false;
+    let mut sweep = interval(RETENTION_POLL_INTERVAL);
+    sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut timer = interval(RETENTION_POLL_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -142,14 +145,40 @@ async fn run(
         tokio::select! {
             event = events.recv() => match event {
                 Ok(NodeEvent::CutFinalized(event)) => {
+                    sweep_due = true;
+                    sweep.reset();
                     if event.cut.height >= next_height {
                         due = true;
                     }
                 }
                 Ok(_) => {}
-                Err(RecvError::Lagged(_)) => due = true,
+                Err(RecvError::Lagged(_)) => {
+                    due = true;
+                    sweep_due = true;
+                    sweep.reset();
+                }
                 Err(RecvError::Closed) => return,
             },
+            _ = sweep.tick(), if sweep_due => {
+                if retention_work(disk_pressure.as_ref()) != RetentionWork::Full {
+                    sweep_due = false;
+                    continue;
+                }
+                let chain = chain.clone();
+                let pressure = disk_pressure.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    chain.store().sweep_work_indexes(chain.genesis(), chain.rules(), limits.kept_height, || {
+                        retention_work(pressure.as_ref()) == RetentionWork::Full
+                    })
+                }).await;
+                sweep_due = matches!(result, Ok(Ok(false)));
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "skipping work index cleanup"),
+                    Err(error) => tracing::warn!(%error, "work index cleanup worker stopped"),
+                }
+                sweep.reset();
+            }
             _ = timer.tick(), if due => {
                 let policy = match pass_policy(&chain, days) {
                     Ok(policy) => policy,

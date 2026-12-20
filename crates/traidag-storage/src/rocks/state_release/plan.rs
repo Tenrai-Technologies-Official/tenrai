@@ -265,7 +265,7 @@ impl TraiDagStore {
         Ok(released)
     }
 
-    fn stored_state_floor(&self) -> Result<u64, StoreError> {
+    pub(super) fn stored_state_floor(&self) -> Result<u64, StoreError> {
         Ok(self
             .db
             .get_cf(&self.cf(schema::CF_META)?, STATE_HISTORY_FLOOR_KEY)?

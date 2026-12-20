@@ -18,3 +18,5 @@ mod payments;
 use payments::*;
 #[path = "state/pool.rs"]
 mod pool;
+#[path = "state/work_nodes.rs"]
+mod work_nodes;

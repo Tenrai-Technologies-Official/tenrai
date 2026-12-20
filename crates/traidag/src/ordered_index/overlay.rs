@@ -81,6 +81,7 @@ pub struct OrderedIndexOverlay<'a, R: OrderedIndexNodeReader> {
     base_root: Hash384,
     root: Hash384,
     nodes: BTreeMap<Hash384, Vec<u8>>,
+    reused: BTreeMap<Hash384, Vec<u8>>,
     operations: usize,
 }
 
@@ -104,6 +105,7 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
             base_root: index.root(),
             root: index.root(),
             nodes: BTreeMap::new(),
+            reused: BTreeMap::new(),
             operations: 0,
         }
     }
@@ -169,6 +171,7 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
     }
 
     pub fn finish(mut self) -> Result<OrderedIndexUpdate, OrderedIndexError> {
+        self.nodes.append(&mut self.reused);
         self.retain_reachable_nodes()?;
         Ok(OrderedIndexUpdate {
             config_id: self.index.config_id(),
@@ -332,7 +335,7 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
     }
 
     fn load(&self, id: Hash384) -> Result<Node, OrderedIndexError> {
-        if let Some(bytes) = self.nodes.get(&id) {
+        if let Some(bytes) = self.nodes.get(&id).or_else(|| self.reused.get(&id)) {
             return Node::decode(self.index, id, bytes);
         }
         load_node(self.index, self.reader, id)
@@ -341,7 +344,7 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
     fn stage(&mut self, node: Node) -> Result<Hash384, OrderedIndexError> {
         let id = node.id(self.index);
         let bytes = node.encode();
-        if let Some(existing) = self.nodes.get(&id) {
+        if let Some(existing) = self.nodes.get(&id).or_else(|| self.reused.get(&id)) {
             if existing != &bytes {
                 return Err(OrderedIndexError::NodeConflict);
             }
@@ -353,6 +356,9 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
         if !over_staged && let Some(existing) = self.reader.read_ordered_index_node(id)? {
             if existing != bytes {
                 return Err(OrderedIndexError::NodeConflict);
+            }
+            if crate::settlement::work_index(self.index.config()) {
+                self.reused.insert(id, bytes);
             }
             return Ok(id);
         }
