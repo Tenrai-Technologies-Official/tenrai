@@ -5,7 +5,7 @@ use super::{
     snapshot_limits::retention_limits,
 };
 use crate::{DiskPressureMonitor, StorageConfig, StorageConfigError, StorageMode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenrai_primitives::params::node::RETENTION_CHECKPOINT_INTERVAL_MILLIS;
 use tenrai_traidag::ConsensusProfile;
 use tenrai_traidag_storage::{
@@ -136,6 +136,8 @@ async fn run(
     let mut next_height = 0;
     let mut due = true;
     let mut sweep_due = false;
+    let mut last_warning: Option<Instant> = None;
+    let stopping = chain.store().whole_state_walk_stop();
     let mut sweep = interval(RETENTION_POLL_INTERVAL);
     sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut timer = interval(RETENTION_POLL_INTERVAL);
@@ -160,22 +162,30 @@ async fn run(
                 Err(RecvError::Closed) => return,
             },
             _ = sweep.tick(), if sweep_due => {
-                if retention_work(disk_pressure.as_ref()) != RetentionWork::Full {
+                if retention_work(disk_pressure.as_ref()) == RetentionWork::Paused {
                     sweep_due = false;
                     continue;
                 }
                 let chain = chain.clone();
                 let pressure = disk_pressure.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    chain.store().sweep_work_indexes(chain.genesis(), chain.rules(), limits.kept_height, || {
-                        retention_work(pressure.as_ref()) == RetentionWork::Full
+                    chain.store().sweep_work_indexes(chain.genesis(), chain.rules(), || {
+                        retention_work(pressure.as_ref()) != RetentionWork::Paused
                     })
                 }).await;
                 sweep_due = matches!(result, Ok(Ok(false)));
-                match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "skipping work index cleanup"),
-                    Err(error) => tracing::warn!(%error, "work index cleanup worker stopped"),
+                if !stopping.load(std::sync::atomic::Ordering::Acquire)
+                    && last_warning.is_none_or(|at| at.elapsed() >= Duration::from_secs(300))
+                {
+                    let error = match result {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = error {
+                        last_warning = Some(Instant::now());
+                        tracing::warn!(%error, "skipping work index cleanup");
+                    }
                 }
                 sweep.reset();
             }

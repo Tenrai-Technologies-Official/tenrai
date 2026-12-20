@@ -68,8 +68,19 @@ fn a_pruned_node_runs_the_same_stake_payouts_while_it_retires_old_cuts() {
             paid_state(pruned.chain()),
             "the two nodes differ at {height}"
         );
+        let chain = pruned.chain();
+        for attempt in 0..100 {
+            if chain
+                .store()
+                .sweep_work_indexes(chain.genesis(), chain.rules(), || true)
+                .unwrap()
+            {
+                break;
+            }
+            assert!(attempt < 99, "cleanup stalled at {height}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         if height.is_multiple_of(64) {
-            let chain = pruned.chain();
             loop {
                 let outcome = chain
                     .store()
@@ -83,6 +94,15 @@ fn a_pruned_node_runs_the_same_stake_payouts_while_it_retires_old_cuts() {
         }
     }
     assert!(left, "the delegation left");
+    let owner = SpendLock::for_mldsa65(funded.owner.public_key().as_bytes());
+    let exit = delegation(full.chain(), owner)
+        .reward_exit_height()
+        .unwrap();
+    assert!(pruned.chain().store().state_history_floor() > exit);
+    assert_eq!(
+        pool_before(pruned.chain(), exit),
+        pool_before(full.chain(), exit)
+    );
     // The head names its last two epoch ends, so with two days behind it the first is what can go.
     assert!(
         last_cursor >= DAY_CUTS - 2,

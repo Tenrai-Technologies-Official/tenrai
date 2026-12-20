@@ -12,16 +12,29 @@ use tenrai_traidag::{
 mod tests;
 
 const MAX_LIVE: usize = 65_536;
-const MAX_PENDING: usize = 262_144;
-const DELETE_LIMIT: usize = 768;
-const SCAN_LIMIT: usize = 256;
-const SCAN_TIME: Duration = Duration::from_millis(15);
-const SCAN_AFTER: &[u8] = b"work-index-scan-after/v1";
+const MAX_PENDING: usize = 524_288;
+const DELETE_LIMIT: usize = 2_048;
+const SCAN_LIMIT: usize = 1_024;
+const SCAN_TIME: Duration = Duration::from_millis(100);
+const MAX_OBSERVATIONS: usize = 16;
+
+mod legacy;
+
+#[derive(Default)]
+struct Stats {
+    reported: Option<Instant>,
+    resets: u64,
+    read: u64,
+    retired: u64,
+    legacy: u64,
+}
 
 #[derive(Default)]
 pub(super) struct History {
     last: Option<FinalizedHead>,
     swept: bool,
+    legacy: legacy::Legacy,
+    stats: Stats,
     cache: WorkIndexCache,
     since: u64,
     live: BTreeSet<Hash384>,
@@ -31,6 +44,32 @@ pub(super) struct History {
 }
 
 impl History {
+    fn report(&mut self) {
+        let last = self.stats.reported.get_or_insert_with(Instant::now);
+        if last.elapsed() < Duration::from_secs(3600) {
+            return;
+        }
+        *last = Instant::now();
+        tracing::info!(
+            since = self.since,
+            height = self.last.map_or(0, |h| h.height()),
+            pending = self.retired.len(),
+            retired = self.stats.retired,
+            legacy = self.stats.legacy,
+            scanned = self.stats.read,
+            scan_percent = self.legacy.position(),
+            resets = self.stats.resets,
+            "work index cleanup"
+        );
+    }
+
+    fn next_height(&self, head: u64, floor: u64) -> u64 {
+        self.last
+            .and_then(|last| last.height().checked_add(1))
+            .filter(|&next| next >= floor && next <= head)
+            .unwrap_or(head)
+    }
+
     fn observe(&mut self, head: FinalizedHead, live: BTreeSet<Hash384>) {
         let height = head.height();
         if self
@@ -38,6 +77,8 @@ impl History {
             .is_none_or(|prev| prev.height().checked_add(1) != Some(height))
             || self.absent.len() + self.live.len() > MAX_PENDING
         {
+            self.stats.resets += u64::from(self.last.is_some());
+            self.legacy = legacy::Legacy::default();
             self.since = height;
             self.retired.clear();
             self.absent.clear();
@@ -65,7 +106,7 @@ impl History {
         self.retired
             .iter()
             .take_while(|(at, _)| *at <= floor)
-            .take(DELETE_LIMIT)
+            .take(DELETE_LIMIT - self.legacy.candidates().len())
             .copied()
             .collect()
     }
@@ -110,11 +151,10 @@ impl TraiDagStore {
             .map_err(FinalizedStateStoreError::from)?)
     }
 
-    fn protect_work_checkpoints(
+    fn protect_snapshot_work(
         &self,
         history: &mut History,
         rules: RuleSchedule,
-        kept: Option<u64>,
     ) -> Result<(), StateHistoryError> {
         let marker = self
             .recovered_snapshot_marker()
@@ -122,17 +162,16 @@ impl TraiDagStore {
             .map(|marker| FinalizedHead::decode_record(&marker.head_record()))
             .transpose()
             .map_err(|_| StoreError::Corrupt)?;
-        for height in [kept, marker.map(|m| m.height())].into_iter().flatten() {
+        if let Some(marker) = marker {
+            let height = marker.height();
             if height == 0 || history.protected.contains_key(&height) {
-                continue;
+                return Ok(());
             }
             let state = self
                 .cut_state_at(height)
                 .map_err(|_| StoreError::Corrupt)?
                 .ok_or(StoreError::Corrupt)?;
-            if state.height() != height
-                || marker.is_some_and(|m| m.height() == height && m.state_root() != state.root())
-            {
+            if state.height() != height || marker.state_root() != state.root() {
                 return Err(StoreError::Corrupt.into());
             }
             history.protected.insert(
@@ -143,122 +182,139 @@ impl TraiDagStore {
         Ok(())
     }
 
-    fn scan_old_work_nodes(
+    fn observe_work_window(
         &self,
-        history: &History,
-        expired: &mut Vec<Hash384>,
-        batch: &mut WriteBatch,
-    ) -> Result<(), StoreError> {
-        let meta = self.cf(schema::CF_META)?;
-        let after = self.db.get_cf(&meta, SCAN_AFTER)?;
-        let nodes = self.cf(schema::CF_STATE_NODE)?;
-        let mut reads = ReadOptions::default();
-        reads.fill_cache(false);
-        let mode = after.as_deref().map_or(IteratorMode::Start, |key| {
-            IteratorMode::From(key, Direction::Forward)
-        });
-        let _turn = self.walk_turn_for(SCAN_LIMIT);
+        history: &mut History,
+        genesis: GenesisDescriptor,
+        rules: RuleSchedule,
+        current: DecodedFinalizedHeadRecord,
+        floor: u64,
+    ) -> Result<bool, StateHistoryError> {
+        let head = current.into_head();
+        if history.last == Some(head) {
+            return Ok(true);
+        }
+        if self.checked_head_with(genesis, rules, &ReadOptions::default())? != head {
+            return Ok(false);
+        }
         let start = Instant::now();
-        let mut rows = self.db.iterator_cf_opt(&nodes, reads, mode);
-        let mut last = None;
-        for _ in 0..SCAN_LIMIT {
-            if expired.len() == DELETE_LIMIT
-                || self.cut_store_busy()
-                || start.elapsed() >= SCAN_TIME
-            {
+        for _ in 0..MAX_OBSERVATIONS {
+            if self.walks_stopped() || self.cut_store_busy() {
+                return Ok(false);
+            }
+            let height = history.next_height(head.height(), floor);
+            let (at, state) = if height == head.height() {
+                (
+                    head,
+                    self.predecessor_state(current)
+                        .map_err(|_| StoreError::Corrupt)?,
+                )
+            } else {
+                let (resolved, _) = self
+                    .resolve_indexed_finalized_state_candidate_record(genesis, rules, height)
+                    .map_err(FinalizedStateStoreError::from)?;
+                (resolved.head(), resolved.state())
+            };
+            let live = self.work_nodes_at(state, rules, &mut history.cache)?;
+            history.observe(at, live);
+            if at == head {
+                return Ok(true);
+            }
+            if start.elapsed() >= SCAN_TIME {
                 break;
             }
-            let Some(row) = rows.next() else {
-                batch.delete_cf(&meta, SCAN_AFTER);
-                return Ok(());
-            };
-            let (key, stored) = row?;
-            if after.as_deref() == Some(key.as_ref()) {
-                continue;
-            }
-            let id = Hash384(key.as_ref().try_into().map_err(|_| StoreError::Corrupt)?);
-            last = Some(id);
-            if history.absent.contains_key(&id) || history.protected(&id) {
-                continue;
-            }
-            let bytes = self
-                .unmask_value(schema::CF_STATE_NODE, &key, Some(stored.into_vec()))?
-                .ok_or(StoreError::Corrupt)?;
-            if SettlementState::is_work_index_node(id, &bytes) {
-                expired.push(id);
-            }
         }
-        if let Some(id) = last {
-            batch.put_cf(&meta, SCAN_AFTER, id.as_bytes());
-        }
-        Ok(())
+        Ok(false)
     }
 
     pub fn sweep_work_indexes(
         &self,
         genesis: GenesisDescriptor,
         rules: RuleSchedule,
-        kept: Option<u64>,
         admitted: impl Fn() -> bool,
     ) -> Result<bool, StateHistoryError> {
         let Ok(mut history) = self.state_history.work.try_lock() else {
             return Ok(false);
         };
+        history.report();
         if !admitted() || self.walks_stopped() || self.cut_store_busy() {
             return Ok(false);
         }
-        {
-            let bounds = self.state_history.lock()?;
-            if !bounds.recent || bounds.export_hold.is_some() {
-                return Ok(true);
-            }
+        if !self.state_history.lock()?.recent {
+            return Ok(true);
         }
         let current = self
             .read_finalized_head_record()
             .map_err(FinalizedStateStoreError::from)?;
-        let head = current.into_head();
-        if history.last == Some(head) && history.swept {
+        if history.last == Some(current.into_head()) && history.swept {
             return Ok(true);
         }
-        if history.last != Some(head) {
-            if self.checked_head_with(genesis, rules, &ReadOptions::default())? != head {
-                return Ok(false);
-            }
-            let state = self
-                .predecessor_state(current)
-                .map_err(|_| StoreError::Corrupt)?;
-            let live = self.work_nodes_at(state, rules, &mut history.cache)?;
-            history.observe(head, live);
-        }
         let floor = self.stored_state_floor()?;
+        if !self.observe_work_window(&mut history, genesis, rules, current, floor)? {
+            return Ok(false);
+        }
         if floor == 0
             || floor < history.since
-            || floor > head.height()
+            || floor > current.height()
+            || self.state_history.export_hold()?.is_some()
             || self.retention_provider_floor_cap()? == Some(0)
         {
             return Ok(true);
         }
-        if self.walks_take_turns() || self.walk_steps_back() || !admitted() {
+        if self.walks_take_turns() || !admitted() || self.walks_stopped() {
             return Ok(false);
         }
-        self.protect_work_checkpoints(&mut history, rules, kept)?;
+        self.protect_snapshot_work(&mut history, rules)?;
+        self.reclaim_work_indexes(&mut history, current, floor, admitted)
+    }
+
+    fn reclaim_work_indexes(
+        &self,
+        history: &mut History,
+        current: DecodedFinalizedHeadRecord,
+        floor: u64,
+        admitted: impl Fn() -> bool,
+    ) -> Result<bool, StateHistoryError> {
         let retired = history.candidates(floor);
+        let scan = if self.walk_steps_back() {
+            Ok(())
+        } else {
+            self.scan_old_work_nodes(history, DELETE_LIMIT - retired.len())
+        };
+        let committed = self.commit_work_cleanup(history, current, floor, &retired, admitted)?;
+        scan?;
+        Ok(committed)
+    }
+
+    fn commit_work_cleanup(
+        &self,
+        history: &mut History,
+        current: DecodedFinalizedHeadRecord,
+        floor: u64,
+        retired: &[(u64, Hash384)],
+        admitted: impl Fn() -> bool,
+    ) -> Result<bool, StateHistoryError> {
         let mut expired: Vec<_> = retired
             .iter()
             .map(|(_, id)| *id)
             .filter(|id| !history.protected(id))
             .collect();
-        let mut batch = WriteBatch::default();
-        if expired.len() < DELETE_LIMIT {
-            self.scan_old_work_nodes(&history, &mut expired, &mut batch)?;
-        }
+        let retired_count;
         {
             let bounds = self.state_history.lock()?;
             if !bounds.recent || bounds.export_hold.is_some() || bounds.floor < floor {
                 return Ok(false);
             }
             expired.retain(|id| !bounds.genesis.contains(id));
+            retired_count = expired.len();
+            expired.extend(history.legacy.candidates().iter().copied().filter(|id| {
+                !bounds.genesis.contains(id)
+                    && !history.protected(id)
+                    && !history.absent.contains_key(id)
+            }));
         }
+        let mut batch = WriteBatch::default();
+        history.legacy.stage(self, &mut batch)?;
         if !expired.is_empty() {
             self.stage_expiry(&mut batch, &expired, &[], &[])?;
             batch.delete_cf(
@@ -266,10 +322,12 @@ impl TraiDagStore {
                 ARCHIVE_VERIFICATION_CHECKPOINT_KEY,
             );
         }
-        if !admitted() || self.walks_stopped() || self.walks_take_turns() || self.walk_steps_back()
-        {
+        if !admitted() || self.walks_stopped() || self.walks_take_turns() {
             return Ok(false);
         }
+        let Ok(export) = self.state_history.holding.try_lock() else {
+            return Ok(false);
+        };
         let Some(guard) = self
             .try_history_retirement_lock()
             .map_err(|_| StateHistoryError::LockPoisoned)?
@@ -283,16 +341,31 @@ impl TraiDagStore {
         {
             return Ok(false);
         }
-        let written = self.write_logged_unless_slowed(batch);
+        let Ok(bounds) = self.state_history.bounds.try_lock() else {
+            return Ok(false);
+        };
+        if !bounds.recent || bounds.floor < floor || bounds.export_hold.is_some() {
+            return Ok(false);
+        }
+        drop(bounds);
+        let written = if batch.is_empty() {
+            Ok(true)
+        } else {
+            self.write_logged_unless_slowed(batch)
+        };
         if !expired.is_empty() && !matches!(written, Ok(false)) {
             self.state_history.note_node_deletions();
             self.nodes().forget(&expired);
         }
         drop(guard);
+        drop(export);
         if !written? {
             return Ok(false);
         }
-        history.finish(&retired);
+        history.stats.retired += retired_count as u64;
+        history.stats.legacy += (expired.len() - retired_count) as u64;
+        history.legacy.finish();
+        history.finish(retired);
         history.swept = true;
         Ok(true)
     }

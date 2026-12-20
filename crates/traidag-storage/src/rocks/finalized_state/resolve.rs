@@ -234,7 +234,7 @@ impl TraiDagStore {
 
     /// Resolves one indexed cut and its committed state after every retained finality record
     /// agrees. Work bodies are not consulted, so this remains usable on a pruned node.
-    fn resolve_indexed_finalized_state_candidate_record(
+    pub(in crate::rocks) fn resolve_indexed_finalized_state_candidate_record(
         &self,
         genesis: GenesisDescriptor,
         rules: RuleSchedule,

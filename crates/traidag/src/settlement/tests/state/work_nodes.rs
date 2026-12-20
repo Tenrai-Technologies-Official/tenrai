@@ -92,3 +92,53 @@ fn classification_requires_the_work_domain_even_for_identical_payloads() {
         );
     }
 }
+
+#[test]
+fn ready_queue_reinstalls_a_partially_retired_branch_in_either_order() {
+    use crate::ordered_index::{OrderedIndexError, OrderedIndexNodeReader};
+    use crate::patricia::{MapError, NodeReader};
+
+    struct Partial<'a>(&'a SettlementMemoryNodeStore, Hash384);
+    impl NodeReader for Partial<'_> {
+        fn read_node(&self, id: Hash384) -> Result<Option<Vec<u8>>, MapError> {
+            self.0.read_node(id)
+        }
+    }
+    impl OrderedIndexNodeReader for Partial<'_> {
+        fn read_ordered_index_node(
+            &self,
+            id: Hash384,
+        ) -> Result<Option<Vec<u8>>, OrderedIndexError> {
+            if id == self.1 {
+                return Ok(None);
+            }
+            self.0.read_ordered_index_node(id)
+        }
+    }
+
+    let empty = SettlementState::empty(limits(), 0).unwrap();
+    let mut store = SettlementMemoryNodeStore::default();
+    let first = empty
+        .enqueue_ready_payment(&store, 1, Hash384([19; 48]))
+        .unwrap();
+    let one = apply(empty, &mut store, &first);
+    let second = Hash384([20; 48]);
+    let update = one.enqueue_ready_payment(&store, 1, second).unwrap();
+    let both = apply(one.clone(), &mut store, &update);
+    let nodes: std::collections::BTreeMap<_, _> = update.nodes().into_iter().collect();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes.contains_key(&both.ready_queue_root()));
+    for &missing in nodes.keys() {
+        let rebuilt = one
+            .enqueue_ready_payment(&Partial(&store, missing), 1, second)
+            .unwrap();
+        assert_eq!(one.apply(&rebuilt).unwrap().record(), both.record());
+        assert_eq!(
+            rebuilt
+                .nodes()
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            nodes
+        );
+    }
+}

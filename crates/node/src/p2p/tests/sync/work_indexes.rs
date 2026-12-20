@@ -31,17 +31,40 @@ fn inventory(chain: &ChainStore, height: u64) -> Inventory {
         .unwrap()
         .work_index_nodes(&reader, 32_768)
         .unwrap();
-    let mut ids = work.clone();
-    for (config, root) in [
+    let mut nodes = tenrai_traidag::collect_finalized_snapshot_nodes(
+        chain.rules(),
+        state,
+        view.settlement_record().unwrap(),
+        &reader,
+        tenrai_traidag::SnapshotStateNodeLimits::new(1 << 20, 1 << 28).unwrap(),
+    )
+    .unwrap();
+    assert!(work.iter().all(|id| nodes.contains_key(id)));
+    let private = view.tsp2_values().unwrap();
+    let maps = [
         (UTXO_MAP, state.utxo().root()),
         (BLOCK_STATUS_MAP, state.block_status_root()),
-    ] {
-        ids.extend(released_nodes(config, &reader, root, config.empty_root(), usize::MAX).unwrap());
-    }
-    let nodes = ids
+        (
+            tenrai_traidag::patricia::maps::KEY_REGISTRY_MAP,
+            state.key_registry_root(),
+        ),
+    ];
+    for (config, root) in maps
         .into_iter()
-        .map(|id| (id, reader.read_node(id).unwrap().unwrap()))
-        .collect();
+        .chain(private.iter().flat_map(|values| values.map_roots()))
+    {
+        for id in released_nodes(config, &reader, root, config.empty_root(), usize::MAX).unwrap() {
+            nodes.insert(id, reader.read_node(id).unwrap().unwrap());
+        }
+    }
+    let utxos = UtxoMap::from_root(state.utxo().root());
+    utxos
+        .validate_records(
+            &reader,
+            tenrai_traidag::patricia::ValidationLimits { max_nodes: 1 << 20 },
+        )
+        .unwrap();
+    assert_eq!(utxos.commitment(&reader).unwrap(), state.utxo());
     Inventory { state, nodes, work }
 }
 
@@ -49,7 +72,7 @@ fn sweep(chain: &ChainStore) {
     for _ in 0..100 {
         if chain
             .store()
-            .sweep_work_indexes(chain.genesis(), chain.rules(), None, || true)
+            .sweep_work_indexes(chain.genesis(), chain.rules(), || true)
             .unwrap()
         {
             return;
@@ -79,10 +102,35 @@ fn check(kind: Kind) {
         assert!(
             !chain
                 .store()
-                .sweep_work_indexes(chain.genesis(), chain.rules(), None, || false)
+                .sweep_work_indexes(chain.genesis(), chain.rules(), || false)
                 .unwrap()
         );
+        if matches!(height, 10 | 81..=85 | 115..=116) {
+            continue;
+        }
+        let store = chain.store();
+        if height == 103 {
+            let at = store
+                .finalized_locator_at(chain.genesis(), chain.rules(), height)
+                .unwrap()
+                .unwrap();
+            store
+                .hold_package_export(tenrai_traidag_storage::PackageExportHold::new(
+                    at,
+                    store.state_history_floor(),
+                    Hash384([3; 48]),
+                ))
+                .unwrap();
+        }
+        if height == 114 {
+            store.release_package_export_hold(103).unwrap();
+        }
         sweep(chain);
+        if height == 113 {
+            for id in &expected[&103].work {
+                assert!(store.state_nodes().read_node(*id).unwrap().is_some());
+            }
+        }
     }
     let head: FinalizedHead = engine.chain().finalized_head().unwrap();
     let floor = engine.chain().store().state_history_floor();
@@ -93,9 +141,11 @@ fn check(kind: Kind) {
     assert_eq!(chain.finalized_head().unwrap(), head);
     let mut old = BTreeSet::new();
     let mut kept = BTreeSet::new();
+    let mut compared = 0;
     for (height, before) in expected {
         if height == 0 || height >= floor {
             assert_eq!(before, inventory(&chain, height), "retained state {height}");
+            compared += before.nodes.len();
             kept.extend(before.work);
         } else {
             old.extend(before.work);
@@ -108,7 +158,7 @@ fn check(kind: Kind) {
         .filter(|id| reader.read_node(**id).unwrap().is_none())
         .count();
     eprintln!(
-        "{kind:?} floor {floor}, {} kept work nodes, {removed} released",
+        "{kind:?} floor {floor}, {compared} node byte comparisons, {} kept work nodes, {removed} released",
         kept.len()
     );
     assert_eq!(removed > 0, kind.deletes());
@@ -123,6 +173,10 @@ fn check(kind: Kind) {
             &restored,
         );
         assert_eq!(copy.finalized_head().unwrap(), head);
+        assert_eq!(
+            inventory(&copy, head.height()),
+            inventory(&chain, head.height())
+        );
         let mut resumed = CutEngine::new(copy, seats()).unwrap();
         for _ in 0..3 {
             resumed.advance().unwrap();
