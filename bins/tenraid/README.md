@@ -193,9 +193,11 @@ listener. Peer addresses also accept hostnames.
 | `--upnp` | off | Asks the router to forward the P2P port, and on a validator the overlay port |
 | `--no-relay-service` | | Relays for no validator, even when other nodes reach this node |
 
-Set `public_p2p.quic_receive_buffer_bytes` in the node configuration to request a
-receive buffer for public QUIC listeners. On Linux, request `524288` for a 1 MiB
-effective buffer and allow at least `524288` in `net.core.rmem_max`.
+On Linux, public QUIC listeners request a receive buffer of `524288` bytes, which
+the kernel doubles to 1 MiB. The request stays within `net.core.rmem_max`, and a
+larger `net.core.rmem_default` is kept. Allow at least `524288` in
+`net.core.rmem_max` for the full 1 MiB. Set `public_p2p.quic_receive_buffer_bytes`
+in the node configuration to request another size, from `16384` to `1048576`.
 
 ## Storage
 

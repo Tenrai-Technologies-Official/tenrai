@@ -17,6 +17,19 @@ fn only_the_hybrid_group_is_accepted() {
     ));
 }
 
+#[test]
+fn the_default_quic_receive_buffer_respects_the_system_limits() {
+    assert_eq!(quic_receive_buffer_request(212_992, 212_992), Some(212_992));
+    assert_eq!(quic_receive_buffer_request(524_288, 212_992), Some(524_288));
+    assert_eq!(
+        quic_receive_buffer_request(4_194_304, 212_992),
+        Some(524_288)
+    );
+    assert_eq!(quic_receive_buffer_request(4_194_304, 4_194_304), None);
+    assert_eq!(quic_receive_buffer_request(1_048_576, 1_048_576), None);
+    assert_eq!(quic_receive_buffer_request(16_384, 212_992), None);
+}
+
 fn handshake() -> NodeHandshake {
     NodeHandshake::new(
         tenrai_primitives::Hash384([7; 48]),

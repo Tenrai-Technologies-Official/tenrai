@@ -127,7 +127,10 @@ pub async fn run_public_swarm(
         transport::bounded_quic_config(transport::quic_config(&host_key).map_err(io_other)?),
         config.quic_congestion_control,
     );
-    if let Some(bytes) = config.quic_receive_buffer_bytes {
+    if let Some(bytes) = config
+        .quic_receive_buffer_bytes
+        .or_else(transport::default_quic_receive_buffer_bytes)
+    {
         quic_config = quic_config.with_listen_receive_buffer_size(bytes);
     }
     let tcp_handshake = handshake.clone();

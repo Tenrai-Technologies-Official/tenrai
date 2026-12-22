@@ -44,6 +44,7 @@ pub(super) const DIRECT_QUIC_MAX_CONCURRENT_STREAMS: u32 = DIRECT_MAX_MULTIPLEXE
 pub(super) const DIRECT_QUIC_MAX_STREAM_DATA: u32 = super::wire::MAX_FRAME_BYTES as u32;
 pub(super) const DIRECT_QUIC_MAX_CONNECTION_DATA: u32 = 8 * 1024 * 1024;
 pub(super) const DIRECT_QUIC_IDLE_TIMEOUT_MILLIS: u32 = 30_000;
+const QUIC_RECEIVE_BUFFER_BYTES: usize = 512 * 1024;
 pub(super) const DIRECT_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const OVERLAY_MAX_MULTIPLEXED_STREAMS: usize = 128;
 /// A relay or member that died without a goodbye is noticed within this.
@@ -135,6 +136,22 @@ pub(super) fn bounded_quic_config(mut config: libp2p::quic::Config) -> libp2p::q
     config.max_stream_data = DIRECT_QUIC_MAX_STREAM_DATA;
     config.max_connection_data = DIRECT_QUIC_MAX_CONNECTION_DATA;
     config
+}
+
+pub(super) fn default_quic_receive_buffer_bytes() -> Option<usize> {
+    let read = |name: &str| -> Option<usize> {
+        std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    quic_receive_buffer_request(read("rmem_max")?, read("rmem_default")?)
+}
+
+fn quic_receive_buffer_request(rmem_max: usize, rmem_default: usize) -> Option<usize> {
+    let request = QUIC_RECEIVE_BUFFER_BYTES.min(rmem_max);
+    (request.saturating_mul(2) > rmem_default).then_some(request)
 }
 
 pub(super) fn bounded_yamux_config() -> libp2p::yamux::Config {
