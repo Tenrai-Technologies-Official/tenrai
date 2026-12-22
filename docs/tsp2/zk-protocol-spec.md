@@ -36,7 +36,7 @@ for each opening.
 | 6 | OODS nonce, 16 bits | points `z_1, z_2` |
 | 7 | every column at its mask offsets around `z_1` and `z_2`; parts at `z_1, z_2`; mask at `z_1` only | |
 | 8 | batching nonce, 26 bits | Independent coefficients for ordinary terms. The four mask terms use `gamma` times the QM31 basis. |
-| 9 | per fold: nonce (25, 21, 17, 13, 9 bits), then the layer root | folding challenge |
+| 9 | For each fold, mix the layer root, then the proof-of-work nonce (25, 21, 17, 13, 9 bits respectively) | folding challenge |
 | 10 | last layer, query nonce, 26 bits | 151 query positions |
 | 11 | queried values, salts, Merkle siblings, FRI witnesses | |
 
