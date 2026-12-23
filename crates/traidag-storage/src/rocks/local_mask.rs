@@ -199,12 +199,26 @@ impl LocalMask {
     }
 
     fn apply_stream_in(&self, domain: &[u8], context: &[u8], length: u32, bytes: &mut [u8]) {
+        self.apply_at(domain, context, length, 0, bytes)
+    }
+
+    pub(crate) fn apply_frame_at(
+        &self,
+        context: &[u8],
+        length: u32,
+        offset: u64,
+        bytes: &mut [u8],
+    ) {
+        self.apply_at(STREAM_DOMAIN, context, length, offset, bytes)
+    }
+    fn apply_at(&self, domain: &[u8], context: &[u8], length: u32, offset: u64, bytes: &mut [u8]) {
         let mut hasher = Hasher::new_keyed(&self.key);
         hasher.update(domain);
         hasher.update(&(context.len() as u64).to_be_bytes());
         hasher.update(context);
         hasher.update(&length.to_be_bytes());
         let mut reader = hasher.finalize_xof();
+        reader.set_position(offset);
         let mut stream = [0_u8; STREAM_CHUNK_BYTES];
         for chunk in bytes.chunks_mut(STREAM_CHUNK_BYTES) {
             reader.fill(&mut stream[..chunk.len()]);
@@ -215,12 +229,25 @@ impl LocalMask {
     }
 
     fn tag(&self, context: &[u8], framed: &[u8]) -> [u8; FRAME_TAG_BYTES] {
+        let mut hasher = self.tag_hasher(context);
+        hasher.update(framed);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub(crate) fn frame_header(length: u32) -> [u8; FRAME_HEADER_BYTES] {
+        let mut header = [0; FRAME_HEADER_BYTES];
+        header[..4].copy_from_slice(FRAME_MAGIC);
+        header[4] = FRAME_VERSION;
+        header[5..].copy_from_slice(&length.to_be_bytes());
+        header
+    }
+
+    pub(crate) fn tag_hasher(&self, context: &[u8]) -> Hasher {
         let mut hasher = Hasher::new_keyed(&self.key);
         hasher.update(TAG_DOMAIN);
         hasher.update(&(context.len() as u64).to_be_bytes());
         hasher.update(context);
-        hasher.update(framed);
-        *hasher.finalize().as_bytes()
+        hasher
     }
 }
 

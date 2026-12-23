@@ -49,16 +49,11 @@ pub(super) fn physical_package_bytes(
             u64::try_from(LOCAL_MASK_OWNER_BYTES).expect("local owner record length fits u64"),
         )?)
         .ok_or(BootstrapBundlePackageError::ByteOverflow)?;
-    for bytes in [
-        u64::try_from(metadata.manifest_bytes.len())
-            .map_err(|_| BootstrapBundlePackageError::ByteOverflow)?,
-        u64::try_from(metadata.continuation_bytes.len())
-            .map_err(|_| BootstrapBundlePackageError::ByteOverflow)?,
-    ] {
-        total = total
-            .checked_add(masked_file_bytes(bytes)?)
-            .ok_or(BootstrapBundlePackageError::ByteOverflow)?;
-    }
+    let continuation = super::super::blob::masked_size(metadata.continuation_bytes.len() as u64)?;
+    total = total
+        .checked_add(masked_file_bytes(metadata.manifest_bytes.len() as u64)?)
+        .and_then(|n| n.checked_add(continuation))
+        .ok_or(BootstrapBundlePackageError::ByteOverflow)?;
     for descriptor in metadata.manifest.segments() {
         total = total
             .checked_add(masked_file_bytes(u64::from(descriptor.encoded_bytes()))?)
@@ -100,14 +95,14 @@ pub(super) fn write_stage_metadata(
         &metadata.manifest_bytes,
         key,
     )?;
-    write_masked_file(
-        root,
-        &root.join(LOCAL_MASK_CONTINUATION_FILE),
-        metadata.mode,
-        ARTIFACT_CONTINUATION,
-        &metadata.continuation_bytes,
-        key,
-    )
+    let mask = super::super::blob::Masking(
+        key.mask(),
+        mask_context(metadata.mode, ARTIFACT_CONTINUATION),
+    );
+    super::super::layout::write_stream(root, &root.join(LOCAL_MASK_CONTINUATION_FILE), |file| {
+        metadata.continuation_bytes.write_to(file, Some(mask))
+    })?;
+    Ok(())
 }
 
 fn local_owner_record() -> [u8; LOCAL_MASK_OWNER_BYTES] {
@@ -251,7 +246,7 @@ fn map_mask_error(error: LocalMaskError) -> LocalMaskedBootstrapBundlePackageErr
     }
 }
 
-fn mask_context(mode: LocalMaskedPackageMode, artifact: &[u8]) -> Vec<u8> {
+pub(super) fn mask_context(mode: LocalMaskedPackageMode, artifact: &[u8]) -> Vec<u8> {
     let mut context = Vec::with_capacity(
         LOCAL_MASK_CONTEXT_DOMAIN
             .len()

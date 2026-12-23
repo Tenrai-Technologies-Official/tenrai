@@ -212,7 +212,11 @@ fn record_segment(chain: &ChainStore, root: &Path, height: u64) -> (Hash384, Seg
             .unwrap(),
         artifact_descriptor_for_bytes(
             BootstrapArtifact::Continuation,
-            package.continuation_bytes(),
+            package
+                .continuation_bytes()
+                .range(0, package.continuation_bytes().len())
+                .unwrap()
+                .as_slice(),
         )
         .unwrap(),
     )

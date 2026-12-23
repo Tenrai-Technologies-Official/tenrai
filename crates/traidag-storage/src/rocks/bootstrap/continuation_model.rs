@@ -23,7 +23,7 @@ const RETAINED_WORK_CONTINUATION_PREFIX_BYTES: usize = 2 + 4 + 4;
 /// still derive the exact closure from trusted state and verify the finality path.
 #[derive(Debug)]
 pub struct BootstrapContinuationModel {
-    certified_cuts: BTreeMap<Hash384, RawCertifiedCutRecord>,
+    certified_cuts: BTreeMap<Hash384, ContinuationCut>,
     daa_states: BTreeMap<Hash384, DaaControllerStateRecord>,
     state_nodes: BTreeMap<Hash384, Vec<u8>>,
     committee_members: BTreeMap<Hash384, CommitteeMembers>,
@@ -61,6 +61,8 @@ pub struct BootstrapRetainedWork {
 
 #[derive(Debug, Error)]
 pub enum BootstrapContinuationModelError {
+    #[error("reading a stored continuation record: {0}")]
+    Read(#[from] std::io::Error),
     #[error("bootstrap metadata admission: {0}")]
     MetadataAdmission(#[from] crate::BootstrapMetadataAdmissionError),
     #[error("bootstrap continuation {kind:?} key has {actual} bytes; expected 48")]
@@ -128,15 +130,79 @@ pub enum BootstrapContinuationModelError {
     SettlementState(#[from] SettlementStateRecordError),
 }
 
+#[derive(Debug)]
+pub struct ContinuationCut(CutSource);
+
+#[derive(Debug)]
+enum CutSource {
+    Memory(Box<RawCertifiedCutRecord>),
+    File(Box<(CutCandidate, tenrai_traidag::BootstrapContinuationRecord)>),
+}
+
+impl ContinuationCut {
+    pub fn candidate(&self) -> CutCandidate {
+        match &self.0 {
+            CutSource::Memory(cut) => cut.candidate(),
+            CutSource::File(data) => data.0,
+        }
+    }
+
+    pub(super) fn decode(
+        &self,
+        rules: RuleSchedule,
+    ) -> Result<std::borrow::Cow<'_, RawCertifiedCutRecord>, BootstrapContinuationModelError> {
+        use std::borrow::Cow;
+        match &self.0 {
+            CutSource::Memory(cut) => Ok(Cow::Borrowed(cut)),
+            CutSource::File(data) => Ok(Cow::Owned(RawCertifiedCutRecord::decode_with_limits(
+                &data.1.value()?,
+                rules.widest_committee_limits().max_active_validators,
+                rules.widest().availability_batch_limits(),
+                Some(data.0.id()),
+            )?)),
+        }
+    }
+}
+
 impl BootstrapContinuationModel {
+    pub fn stored_cut_bytes(&self) -> u64 {
+        self.certified_cuts
+            .values()
+            .map(|cut| match &cut.0 {
+                CutSource::Memory(_) => 0,
+                CutSource::File(data) => data.1.value_len() as u64,
+            })
+            .sum()
+    }
     pub fn parse(
         continuation: &BootstrapContinuation,
         rules: RuleSchedule,
         state_node_limits: SnapshotStateNodeLimits,
     ) -> Result<Self, BootstrapContinuationModelError> {
         let bytes = continuation
-            .encoded_bytes()
+            .resident_bytes()
             .checked_mul(4)
+            .and_then(|n| {
+                n.checked_add(
+                    continuation
+                        .records()
+                        .iter()
+                        .filter(|r| r.kind() == BootstrapContinuationRecordKind::CertifiedCut)
+                        .count() as u64
+                        * 2048,
+                )
+            })
+            .and_then(|n| {
+                n.checked_add(
+                    continuation
+                        .records()
+                        .iter()
+                        .filter(|r| r.is_stored())
+                        .map(|r| r.value_len() as u64 * 4)
+                        .max()
+                        .unwrap_or(0),
+                )
+            })
             .and_then(|bytes| {
                 bytes.checked_add((continuation.records().len() as u64).checked_mul(512)?)
             })
@@ -157,18 +223,29 @@ impl BootstrapContinuationModel {
         for record in continuation.records() {
             let kind = record.kind();
             let key = hash_key(kind, record.key())?;
+            let payload = record.value()?;
+            let value = payload.as_ref();
             match kind {
                 BootstrapContinuationRecordKind::CertifiedCut => {
                     let parsed = RawCertifiedCutRecord::decode_with_limits(
-                        record.value(),
+                        value,
                         rules.widest_committee_limits().max_active_validators,
                         rules.widest().availability_batch_limits(),
                         Some(key),
                     )?;
-                    insert_unique(&mut certified_cuts, key, parsed, kind)?;
+                    insert_unique(
+                        &mut certified_cuts,
+                        key,
+                        ContinuationCut(if record.is_stored() {
+                            CutSource::File(Box::new((parsed.candidate(), record.clone())))
+                        } else {
+                            CutSource::Memory(Box::new(parsed))
+                        }),
+                        kind,
+                    )?;
                 }
                 BootstrapContinuationRecordKind::DaaState => {
-                    let parsed = DaaControllerStateRecord::from_bytes(record.value())?;
+                    let parsed = DaaControllerStateRecord::from_bytes(value)?;
                     if parsed.commitment() != key {
                         return Err(BootstrapContinuationModelError::DaaKeyMismatch);
                     }
@@ -183,7 +260,6 @@ impl BootstrapContinuationModel {
                     insert_unique(&mut daa_states, key, parsed, kind)?;
                 }
                 BootstrapContinuationRecordKind::StateNode => {
-                    let value = record.value();
                     if value.is_empty()
                         || value.len() > tenrai_traidag::MAX_SNAPSHOT_FRAME_VALUE_BYTES
                     {
@@ -202,7 +278,7 @@ impl BootstrapContinuationModel {
                 }
                 BootstrapContinuationRecordKind::CommitteeMembers => {
                     let parsed = CommitteeMembers::decode(
-                        record.value(),
+                        value,
                         rules.widest_committee_limits().max_active_validators,
                     )?;
                     if parsed.root()? != key {
@@ -212,37 +288,36 @@ impl BootstrapContinuationModel {
                 }
                 BootstrapContinuationRecordKind::Registration => {
                     let widest = rules.widest().admission().registration_limits();
-                    let parsed =
-                        CutRegistrationRecord::decode(record.value(), widest, widest.blocks)?;
+                    let parsed = CutRegistrationRecord::decode(value, widest, widest.blocks)?;
                     if parsed.finalized_cut_id() != key {
                         return Err(BootstrapContinuationModelError::RegistrationKeyMismatch);
                     }
                     insert_unique(&mut registrations, key, parsed, kind)?;
                 }
                 BootstrapContinuationRecordKind::RetainedWork => {
-                    let parsed = BootstrapRetainedWork::decode(key, record.value(), rules)?;
+                    let parsed = BootstrapRetainedWork::decode(key, value, rules)?;
                     insert_unique(&mut retained_work, key, parsed, kind)?;
                 }
                 BootstrapContinuationRecordKind::AvailableWork => {
-                    let parsed = AvailableWorkRecord::decode_for_block(key, record.value(), rules)?;
+                    let parsed = AvailableWorkRecord::decode_for_block(key, value, rules)?;
                     insert_unique(&mut available_work, key, parsed, kind)?;
                 }
                 BootstrapContinuationRecordKind::SettlementState => {
-                    let parsed = SettlementStateRecord::from_bytes(record.value())?;
+                    let parsed = SettlementStateRecord::from_bytes(value)?;
                     if parsed.commitment() != key {
                         return Err(BootstrapContinuationModelError::SettlementKeyMismatch);
                     }
                     insert_unique(&mut settlement_states, key, parsed, kind)?;
                 }
                 BootstrapContinuationRecordKind::PrivateAnchor => {
-                    let parsed = CutCandidate::from_bytes(record.value())
+                    let parsed = CutCandidate::from_bytes(value)
                         .filter(|candidate| candidate.id() == key)
                         .ok_or(BootstrapContinuationModelError::PrivateAnchorKeyMismatch)?;
                     insert_unique(&mut private_anchors, key, parsed, kind)?;
                 }
                 // The closure reads each value through the root of the anchor that names it.
                 BootstrapContinuationRecordKind::PrivateValue => {
-                    insert_unique(&mut private_values, key, record.value().to_vec(), kind)?;
+                    insert_unique(&mut private_values, key, value.to_vec(), kind)?;
                 }
             }
         }
@@ -321,7 +396,7 @@ impl BootstrapContinuationModel {
         )
     }
 
-    pub fn certified_cuts(&self) -> &BTreeMap<Hash384, RawCertifiedCutRecord> {
+    pub fn certified_cuts(&self) -> &BTreeMap<Hash384, ContinuationCut> {
         &self.certified_cuts
     }
 

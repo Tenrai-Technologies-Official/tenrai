@@ -14,3 +14,18 @@ fn a_snapshot_may_grow_for_many_years() {
         limits.max_encoded_bytes()
     );
 }
+
+#[test]
+fn package_supports_a_full_day_of_large_exit_certificates() {
+    let limits = bootstrap_package_limits().unwrap().continuation();
+    let mut size = tenrai_traidag::BootstrapContinuation::initial_encoded_bytes();
+    for i in 0..(2 * 34560) {
+        size = limits.admit_append(i, size, 48, 1_800_000).unwrap();
+    }
+    assert!(size > u64::from(u32::MAX));
+    assert!(
+        limits
+            .admit_append(0, limits.maximum_encoded_bytes(), 48, 1)
+            .is_err()
+    );
+}

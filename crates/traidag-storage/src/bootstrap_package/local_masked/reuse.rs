@@ -192,10 +192,7 @@ fn owned_metadata(
     if continuation.file_type().is_symlink() || !continuation.is_file() {
         return Err(BootstrapBundlePackageError::PathEscape.into());
     }
-    let continuation_bytes = continuation
-        .len()
-        .checked_sub(LOCAL_MASK_FRAME_OVERHEAD as u64)
-        .ok_or(LocalMaskedBootstrapBundlePackageError::Frame)?;
+    let continuation_bytes = super::super::blob::plain_size(continuation.len())?;
     if continuation_bytes > limits.continuation().maximum_encoded_bytes() {
         return Err(BootstrapBundlePackageError::ArtifactByteLimit.into());
     }

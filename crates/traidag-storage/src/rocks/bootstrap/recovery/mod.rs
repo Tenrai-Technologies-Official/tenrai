@@ -1,10 +1,10 @@
+use super::bootstrap_continuation_model::ContinuationCut;
 use super::bootstrap_stake_sources::{
     StakeReadState, StakeSourceError, read_exit_checkpoint, read_stake_source, stake_read_states,
 };
 use super::{
     BootstrapContinuationClosure, BootstrapContinuationModel, BootstrapContinuationModelError,
 };
-use crate::RawCertifiedCutRecord;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -566,7 +566,7 @@ fn verify_recovery_metadata<R: SnapshotAnchorNodes>(
             return Err(BootstrapRecoveryError::CurrentHeadMismatch);
         }
     }
-    require_continuation_certificates(metadata, committees, &continuation)?;
+    require_continuation_certificates(metadata, committees, &continuation, rules)?;
     Ok(VerifiedRecoveryMetadata {
         continuation,
         registration_queue,

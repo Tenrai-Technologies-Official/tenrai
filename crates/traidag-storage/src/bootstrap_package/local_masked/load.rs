@@ -473,7 +473,7 @@ impl LocalMaskedBootstrapBundlePackage {
         &self.continuation
     }
 
-    pub fn continuation_bytes(&self) -> &[u8] {
+    pub fn continuation_bytes(&self) -> &crate::ContinuationBlob {
         &self.continuation_bytes
     }
 
@@ -603,6 +603,7 @@ impl LocalMaskedBootstrapBundlePackage {
         if !is_resettable_local_root(&root, &self.key)? {
             return Err(LocalMaskedBootstrapBundlePackageError::Mode);
         }
+        drop(self);
         fs::remove_dir_all(root).map_err(BootstrapBundlePackageError::from)?;
         Ok(())
     }

@@ -29,6 +29,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum BootstrapContinuationExportError {
+    #[error("snapshot scratch I/O: {0}")]
+    Scratch(#[from] std::io::Error),
     #[error("bootstrap metadata admission: {0}")]
     MetadataAdmission(#[from] BootstrapMetadataAdmissionError),
     #[error("bootstrap continuation has no retained certified cut at height {height}")]
@@ -114,6 +116,7 @@ impl TraiDagStore {
             &snapshot_node_ids,
             state_node_limits,
             limits,
+            None,
         )
     }
 
@@ -134,9 +137,11 @@ impl TraiDagStore {
             payload.state_nodes(),
             state_node_limits,
             limits,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn export_bootstrap_continuation_with_snapshot_nodes<M>(
         &self,
         genesis: GenesisDescriptor,
@@ -145,6 +150,7 @@ impl TraiDagStore {
         snapshot_nodes: &M,
         state_node_limits: SnapshotStateNodeLimits,
         limits: BootstrapContinuationLimits,
+        scratch: Option<(&std::path::Path, &std::sync::atomic::AtomicBool)>,
     ) -> Result<AdmittedBootstrapContinuation, BootstrapContinuationExportError>
     where
         M: SnapshotNodeMembership + ?Sized,
@@ -152,6 +158,9 @@ impl TraiDagStore {
         let finalized = self.finalized_state_at(genesis, rules, locator)?;
         let state = finalized.state();
         let mut records = ContinuationRecords::new(limits, state_node_limits)?;
+        if let Some((dir, _)) = scratch {
+            records.directory = Some(dir.to_owned());
+        }
         include_anchor(
             self,
             genesis,
@@ -163,6 +172,9 @@ impl TraiDagStore {
         )?;
         // Export the cuts whose committed roots authenticate the anchor changes.
         for height in self.anchor_change_floor_of(genesis, rules, locator)?..state.height() {
+            if scratch.is_some_and(|(_, stop)| stop.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
             include_cut(self, genesis, rules, height, &mut records)?;
         }
 
@@ -224,6 +236,9 @@ impl TraiDagStore {
 
         let settlement = finalized.settlement_record()?;
         for read in stake_read_states(rules, state, settlement, &finalized.state_nodes())? {
+            if scratch.is_some_and(|(_, stop)| stop.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
             include_stake_read(
                 self,
                 genesis,
@@ -652,7 +667,11 @@ fn locator_at(
 struct ContinuationRecords {
     limits: BootstrapContinuationLimits,
     state_node_limits: SnapshotStateNodeLimits,
-    records: BTreeMap<(BootstrapContinuationRecordKind, Hash384), Vec<u8>>,
+    records: BTreeMap<(BootstrapContinuationRecordKind, Hash384), BootstrapContinuationRecord>,
+    directory: Option<std::path::PathBuf>,
+    scratch: Option<std::sync::Arc<crate::bootstrap_package::spool::Scratch>>,
+    spilled: u64,
+    cut_payload: u64,
     encoded_bytes: u64,
     state_node_count: usize,
     state_node_bytes: usize,
@@ -670,6 +689,10 @@ impl ContinuationRecords {
             limits,
             state_node_limits,
             records: BTreeMap::new(),
+            directory: None,
+            scratch: None,
+            spilled: 0,
+            cut_payload: 0,
             encoded_bytes: BootstrapContinuation::initial_encoded_bytes(),
             state_node_count: 0,
             state_node_bytes: 0,
@@ -685,12 +708,27 @@ impl ContinuationRecords {
         value: Vec<u8>,
     ) -> Result<(), BootstrapContinuationExportError> {
         if let Some(existing) = self.records.get(&(kind, key)) {
-            return (existing == &value)
+            return (existing.value()?.as_ref() == value)
                 .then_some(())
                 .ok_or(BootstrapContinuationExportError::RecordConflict { kind });
         }
         self.admit_new_record(kind, value.len())?;
-        self.records.insert((kind, key), value);
+        let mut record = BootstrapContinuationRecord::new(kind, key.as_bytes().to_vec(), value);
+        if kind == BootstrapContinuationRecordKind::CertifiedCut
+            && self.encoded_bytes > crate::ContinuationBlob::MEMORY_LIMIT
+            && let Some(dir) = &self.directory
+        {
+            if self.scratch.is_none() {
+                self.scratch = Some(std::sync::Arc::new(
+                    crate::bootstrap_package::spool::Scratch::new(dir)?,
+                ));
+            }
+            let scratch = self.scratch.as_ref().unwrap();
+            let offset = scratch.append(&record.value()?)?;
+            self.spilled += record.value_len() as u64;
+            record = record.store_cut(scratch.clone(), offset)?;
+        }
+        self.records.insert((kind, key), record);
         Ok(())
     }
 
@@ -701,12 +739,15 @@ impl ContinuationRecords {
         value: &[u8],
     ) -> Result<(), BootstrapContinuationExportError> {
         if let Some(existing) = self.records.get(&(kind, key)) {
-            return (existing.as_slice() == value)
+            return (existing.value()?.as_ref() == value)
                 .then_some(())
                 .ok_or(BootstrapContinuationExportError::RecordConflict { kind });
         }
         self.admit_new_record(kind, value.len())?;
-        self.records.insert((kind, key), value.to_vec());
+        self.records.insert(
+            (kind, key),
+            BootstrapContinuationRecord::new(kind, key.as_bytes().to_vec(), value.to_vec()),
+        );
         Ok(())
     }
 
@@ -723,6 +764,14 @@ impl ContinuationRecords {
             std::mem::size_of::<Hash384>(),
             value_len,
         )?;
+        let cut_payload = if kind == BootstrapContinuationRecordKind::CertifiedCut {
+            self.cut_payload + value_len as u64
+        } else {
+            self.cut_payload
+        };
+        if next_encoded - cut_payload > crate::ContinuationBlob::METADATA_LIMIT {
+            return Err(BootstrapContinuationError::ByteLimit.into());
+        }
         self.ensure_memory(next_encoded, self.records.len() + 1, self.walked.len())?;
         if kind == BootstrapContinuationRecordKind::StateNode {
             if self.state_node_count == self.state_node_limits.max_nodes() {
@@ -738,6 +787,7 @@ impl ContinuationRecords {
             self.state_node_count += 1;
             self.state_node_bytes = next_node_bytes;
         }
+        self.cut_payload = cut_payload;
         self.encoded_bytes = next_encoded;
         Ok(())
     }
@@ -748,7 +798,7 @@ impl ContinuationRecords {
         records: usize,
         walked: usize,
     ) -> Result<(), BootstrapContinuationExportError> {
-        let needed = continuation_memory(bytes, records, walked)?;
+        let needed = continuation_memory(bytes - self.spilled, records, walked)?;
         if needed > self.admission.bytes() {
             let next = needed
                 .div_ceil(4 * 1024 * 1024)
@@ -772,13 +822,7 @@ impl ContinuationRecords {
     }
 
     fn finish(self) -> Result<AdmittedBootstrapContinuation, BootstrapContinuationExportError> {
-        let records = self
-            .records
-            .into_iter()
-            .map(|((kind, key), value)| {
-                BootstrapContinuationRecord::new(kind, key.as_bytes().to_vec(), value)
-            })
-            .collect();
+        let records = self.records.into_values().collect();
         Ok(AdmittedBootstrapContinuation {
             inner: BootstrapContinuation::new(records, self.limits)?,
             _admission: self.admission,

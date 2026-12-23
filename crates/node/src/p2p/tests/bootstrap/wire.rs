@@ -455,3 +455,18 @@ fn core_artifact_commitments_are_domain_separated_and_sized() {
         Err(BootstrapWireError::ArtifactTag)
     );
 }
+
+#[test]
+fn streamed_continuation_keeps_the_wire_commitment() {
+    use sha2::Digest;
+    for n in [1, 257, MAX_BOOTSTRAP_CHUNK_BYTES + 3] {
+        let bytes = vec![0x51; n];
+        let expected =
+            bootstrap_artifact_commitment(BootstrapArtifact::Continuation, &bytes).unwrap();
+        let mut digest = super::bootstrap_wire::continuation_hash(n as u64);
+        for part in bytes.chunks(8191) {
+            digest.update(part);
+        }
+        assert_eq!(Hash384(digest.finalize().into()), expected);
+    }
+}

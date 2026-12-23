@@ -340,10 +340,27 @@ impl BootstrapPackageResponder {
             request,
             package.total_bytes(),
             artifact_descriptor_for_bytes(BootstrapArtifact::Manifest, package.manifest_bytes())?,
-            artifact_descriptor_for_bytes(
-                BootstrapArtifact::Continuation,
-                package.continuation_bytes(),
-            )?,
+            {
+                use sha2::Digest;
+                use std::io::Read;
+                let data = package.continuation_bytes();
+                let mut digest = super::bootstrap_wire::continuation_hash(data.len() as u64);
+                let mut reader = data.reader();
+                let mut buffer = vec![0; data.len().min(256 * 1024)];
+                loop {
+                    let n = reader
+                        .read(&mut buffer)
+                        .map_err(BootstrapBundlePackageError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    digest.update(&buffer[..n]);
+                }
+                super::bootstrap_wire::BootstrapArtifactDescriptor::new(
+                    tenrai_primitives::Hash384(digest.finalize().into()),
+                    data.len() as u64,
+                )?
+            },
         )?;
         self.insert(ServedBootstrapPackage {
             package,
@@ -692,10 +709,11 @@ impl BootstrapPackageResponder {
             BootstrapArtifact::Manifest => {
                 Self::range(package.package.manifest_bytes(), offset, length).map_err(|_| false)?
             }
-            BootstrapArtifact::Continuation => {
-                Self::range(package.package.continuation_bytes(), offset, length)
-                    .map_err(|_| false)?
-            }
+            BootstrapArtifact::Continuation => package
+                .package
+                .continuation_bytes()
+                .range(offset as u64, length)
+                .map_err(|_| true)?,
             BootstrapArtifact::Segment { namespace, index } => {
                 let descriptor = package
                     .package

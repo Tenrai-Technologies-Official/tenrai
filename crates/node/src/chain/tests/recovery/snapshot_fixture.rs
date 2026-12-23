@@ -117,8 +117,11 @@ fn stage_with_policy(
         genesis,
         rules,
         package_limits,
-        BootstrapBundlePackageMetadata::new(artifact.manifest().encode(), continuation.encode())
-            .unwrap(),
+        BootstrapBundlePackageMetadata::new(
+            artifact.manifest().encode(),
+            continuation.encode().unwrap(),
+        )
+        .unwrap(),
     )
     .unwrap();
     for segment in artifact.segments() {
@@ -169,7 +172,7 @@ pub(crate) fn forge_cut_certificates(continuation: BootstrapContinuation) -> Boo
             if record.kind() != BootstrapContinuationRecordKind::CertifiedCut {
                 return record.clone();
             }
-            let cut = RawCertifiedCutRecord::decode(record.value(), 64, None).unwrap();
+            let cut = RawCertifiedCutRecord::decode(&record.value().unwrap(), 64, None).unwrap();
             let mut certificate = cut.certificate().encode();
             *certificate.last_mut().unwrap() ^= 1;
             let forged = RawCertifiedCutRecord::new(

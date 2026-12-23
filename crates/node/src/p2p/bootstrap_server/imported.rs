@@ -29,7 +29,7 @@ impl PackageSource {
         }
     }
 
-    pub(super) fn continuation_bytes(&self) -> &[u8] {
+    pub(super) fn continuation_bytes(&self) -> &tenrai_traidag_storage::ContinuationBlob {
         match self {
             Self::Export(p) => p.continuation_bytes(),
             Self::Import(p, _) => p.continuation_bytes(),

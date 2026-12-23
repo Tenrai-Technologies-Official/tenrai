@@ -142,6 +142,9 @@ pub(crate) fn export_snapshot_package(
         }
         return Err(error.into());
     }
+    // Close the staged continuation before renaming its directory on Windows.
+    drop(written);
+    drop(earlier);
     let _packages = store.retention_package_lifecycle()?;
     tenrai_platform::install_directory_durably(&staging, &target)?;
     let package =

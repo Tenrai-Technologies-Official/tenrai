@@ -261,7 +261,7 @@ fn a_package_cannot_bring_other_private_anchors_than_the_chain_holds() {
     let refused = attempt("changed-value", |continuation| {
         with_records(continuation, |records| {
             let first = position(records, Kind::PrivateValue);
-            let mut value = records[first].value().to_vec();
+            let mut value = records[first].value().unwrap().to_vec();
             *value.last_mut().unwrap() ^= 1;
             records[first] = BootstrapContinuationRecord::new(
                 Kind::PrivateValue,
@@ -275,7 +275,7 @@ fn a_package_cannot_bring_other_private_anchors_than_the_chain_holds() {
     let refused = attempt("changed-anchor", |continuation| {
         with_records(continuation, |records| {
             let first = position(records, Kind::PrivateAnchor);
-            let mut value = records[first].value().to_vec();
+            let mut value = records[first].value().unwrap().to_vec();
             *value.last_mut().unwrap() ^= 1;
             records[first] = BootstrapContinuationRecord::new(
                 Kind::PrivateAnchor,

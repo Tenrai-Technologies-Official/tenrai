@@ -74,6 +74,10 @@ pub(crate) trait BootstrapSegmentAdmission {
         descriptor: SegmentDescriptor,
     ) -> Result<(), BootstrapSegmentAdmissionError>;
 
+    fn admit_continuation(&mut self, _bytes: u64) -> Result<(), BootstrapSegmentAdmissionError> {
+        Ok(())
+    }
+
     /// Called only after the manifest-bound local segment was verified and durably written.
     fn verified_segment(&mut self, _: SegmentDescriptor) {}
 

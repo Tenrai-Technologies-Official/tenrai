@@ -170,3 +170,15 @@ pub(super) fn ensure_finished(reader: &Reader<'_>) -> Result<(), BootstrapWireEr
     }
     Ok(())
 }
+
+pub(crate) fn continuation_hash(len: u64) -> sha2::Sha384 {
+    use sha2::Digest;
+    let mut hash = sha2::Sha384::new();
+    hash.update((BOOTSTRAP_ARTIFACT_DOMAIN.len() as u16).to_be_bytes());
+    hash.update(BOOTSTRAP_ARTIFACT_DOMAIN);
+    hash.update(2u64.to_be_bytes());
+    hash.update(1u64.to_be_bytes());
+    hash.update([BootstrapArtifact::Continuation.tag()]);
+    hash.update(len.to_be_bytes());
+    hash
+}

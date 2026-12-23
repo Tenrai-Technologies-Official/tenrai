@@ -87,8 +87,12 @@ fn static_package_round_trips_typed_and_raw_artifacts() {
         fixture.manifest.encode().as_slice()
     );
     assert_eq!(
-        package.continuation_bytes(),
-        fixture.continuation.encode().as_slice()
+        package
+            .continuation_bytes()
+            .range(0, package.continuation_bytes().len())
+            .unwrap()
+            .as_slice(),
+        fixture.continuation.encode().unwrap().as_slice()
     );
 
     let reopened = BootstrapBundlePackage::load(
@@ -560,4 +564,120 @@ fn package_visits_verified_segments_in_manifest_order() {
         .collect::<Vec<_>>();
     assert_eq!(seen, expected);
     remove_package(&path);
+}
+
+#[test]
+fn downloaded_cuts_survive_masked_staging_and_reopen() {
+    round_trip_large_cuts(33);
+}
+
+#[test]
+#[ignore = "writes a GiB of synthetic certificates"]
+fn continuation_crosses_the_legacy_gib_boundary() {
+    round_trip_large_cuts(1025);
+}
+
+fn round_trip_large_cuts(count: u32) {
+    use crate::{BootstrapMetadataReservation, ContinuationBlob, ContinuationDownload};
+    use std::io::{Seek, SeekFrom, Write};
+    let f = fixture();
+    let unit = 1024usize * 1024;
+    let size = 6 + count as u64 * (unit as u64 + 57);
+    let limits = BootstrapBundlePackageLimits::new(
+        f.limits.snapshot(),
+        BootstrapContinuationLimits::new(count, 48, unit, size).unwrap(),
+        size + 1024 * 1024,
+    )
+    .unwrap();
+    let path = package_path(&format!("stream-{count}-{}", std::process::id()));
+    let dir = path.parent().unwrap();
+    let key = [0x35; 32];
+    let mut download = ContinuationDownload::new(dir, size as usize).unwrap();
+    download.append(&2u16.to_be_bytes()).unwrap();
+    download.append(&count.to_be_bytes()).unwrap();
+    for index in 0..count {
+        let mut id = [0; 48];
+        id[..4].copy_from_slice(&index.to_be_bytes());
+        download
+            .append(&[BootstrapContinuationRecordKind::CertifiedCut.as_byte()])
+            .unwrap();
+        download.append(&48u32.to_be_bytes()).unwrap();
+        download.append(&id).unwrap();
+        download.append(&(unit as u32).to_be_bytes()).unwrap();
+        let value = vec![index as u8; unit];
+        download.append(&value[..73]).unwrap();
+        download.append(&value[73..]).unwrap();
+    }
+    let bytes = download.finish().unwrap();
+    assert_eq!(bytes.len() as u64, size);
+    assert!(bytes.charge() < size);
+    assert!(bytes.range(size - 1, 2).is_err());
+    let admission = BootstrapMetadataReservation::try_reserve(
+        ContinuationBlob::memory_budget(size) + 1024 * 1024,
+    )
+    .unwrap();
+    let metadata =
+        BootstrapBundlePackageMetadata::admitted(f.manifest.encode(), bytes, admission).unwrap();
+    let mut stage = LocalMaskedBootstrapBundlePackageStaging::begin(
+        &path,
+        key,
+        f.genesis,
+        f.profile.into(),
+        limits,
+        metadata,
+    )
+    .unwrap();
+    for segment in &f.segments {
+        let d = f
+            .manifest
+            .segment(segment.namespace(), segment.index())
+            .unwrap();
+        stage.write_segment(d, segment.bytes().to_vec()).unwrap();
+    }
+    let package = stage.finish().unwrap();
+    let records = package.continuation().records();
+    assert_eq!(records.len(), count as usize);
+    assert!(records.iter().all(|r| r.is_stored()));
+    assert_eq!(
+        package.continuation().resident_bytes(),
+        6 + 57 * count as u64
+    );
+    for i in [0, count / 2, count - 1] {
+        assert_eq!(
+            records[i as usize].value().unwrap().as_ref(),
+            vec![i as u8; unit]
+        );
+    }
+    assert_eq!(package.physical_bytes(), local_masked_package_bytes(&path));
+    let stored = path.join("continuation.bin.masked");
+    let file_size = std::fs::metadata(&stored).unwrap().len();
+    assert_eq!(file_size, size + 41 * size.div_ceil(1 << 30));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stored)
+        .unwrap();
+    file.seek(SeekFrom::Start(150)).unwrap();
+    file.write_all(&[0x55; 16]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(records[0].value().is_err());
+    drop(package);
+    assert!(
+        LocalMaskedBootstrapBundlePackage::load(&path, key, f.genesis, f.profile.into(), limits)
+            .is_err()
+    );
+    remove_package(&path);
+}
+
+#[test]
+fn interrupted_continuation_drops_scratch_without_publishing() {
+    use crate::{ContinuationBlob, ContinuationDownload};
+    let path = package_path(&format!("interrupt-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let mut sink =
+        ContinuationDownload::new(&path, ContinuationBlob::MEMORY_LIMIT as usize + 1).unwrap();
+    sink.append(&vec![1; 300_000]).unwrap();
+    assert!(sink.finish().is_err());
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    std::fs::remove_dir(path).unwrap();
 }

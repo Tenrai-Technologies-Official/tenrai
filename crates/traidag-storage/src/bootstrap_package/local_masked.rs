@@ -66,7 +66,7 @@ pub struct LocalMaskedBootstrapBundlePackage {
     manifest: StateSnapshotManifest,
     manifest_bytes: Vec<u8>,
     continuation: BootstrapContinuation,
-    continuation_bytes: Vec<u8>,
+    continuation_bytes: crate::ContinuationBlob,
     total_bytes: u64,
     physical_bytes: u64,
     mode: LocalMaskedPackageMode,
@@ -227,7 +227,7 @@ struct LocalStageMetadata {
     manifest: StateSnapshotManifest,
     manifest_bytes: Vec<u8>,
     continuation: BootstrapContinuation,
-    continuation_bytes: Vec<u8>,
+    continuation_bytes: crate::ContinuationBlob,
     mode: LocalMaskedPackageMode,
     admission: super::BootstrapMetadataReservation,
 }
@@ -246,7 +246,7 @@ impl LocalStageMetadata {
             continuation_bytes,
             admission,
         } = parse_metadata(genesis, rules, limits, metadata)?;
-        let mode = LocalMaskedPackageMode::from_metadata(&manifest_bytes, &continuation_bytes);
+        let mode = LocalMaskedPackageMode::from_metadata(&manifest_bytes, &continuation_bytes)?;
         Ok(Self {
             manifest,
             manifest_bytes,
@@ -283,15 +283,22 @@ impl LocalStageMetadata {
             key,
             budget,
         )?;
-        let continuation_bytes = read_masked_file(
+        let continuation_bytes = crate::ContinuationBlob::open(
             root,
             &root.join(LOCAL_MASK_CONTINUATION_FILE),
-            mode,
-            ARTIFACT_CONTINUATION,
             limits.continuation().maximum_encoded_bytes(),
-            key,
             budget,
-        )?;
+            Some(super::blob::Masking(
+                key.mask(),
+                mask_context(mode, ARTIFACT_CONTINUATION),
+            )),
+        )
+        .map_err(|error| match error {
+            BootstrapBundlePackageError::ArtifactChanged => {
+                LocalMaskedBootstrapBundlePackageError::Authentication
+            }
+            e => e.into(),
+        })?;
         let parsed = Self::parse_offered(
             genesis,
             rules,
@@ -312,20 +319,20 @@ impl LocalStageMetadata {
 }
 
 impl LocalMaskedPackageMode {
-    fn from_metadata(manifest: &[u8], continuation: &[u8]) -> Self {
+    fn from_metadata(
+        manifest: &[u8],
+        continuation: &crate::ContinuationBlob,
+    ) -> Result<Self, BootstrapBundlePackageError> {
         let mut hasher = Hasher::new();
         hasher.update(LOCAL_MASK_BINDING_DOMAIN);
-        for artifact in [manifest, continuation] {
-            hasher.update(
-                &u64::try_from(artifact.len())
-                    .expect("artifact length fits u64")
-                    .to_be_bytes(),
-            );
-            hasher.update(artifact);
-        }
-        Self {
+        hasher.update(&(manifest.len() as u64).to_be_bytes());
+        hasher.update(manifest);
+        hasher.update(&(continuation.len() as u64).to_be_bytes());
+        let mut reader = std::io::BufReader::with_capacity(256 * 1024, continuation.reader());
+        hasher.update_reader(&mut reader)?;
+        Ok(Self {
             binding: *hasher.finalize().as_bytes(),
-        }
+        })
     }
 
     fn encode(self) -> [u8; LOCAL_MASK_MODE_BYTES] {

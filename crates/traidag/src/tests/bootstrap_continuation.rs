@@ -35,7 +35,7 @@ fn continuation_round_trips_with_a_stable_commitment() {
     )
     .unwrap();
 
-    let encoded = continuation.encode();
+    let encoded = continuation.encode().unwrap();
     let decoded = BootstrapContinuation::decode(&encoded, limits()).unwrap();
 
     assert_eq!(decoded, continuation);

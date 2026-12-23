@@ -23,12 +23,11 @@ const SNAPSHOT_MAP_NODES: usize = SNAPSHOT_STATE_NODES;
 const SNAPSHOT_ORDERED_INDEX_NODES: usize = 524_288;
 const CONTINUATION_KEY_BYTES: usize = 48;
 const CONTINUATION_VALUE_BYTES: usize = 8 * MEBIBYTE;
-// Bound the in-memory continuation: recent cuts, DAA records, stake nodes and
-// queued work. Anchor changes are stored in the on-disk segments.
+// Certified cuts above the memory threshold are read from disk.
 const RETENTION_CONTINUATION_RECORDS: u32 = 1 << 23;
-const RETENTION_CONTINUATION_BYTES: u64 = 1024 * MEBIBYTE as u64;
+const PACKAGE_CONTINUATION_BYTES: u64 = 128 * 1024 * MEBIBYTE as u64;
 // A manifest takes up to 110 MiB.
-const PACKAGE_BYTES: u64 = RETENTION_CONTINUATION_BYTES + SNAPSHOT_BYTES + 128 * MEBIBYTE as u64;
+const PACKAGE_BYTES: u64 = PACKAGE_CONTINUATION_BYTES + SNAPSHOT_BYTES + 128 * MEBIBYTE as u64;
 // These batches share the cut installation lock.
 const PRUNING_CUT_RECORDS: usize = 4;
 const PRUNING_WORK_IDS: usize = 512;
@@ -61,13 +60,13 @@ pub(crate) fn snapshot_semantic_limits() -> Result<SnapshotSemanticLimits, Snaps
     )?)
 }
 
-pub(crate) fn retention_continuation_limits()
+pub(crate) fn package_continuation_limits()
 -> Result<BootstrapContinuationLimits, SnapshotLimitsError> {
     Ok(BootstrapContinuationLimits::new(
         RETENTION_CONTINUATION_RECORDS,
         CONTINUATION_KEY_BYTES,
         CONTINUATION_VALUE_BYTES,
-        RETENTION_CONTINUATION_BYTES,
+        PACKAGE_CONTINUATION_BYTES,
     )?)
 }
 
@@ -75,7 +74,7 @@ pub(crate) fn bootstrap_package_limits() -> Result<BootstrapBundlePackageLimits,
 {
     Ok(BootstrapBundlePackageLimits::new(
         SnapshotRestoreLimits::new(MAX_SNAPSHOT_SEGMENTS, SNAPSHOT_BYTES)?,
-        retention_continuation_limits()?,
+        package_continuation_limits()?,
         PACKAGE_BYTES,
     )?)
 }

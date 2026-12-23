@@ -83,3 +83,19 @@ fn a_download_starts_only_with_room_for_its_rest_and_the_check_after_it() {
     assert_eq!((error.needed, error.free), (4003, 4000));
     BootstrapSegmentAdmission::admit_package(&mut budget, 1001, 1001).unwrap();
 }
+
+#[test]
+fn continuation_rechecks_space_before_publishing_the_download() {
+    let mut budget = RecoverySegmentBudget::sampled_for_test(recovery_monitor(4000)).unwrap();
+    budget.admit_continuation(2000).unwrap();
+    budget.probe = |_| Ok(1100);
+    assert_eq!(
+        budget.admit_continuation(1000),
+        Err(BootstrapSegmentAdmissionError)
+    );
+    budget.probe = |_| Err(io::Error::other("device offline"));
+    assert_eq!(
+        budget.admit_continuation(1000),
+        Err(BootstrapSegmentAdmissionError)
+    );
+}

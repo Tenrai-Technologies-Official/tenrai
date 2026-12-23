@@ -392,7 +392,10 @@ impl ChainStoreSession {
                     let recovery = verified.into_parts();
                     let nodes = GenesisStateNodes::new(genesis.nodes().to_vec())?;
                     let restored = (|| -> Result<TraiDagStore, ChainStoreError> {
-                        let state = recovery.state_nodes.node_bytes()?;
+                        let state = recovery
+                            .state_nodes
+                            .node_bytes()?
+                            .saturating_add(recovery.continuation.stored_cut_bytes());
                         let count = recovery.state_nodes.node_count()?;
                         SnapshotRoom::install(state, count, DISK_HARD_FREE_BYTES)
                             .require_on(slot_path)?;
@@ -421,18 +424,18 @@ impl ChainStoreSession {
                     match (restored, sink_cleanup) {
                         (Ok(store), Ok(())) => {
                             if let Some(package) = package {
-                                // The slot owns the verified download. A failed tail discards both;
-                                // until a journal owns the slot, a failure hands the download back.
-                                snapshot_slot::move_package_into_slot(
-                                    &data_dir,
-                                    slot_path,
-                                    package.root(),
-                                )?;
+                                let root = package.root().to_owned();
+                                let manifest = package.manifest().commitment();
+                                let continuation = package.continuation().commitment();
+                                // Windows cannot move the directory while either reader holds the file.
+                                drop(recovery.continuation);
+                                drop(package);
+                                snapshot_slot::move_package_into_slot(&data_dir, slot_path, &root)?;
                                 store
                                     .record_imported_package(
                                         recovery.head.height(),
-                                        package.manifest().commitment(),
-                                        package.continuation().commitment(),
+                                        manifest,
+                                        continuation,
                                     )
                                     .map_err(|error| {
                                         ChainStoreError::DataDirectory(error.to_string())

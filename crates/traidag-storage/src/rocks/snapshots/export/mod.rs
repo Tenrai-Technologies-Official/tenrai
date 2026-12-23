@@ -387,6 +387,13 @@ impl TraiDagStore {
             &spool,
             limits.state_nodes(),
             package_limits.continuation(),
+            Some((
+                scratch
+                    .parent()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                    .map_err(crate::BootstrapBundlePackageError::Io)?,
+                stop,
+            )),
         )?;
         let continued = began.elapsed();
         let hold = PackageExportHold::new(
@@ -565,7 +572,7 @@ impl TraiDagStore {
             "snapshot package: written"
         );
         spool.close_and_remove()?;
-        Ok(package.finish(&manifest, &continuation, finalized.head())?)
+        Ok(package.finish_with_stop(&manifest, &continuation, finalized.head(), stop)?)
     }
 
     /// Reuse verified segments from the same snapshot when possible.

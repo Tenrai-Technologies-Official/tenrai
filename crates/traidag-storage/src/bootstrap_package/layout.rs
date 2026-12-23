@@ -211,6 +211,33 @@ pub(super) fn write_new_file(
     path: &Path,
     bytes: &[u8],
 ) -> Result<(), BootstrapBundlePackageError> {
+    write_stream(root, path, |file| file.write_all(bytes))
+}
+
+pub(super) fn write_continuation(
+    root: &Path,
+    continuation: &tenrai_traidag::BootstrapContinuation,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), BootstrapBundlePackageError> {
+    let path = root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE);
+    write_stream(root, &path, |file| {
+        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+        continuation.write_until(&mut writer, || {
+            stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        })?;
+        writer.flush()?;
+        if writer.get_ref().metadata()?.len() != continuation.encoded_bytes() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn write_stream(
+    root: &Path,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), BootstrapBundlePackageError> {
     let root = canonical_package_root(root)?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let resolved = path.canonicalize()?;
@@ -224,7 +251,7 @@ pub(super) fn write_new_file(
     if metadata.len() != 0 {
         return Err(BootstrapBundlePackageError::ArtifactChanged);
     }
-    file.write_all(bytes)?;
+    write(&mut file)?;
     file.sync_all()?;
     Ok(())
 }
@@ -376,7 +403,10 @@ fn regular_file(root: &Path, path: &Path) -> Result<PathBuf, BootstrapBundlePack
     Ok(canonical)
 }
 
-fn open_regular_file(root: &Path, path: &Path) -> Result<(File, u64), BootstrapBundlePackageError> {
+pub(super) fn open_regular_file(
+    root: &Path,
+    path: &Path,
+) -> Result<(File, u64), BootstrapBundlePackageError> {
     let path = regular_file(root, path)?;
     let file = File::open(&path)?;
     let reopened = path.canonicalize()?;

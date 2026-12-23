@@ -73,6 +73,8 @@ pub enum BootstrapInstallError {
     RecoveryHistoryFloorOverflow,
     #[error("streamed snapshot nodes are not staged in the recovery slot")]
     SnapshotStagingPath,
+    #[error("large snapshot continuations require the streaming recovery sink")]
+    StreamingRequired,
     #[error("snapshot recovery batch byte accounting overflowed")]
     BatchBytesOverflow,
     #[error(transparent)]
@@ -183,6 +185,9 @@ impl TraiDagStore {
         }
 
         let path = path.as_ref();
+        if recovery.continuation().stored_cut_bytes() > crate::ContinuationBlob::METADATA_LIMIT {
+            return Err(BootstrapInstallError::StreamingRequired);
+        }
         require_new_destination(path)?;
         let store =
             Self::open_recovery_genesis_state(path, rules, genesis, genesis_nodes, mask_key)?;
@@ -353,6 +358,9 @@ impl TraiDagStore {
         }
 
         let path = path.as_ref();
+        if recovery.continuation().stored_cut_bytes() > crate::ContinuationBlob::METADATA_LIMIT {
+            return Err(BootstrapInstallError::StreamingRequired);
+        }
         require_new_destination(path)?;
         let store =
             Self::open_recovery_genesis_state(path, rules, genesis, genesis_nodes, mask_key)?;

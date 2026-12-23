@@ -117,3 +117,55 @@ fn physical_memory_pressure_refuses_a_legal_record_before_retaining_it() {
     );
     assert_eq!(records.state_node_count, 0);
 }
+
+#[test]
+fn export_spills_full_cuts_in_id_order_and_rejects_conflicts() {
+    use std::io::Read;
+    let dir = std::env::temp_dir().join(format!("tenrai-cuts-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let unit = 1024 * 1024;
+    let limits = BootstrapContinuationLimits::new(33, 48, unit, 34 * unit as u64).unwrap();
+    let mut records =
+        ContinuationRecords::new(limits, SnapshotStateNodeLimits::new(1, 1).unwrap()).unwrap();
+    records.directory = Some(dir.clone());
+    let kind = BootstrapContinuationRecordKind::CertifiedCut;
+    for i in (0..33u8).rev() {
+        records
+            .insert(kind, Hash384([i; 48]), vec![i; unit])
+            .unwrap();
+    }
+    records
+        .insert(kind, Hash384([0; 48]), vec![0; unit])
+        .unwrap();
+    assert!(matches!(
+        records.insert(kind, Hash384([0; 48]), vec![9; unit]),
+        Err(BootstrapContinuationExportError::RecordConflict { .. })
+    ));
+    let continuation = records.finish().unwrap();
+    assert!(continuation.records()[0].is_stored());
+    assert!(continuation.resident_bytes() < crate::ContinuationBlob::MEMORY_LIMIT);
+    let path = dir.join("continuation.bin");
+    continuation
+        .write_to(std::fs::File::create_new(&path).unwrap())
+        .unwrap();
+    let mut i = 0;
+    let reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+    let summary =
+        BootstrapContinuation::scan(reader, continuation.encoded_bytes(), limits, |record| {
+            assert_eq!(record.key(), [i; 48]);
+            assert!(record.value()?.iter().all(|b| *b == i));
+            i += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(i, 33);
+    assert_eq!(summary.commitment, continuation.commitment());
+    let mut contents = std::fs::File::open(&path).unwrap();
+    let mut prefix = [0; 2];
+    contents.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, [0, 2]);
+    drop(contents);
+    drop(continuation);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

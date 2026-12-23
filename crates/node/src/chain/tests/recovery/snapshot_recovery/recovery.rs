@@ -330,8 +330,11 @@ pub(crate) fn restore_pruned_snapshot(
         genesis,
         rules,
         package_limits,
-        BootstrapBundlePackageMetadata::new(artifact.manifest().encode(), continuation.encode())
-            .unwrap(),
+        BootstrapBundlePackageMetadata::new(
+            artifact.manifest().encode(),
+            continuation.encode().unwrap(),
+        )
+        .unwrap(),
     )
     .unwrap();
     for segment in artifact.segments() {

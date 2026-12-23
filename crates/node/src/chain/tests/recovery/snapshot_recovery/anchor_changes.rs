@@ -398,7 +398,7 @@ fn rebuilt_anchor_states_go_once_the_floor_passes_them() {
         package_limits,
         BootstrapBundlePackageMetadata::new(
             exported.artifact.manifest().encode(),
-            exported.continuation.encode(),
+            exported.continuation.encode().unwrap(),
         )
         .unwrap(),
     )

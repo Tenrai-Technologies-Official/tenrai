@@ -48,7 +48,7 @@ pub enum BootstrapBundlePackageStagingOpen {
 #[derive(Debug)]
 pub struct BootstrapBundlePackageMetadata {
     pub manifest: Vec<u8>,
-    pub continuation: Vec<u8>,
+    pub continuation: crate::ContinuationBlob,
     pub(super) admission: super::BootstrapMetadataReservation,
 }
 
@@ -71,12 +71,13 @@ impl BootstrapBundlePackageMetadata {
     /// The caller reserves before reading or downloading either owned buffer.
     pub fn admitted(
         manifest: Vec<u8>,
-        continuation: Vec<u8>,
+        continuation: impl Into<crate::ContinuationBlob>,
         admission: super::BootstrapMetadataReservation,
     ) -> Result<Self, super::BootstrapMetadataAdmissionError> {
+        let continuation = continuation.into();
         let bytes = super::metadata_admission::raw_bytes(
             manifest.capacity() as u64,
-            continuation.capacity() as u64,
+            continuation.charge(),
         )?;
         let mut metadata = Self {
             manifest,
@@ -184,7 +185,11 @@ impl BootstrapBundlePackageStaging {
         rules: RuleSchedule,
         limits: BootstrapBundlePackageLimits,
         metadata: BootstrapBundlePackageMetadata,
-        metadata_writer: impl FnOnce(&Path, &[u8], &[u8]) -> Result<(), BootstrapBundlePackageError>,
+        metadata_writer: impl FnOnce(
+            &Path,
+            &[u8],
+            &crate::ContinuationBlob,
+        ) -> Result<(), BootstrapBundlePackageError>,
     ) -> Result<Self, BootstrapBundlePackageStagingError> {
         Self::begin_inner(root, genesis, rules, limits, metadata, metadata_writer)
     }
@@ -195,7 +200,11 @@ impl BootstrapBundlePackageStaging {
         rules: RuleSchedule,
         limits: BootstrapBundlePackageLimits,
         metadata: BootstrapBundlePackageMetadata,
-        metadata_writer: impl FnOnce(&Path, &[u8], &[u8]) -> Result<(), BootstrapBundlePackageError>,
+        metadata_writer: impl FnOnce(
+            &Path,
+            &[u8],
+            &crate::ContinuationBlob,
+        ) -> Result<(), BootstrapBundlePackageError>,
     ) -> Result<Self, BootstrapBundlePackageStagingError> {
         let PackageMetadata {
             manifest,
@@ -294,11 +303,12 @@ impl BootstrapBundlePackageStaging {
                 .expect("manifest byte limit fits u64"),
             &mut budget,
         )?;
-        let continuation_bytes = read_file(
+        let continuation_bytes = crate::ContinuationBlob::open(
             &root,
             &root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
             limits.continuation().maximum_encoded_bytes(),
             &mut budget,
+            None,
         )?;
         let metadata =
             StageMetadata::parse(genesis, rules, limits, &manifest_bytes, &continuation_bytes)?;
@@ -461,7 +471,7 @@ impl BootstrapBundlePackageStaging {
 struct StageMetadata {
     manifest: tenrai_traidag::StateSnapshotManifest,
     manifest_bytes: Vec<u8>,
-    continuation_bytes: Vec<u8>,
+    continuation_bytes: crate::ContinuationBlob,
     admission: super::BootstrapMetadataReservation,
 }
 
@@ -479,18 +489,18 @@ impl StageMetadata {
         rules: RuleSchedule,
         limits: BootstrapBundlePackageLimits,
         manifest_bytes: &[u8],
-        continuation_bytes: &[u8],
+        continuation_bytes: &crate::ContinuationBlob,
     ) -> Result<Self, BootstrapBundlePackageStagingError> {
         let bytes = super::metadata_admission::raw_bytes(
             manifest_bytes.len() as u64,
-            continuation_bytes.len() as u64,
+            continuation_bytes.charge(),
         )
         .map_err(BootstrapBundlePackageError::from)?;
         let admission = super::BootstrapMetadataReservation::try_reserve(bytes)
             .map_err(BootstrapBundlePackageError::from)?;
         let metadata = BootstrapBundlePackageMetadata::admitted(
             manifest_bytes.to_vec(),
-            continuation_bytes.to_vec(),
+            continuation_bytes.clone(),
             admission,
         )
         .map_err(BootstrapBundlePackageError::from)?;
@@ -511,7 +521,7 @@ impl StageMetadata {
 
     fn matches_package(&self, package: &BootstrapBundlePackage) -> bool {
         self.manifest_bytes == package.manifest_bytes()
-            && self.continuation_bytes == package.continuation_bytes()
+            && &self.continuation_bytes == package.continuation_bytes()
     }
 }
 
@@ -543,7 +553,7 @@ impl BootstrapBundlePackageStagingError {
 fn write_metadata(
     root: &Path,
     manifest_bytes: &[u8],
-    continuation_bytes: &[u8],
+    continuation_bytes: &crate::ContinuationBlob,
 ) -> Result<(), BootstrapBundlePackageError> {
     write_new_file(
         root,
@@ -555,10 +565,10 @@ fn write_metadata(
         &root.join(BOOTSTRAP_PACKAGE_MANIFEST_FILE),
         manifest_bytes,
     )?;
-    write_new_file(
+    super::layout::write_stream(
         root,
         &root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
-        continuation_bytes,
+        |out| continuation_bytes.write_to(out, None),
     )
 }
 

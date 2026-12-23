@@ -129,8 +129,11 @@ fn fixture(label: &str) -> Fixture {
         descriptor,
         rules,
         package_limits(),
-        BootstrapBundlePackageMetadata::new(artifact.manifest().encode(), continuation.encode())
-            .unwrap(),
+        BootstrapBundlePackageMetadata::new(
+            artifact.manifest().encode(),
+            continuation.encode().unwrap(),
+        )
+        .unwrap(),
     )
     .unwrap();
     for segment in artifact.segments() {

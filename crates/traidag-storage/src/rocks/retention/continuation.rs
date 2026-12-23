@@ -40,7 +40,7 @@ impl TraiDagStore {
         continuation: &BootstrapContinuation,
     ) -> Result<(), StoreError> {
         let retention = self.cf(CF_RETENTION)?;
-        let bytes = continuation.encode();
+        let bytes = continuation.encode()?;
         let binding = ContinuationBinding {
             manifest,
             continuation: continuation.commitment(),

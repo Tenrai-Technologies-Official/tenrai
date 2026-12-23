@@ -128,34 +128,40 @@ impl BootstrapBundlePackageWriter {
 
     /// Completes the package as the state of `head` and opens it.
     pub fn finish(
+        self,
+        manifest: &StateSnapshotManifest,
+        continuation: &BootstrapContinuation,
+        head: FinalizedHead,
+    ) -> Result<BootstrapBundlePackage, BootstrapBundlePackageError> {
+        self.finish_with_stop(
+            manifest,
+            continuation,
+            head,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+    pub(crate) fn finish_with_stop(
         mut self,
         manifest: &StateSnapshotManifest,
         continuation: &BootstrapContinuation,
         head: FinalizedHead,
+        stop: &std::sync::atomic::AtomicBool,
     ) -> Result<BootstrapBundlePackage, BootstrapBundlePackageError> {
         manifest.require_genesis(self.genesis)?;
         self.limits.require_manifest(manifest)?;
         let _encoding = metadata_admission::reserve_encoding(manifest, continuation)?;
         let manifest_bytes = manifest.encode();
-        let continuation_bytes = continuation.encode();
-        if u64::try_from(continuation_bytes.len())
-            .map_err(|_| BootstrapBundlePackageError::ByteOverflow)?
-            > self.limits.continuation().maximum_encoded_bytes()
-        {
+        if continuation.encoded_bytes() > self.limits.continuation().maximum_encoded_bytes() {
             return Err(BootstrapBundlePackageError::ArtifactByteLimit);
         }
         self.budget.include_len(manifest_bytes.len())?;
-        self.budget.include_len(continuation_bytes.len())?;
+        self.budget.include(continuation.encoded_bytes())?;
         write_new_file(
             &self.root,
             &self.root.join(BOOTSTRAP_PACKAGE_MANIFEST_FILE),
             &manifest_bytes,
         )?;
-        write_new_file(
-            &self.root,
-            &self.root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
-            &continuation_bytes,
-        )?;
+        layout::write_continuation(&self.root, continuation, Some(stop))?;
         // Revalidate the whole package when reusing segments.
         if !self.resumed {
             write_checked_record(
@@ -315,11 +321,16 @@ pub(crate) fn parse_metadata(
 
     let needed = metadata_admission::decoded_bytes(
         &metadata.manifest,
-        &metadata.continuation,
+        metadata.continuation.in_memory().unwrap_or_default(),
         limits.continuation().maximum_records(),
     )?;
     let extra = (metadata.manifest.capacity() - metadata.manifest.len()) as u64
-        + (metadata.continuation.capacity() - metadata.continuation.len()) as u64;
+        + metadata.continuation.charge().saturating_sub(
+            metadata
+                .continuation
+                .in_memory()
+                .map_or(0, |m| m.len() as u64),
+        );
     metadata.admission.resize(
         needed
             .checked_add(extra)
@@ -327,8 +338,9 @@ pub(crate) fn parse_metadata(
     )?;
     let manifest = StateSnapshotManifest::decode(&metadata.manifest, genesis)?;
     limits.require_manifest(&manifest)?;
-    let continuation =
-        BootstrapContinuation::decode(&metadata.continuation, limits.continuation())?;
+    let continuation = metadata
+        .continuation
+        .decode(limits.continuation(), &mut metadata.admission)?;
 
     Ok(PackageMetadata {
         manifest,
@@ -364,17 +376,14 @@ pub(super) fn validate_artifacts(
     }
 
     let manifest = artifacts.manifest.encode();
-    let continuation = artifacts.continuation.encode();
-    if u64::try_from(continuation.len()).map_err(|_| BootstrapBundlePackageError::ByteOverflow)?
-        > limits.continuation().maximum_encoded_bytes()
-    {
+    if artifacts.continuation.encoded_bytes() > limits.continuation().maximum_encoded_bytes() {
         return Err(BootstrapBundlePackageError::ArtifactByteLimit);
     }
     let mut budget = PackageBudget::new(limits.maximum_total_bytes());
     budget.include_len(BOOTSTRAP_PACKAGE_FORMAT_VERSION.to_be_bytes().len())?;
     budget.include_len(BOOTSTRAP_PACKAGE_READY_BYTES.len())?;
     budget.include_len(manifest.len())?;
-    budget.include_len(continuation.len())?;
+    budget.include(artifacts.continuation.encoded_bytes())?;
     for segment in artifacts.segments {
         budget.include_len(segment.bytes().len())?;
     }

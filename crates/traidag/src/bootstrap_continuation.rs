@@ -1,6 +1,23 @@
-use crate::{CanonicalDecodeError, Decoder, Encoder};
+use crate::{CanonicalDecodeError, Decoder};
+use std::{borrow::Cow, io, sync::Arc};
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use thiserror::Error;
+
+/// Backing store for certified cuts in a large snapshot.
+pub trait ContinuationReader: std::fmt::Debug + Send + Sync {
+    fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+}
+
+#[derive(Clone, Debug)]
+struct StoredValue {
+    reader: Arc<dyn ContinuationReader>,
+    offset: u64,
+    len: usize,
+    digest: Hash384,
+}
+
+mod stream;
+pub use stream::{ContinuationStreamError, ContinuationSummary};
 
 pub const BOOTSTRAP_CONTINUATION_FORMAT_V2: u16 = 2;
 pub const BOOTSTRAP_CONTINUATION_DOMAIN: &[u8] = b"TRAI_BOOTSTRAP_CONTINUATION_V1";
@@ -33,12 +50,26 @@ pub enum BootstrapContinuationRecordKind {
 }
 
 /// One typed, canonical continuation record.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BootstrapContinuationRecord {
     kind: BootstrapContinuationRecordKind,
     key: Vec<u8>,
     value: Vec<u8>,
+    stored: Option<Box<StoredValue>>,
 }
+
+impl PartialEq for BootstrapContinuationRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.key == other.key
+            && self.value_len() == other.value_len()
+            && match (&self.stored, &other.stored) {
+                (None, None) => self.value == other.value,
+                _ => self.commitment() == other.commitment(),
+            }
+    }
+}
+impl Eq for BootstrapContinuationRecord {}
 
 /// Bounds for a staged bootstrap continuation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +156,12 @@ impl BootstrapContinuationRecordKind {
 
 impl BootstrapContinuationRecord {
     pub fn new(kind: BootstrapContinuationRecordKind, key: Vec<u8>, value: Vec<u8>) -> Self {
-        Self { kind, key, value }
+        Self {
+            kind,
+            key,
+            value,
+            stored: None,
+        }
     }
 
     pub const fn kind(&self) -> BootstrapContinuationRecordKind {
@@ -136,15 +172,56 @@ impl BootstrapContinuationRecord {
         &self.key
     }
 
-    pub fn value(&self) -> &[u8] {
-        &self.value
+    pub fn value_len(&self) -> usize {
+        self.stored.as_ref().map_or(self.value.len(), |s| s.len)
+    }
+
+    pub fn is_stored(&self) -> bool {
+        self.stored.is_some()
+    }
+
+    pub fn store_cut(
+        mut self,
+        reader: Arc<dyn ContinuationReader>,
+        offset: u64,
+    ) -> Result<Self, BootstrapContinuationError> {
+        if self.kind != BootstrapContinuationRecordKind::CertifiedCut || self.is_stored() {
+            return Err(BootstrapContinuationError::RecordEncoding);
+        }
+        let digest = self.commitment()?;
+        self.stored = Some(Box::new(StoredValue {
+            reader,
+            offset,
+            len: self.value.len(),
+            digest,
+        }));
+        self.value = Vec::new();
+        Ok(self)
+    }
+
+    pub fn value(&self) -> io::Result<Cow<'_, [u8]>> {
+        let Some(stored) = &self.stored else {
+            return Ok(Cow::Borrowed(&self.value));
+        };
+        let bytes = stored.reader.read_at(stored.offset, stored.len)?;
+        if bytes.len() != stored.len || self.digest(&bytes).ok() != Some(stored.digest) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Cow::Owned(bytes))
     }
 
     pub fn commitment(&self) -> Result<Hash384, BootstrapContinuationError> {
+        if let Some(stored) = &self.stored {
+            return Ok(stored.digest);
+        }
+        self.digest(&self.value)
+    }
+
+    fn digest(&self, value: &[u8]) -> Result<Hash384, BootstrapContinuationError> {
         let key_length = u32::try_from(self.key.len())
             .map_err(|_| BootstrapContinuationError::RecordLength)?
             .to_be_bytes();
-        let value_length = u32::try_from(self.value.len())
+        let value_length = u32::try_from(value.len())
             .map_err(|_| BootstrapContinuationError::RecordLength)?
             .to_be_bytes();
         Ok(sha384_domain_hash(
@@ -154,39 +231,19 @@ impl BootstrapContinuationRecord {
                 &key_length,
                 &self.key,
                 &value_length,
-                &self.value,
+                value,
             ],
         ))
     }
 
-    fn encoded_bytes(&self) -> Result<u64, BootstrapContinuationError> {
-        let key =
-            u64::try_from(self.key.len()).map_err(|_| BootstrapContinuationError::ByteOverflow)?;
-        let value = u64::try_from(self.value.len())
-            .map_err(|_| BootstrapContinuationError::ByteOverflow)?;
-        CONTINUATION_RECORD_HEADER_BYTES
-            .checked_add(key)
-            .and_then(|total| total.checked_add(value))
-            .ok_or(BootstrapContinuationError::ByteOverflow)
-    }
-
-    fn validate(
-        &self,
-        limits: BootstrapContinuationLimits,
-    ) -> Result<(), BootstrapContinuationError> {
-        if self.key.is_empty() {
-            return Err(BootstrapContinuationError::EmptyKey);
+    fn write_to<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&[self.kind.as_byte()])?;
+        let value = self.value()?;
+        for bytes in [self.key(), value.as_ref()] {
+            let len = u32::try_from(bytes.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            writer.write_all(&len.to_be_bytes())?;
+            writer.write_all(bytes)?;
         }
-        if self.value.is_empty() {
-            return Err(BootstrapContinuationError::EmptyValue);
-        }
-        if self.key.len() > limits.maximum_key_bytes() {
-            return Err(BootstrapContinuationError::KeyLimit);
-        }
-        if self.value.len() > limits.maximum_value_bytes() {
-            return Err(BootstrapContinuationError::ValueLimit);
-        }
-        self.commitment()?;
         Ok(())
     }
 }
@@ -286,54 +343,17 @@ impl BootstrapContinuation {
         records: Vec<BootstrapContinuationRecord>,
         limits: BootstrapContinuationLimits,
     ) -> Result<Self, BootstrapContinuationError> {
-        if records.is_empty() {
-            return Err(BootstrapContinuationError::Empty);
-        }
-        if u32::try_from(records.len()).map_err(|_| BootstrapContinuationError::RecordLimit)?
-            > limits.maximum_records()
-        {
-            return Err(BootstrapContinuationError::RecordLimit);
-        }
-        if records.windows(2).any(|pair| {
-            (pair[0].kind.as_byte(), pair[0].key.as_slice())
-                >= (pair[1].kind.as_byte(), pair[1].key.as_slice())
-        }) {
-            return Err(BootstrapContinuationError::NonCanonicalOrder);
-        }
-
-        let mut encoded_bytes = Self::initial_encoded_bytes();
-        let mut accumulator = Hash384::ZERO;
+        let count =
+            u32::try_from(records.len()).map_err(|_| BootstrapContinuationError::RecordLimit)?;
+        let mut summary = stream::Accumulator::new(count, limits)?;
         for record in &records {
-            record.validate(limits)?;
-            encoded_bytes = encoded_bytes
-                .checked_add(record.encoded_bytes()?)
-                .ok_or(BootstrapContinuationError::ByteOverflow)?;
-            if encoded_bytes > limits.maximum_encoded_bytes() {
-                return Err(BootstrapContinuationError::ByteLimit);
-            }
-            let commitment = record.commitment()?;
-            accumulator = sha384_domain_hash(
-                BOOTSTRAP_CONTINUATION_ACCUMULATOR_DOMAIN,
-                &[accumulator.as_bytes(), commitment.as_bytes()],
-            );
+            summary.push(record)?;
         }
-        let record_count = u32::try_from(records.len())
-            .map_err(|_| BootstrapContinuationError::RecordLimit)?
-            .to_be_bytes();
-        let encoded_length = encoded_bytes.to_be_bytes();
-        let commitment = sha384_domain_hash(
-            BOOTSTRAP_CONTINUATION_DOMAIN,
-            &[
-                &BOOTSTRAP_CONTINUATION_FORMAT_V2.to_be_bytes(),
-                &record_count,
-                &encoded_length,
-                accumulator.as_bytes(),
-            ],
-        );
+        let summary = summary.finish()?;
         Ok(Self {
             records,
-            encoded_bytes,
-            commitment,
+            encoded_bytes: summary.encoded_bytes,
+            commitment: summary.commitment,
         })
     }
 
@@ -384,19 +404,40 @@ impl BootstrapContinuation {
         Ok(continuation)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut encoder = Encoder::default();
-        encoder.u16(BOOTSTRAP_CONTINUATION_FORMAT_V2);
-        encoder.u32(
-            u32::try_from(self.records.len())
-                .expect("validated bootstrap continuation record count"),
-        );
+    pub fn write_to<W: std::io::Write>(&self, writer: W) -> std::io::Result<()> {
+        self.write_until(writer, || false)
+    }
+    pub fn write_until<W: std::io::Write>(
+        &self,
+        mut writer: W,
+        stop: impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        let count = u32::try_from(self.records.len()).expect("validated continuation count");
+        writer.write_all(&self.format().to_be_bytes())?;
+        writer.write_all(&count.to_be_bytes())?;
         for record in &self.records {
-            encoder.u8(record.kind.as_byte());
-            encoder.length_prefixed(&record.key);
-            encoder.length_prefixed(&record.value);
+            if stop() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            record.write_to(&mut writer)?;
         }
-        encoder.finish()
+        Ok(())
+    }
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        self.records.iter().fold(self.encoded_bytes, |total, r| {
+            if r.is_stored() {
+                total - r.value_len() as u64
+            } else {
+                total
+            }
+        })
     }
 
     pub const fn format(&self) -> u16 {
@@ -419,3 +460,7 @@ impl BootstrapContinuation {
 #[cfg(test)]
 #[path = "tests/bootstrap_continuation.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/continuation_stream.rs"]
+mod stream_tests;

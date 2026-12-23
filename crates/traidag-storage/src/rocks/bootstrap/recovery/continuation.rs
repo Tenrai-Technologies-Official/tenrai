@@ -7,8 +7,10 @@ pub(super) fn require_continuation_certificates(
     metadata: &ValidatedSnapshotMetadata,
     committees: &[ActiveCommittee],
     continuation: &BootstrapContinuationModel,
+    rules: RuleSchedule,
 ) -> Result<(), BootstrapRecoveryError> {
-    for record in continuation.certified_cuts().values() {
+    for cut in continuation.certified_cuts().values() {
+        let record = cut.decode(rules)?;
         let candidate = record.candidate();
         let commitment = candidate.commitment();
         let height = commitment.height();
@@ -196,13 +198,20 @@ pub(in crate::rocks) fn require_snapshot_closure_from_source<R: SnapshotAnchorNo
 
     let settlement = SettlementStateRecord::from_bytes(metadata.settlement())?;
     let mut stake_states = Vec::new();
+    let mut cuts_by_height = BTreeMap::new();
+    for cut in continuation.certified_cuts().values() {
+        let height = cut.candidate().commitment().height();
+        if cuts_by_height.insert(height, cut).is_some() {
+            return Err(BootstrapRecoveryError::CertifiedCutMismatch { height });
+        }
+    }
     for read in stake_read_states(rules, state, settlement, nodes)? {
         let height = read.height();
         let source_root = match read {
             StakeReadState::Source { state_root, .. } => Some(state_root),
             StakeReadState::ExitCheckpoint { .. } => None,
         };
-        let candidate = continuation_cut_at(continuation, height, source_root)?.candidate();
+        let candidate = continuation_cut_at(&cuts_by_height, height, source_root)?.candidate();
         add_required_cut(
             &mut required_cuts,
             height,
@@ -393,21 +402,15 @@ fn require_private_anchors(
 
 /// The one continuation cut at `height`, holding `state_root` when one is named. A cut the
 /// trusted state does not name by its ID is bound by its height and its certificate.
-fn continuation_cut_at(
-    continuation: &BootstrapContinuationModel,
+fn continuation_cut_at<'a>(
+    cuts: &BTreeMap<u64, &'a ContinuationCut>,
     height: u64,
     state_root: Option<Hash384>,
-) -> Result<&RawCertifiedCutRecord, BootstrapRecoveryError> {
-    let mut at_height = continuation
-        .certified_cuts()
-        .values()
-        .filter(|record| record.candidate().commitment().height() == height);
-    let record = at_height
-        .next()
+) -> Result<&'a ContinuationCut, BootstrapRecoveryError> {
+    let record = *cuts
+        .get(&height)
         .ok_or(BootstrapRecoveryError::CertifiedCutMissing { height })?;
-    if at_height.next().is_some()
-        || state_root.is_some_and(|root| record.candidate().state().root() != root)
-    {
+    if state_root.is_some_and(|root| record.candidate().state().root() != root) {
         return Err(BootstrapRecoveryError::CertifiedCutMismatch { height });
     }
     Ok(record)

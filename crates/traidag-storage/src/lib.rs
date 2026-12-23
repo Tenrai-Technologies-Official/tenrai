@@ -54,9 +54,9 @@ pub use bootstrap_package::{
     BootstrapBundlePackageSinkVerificationError, BootstrapBundlePackageStaging,
     BootstrapBundlePackageStagingError, BootstrapBundlePackageStagingOpen,
     BootstrapBundlePackageVerificationError, BootstrapBundlePackageWriter,
-    BootstrapMetadataAdmissionError, BootstrapMetadataReservation,
-    LocalMaskedBootstrapBundlePackage, LocalMaskedBootstrapBundlePackageError,
-    LocalMaskedBootstrapBundlePackageSinkVerificationError,
+    BootstrapMetadataAdmissionError, BootstrapMetadataReservation, ContinuationBlob,
+    ContinuationDownload, LocalMaskedBootstrapBundlePackage,
+    LocalMaskedBootstrapBundlePackageError, LocalMaskedBootstrapBundlePackageSinkVerificationError,
     LocalMaskedBootstrapBundlePackageStaging, LocalMaskedBootstrapBundlePackageStagingError,
     LocalMaskedBootstrapBundlePackageStagingOpen,
 };

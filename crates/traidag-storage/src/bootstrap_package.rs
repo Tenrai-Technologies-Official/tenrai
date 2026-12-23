@@ -21,8 +21,11 @@ use tenrai_traidag::{
 };
 use thiserror::Error;
 
+mod blob;
 #[path = "bootstrap_package/layout.rs"]
 mod layout;
+pub(crate) mod spool;
+pub use blob::{ContinuationBlob, ContinuationDownload};
 #[path = "bootstrap_package/local_masked.rs"]
 mod local_masked;
 #[path = "bootstrap_package/metadata_admission.rs"]
@@ -96,7 +99,7 @@ pub struct BootstrapBundlePackage {
     manifest: Arc<StateSnapshotManifest>,
     manifest_bytes: Arc<Vec<u8>>,
     continuation: Arc<BootstrapContinuation>,
-    continuation_bytes: Arc<Vec<u8>>,
+    continuation_bytes: Arc<crate::ContinuationBlob>,
     total_bytes: u64,
     _metadata_reservation: Arc<BootstrapMetadataReservation>,
 }
@@ -214,7 +217,7 @@ pub(super) struct PackageMetadata {
     pub(super) manifest: StateSnapshotManifest,
     pub(super) manifest_bytes: Vec<u8>,
     pub(super) continuation: BootstrapContinuation,
-    pub(super) continuation_bytes: Vec<u8>,
+    pub(super) continuation_bytes: crate::ContinuationBlob,
     pub(super) admission: BootstrapMetadataReservation,
 }
 
@@ -291,11 +294,12 @@ impl BootstrapBundlePackage {
             u64::try_from(MAX_STATE_SNAPSHOT_MANIFEST_BYTES).expect("manifest byte limit fits u64"),
             &mut budget,
         )?;
-        let continuation_bytes = read_file(
+        let continuation_bytes = crate::ContinuationBlob::open(
             &root,
             &root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
             limits.continuation().maximum_encoded_bytes(),
             &mut budget,
+            None,
         )?;
         let metadata = parse_metadata(
             genesis,
@@ -381,11 +385,12 @@ impl BootstrapBundlePackage {
             u64::try_from(MAX_STATE_SNAPSHOT_MANIFEST_BYTES).expect("manifest byte limit fits u64"),
             &mut budget,
         )?;
-        let continuation_bytes = read_file(
+        let continuation_bytes = crate::ContinuationBlob::open(
             &root,
             &root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
             limits.continuation().maximum_encoded_bytes(),
             &mut budget,
+            None,
         )?;
         let metadata = parse_metadata(
             genesis,
@@ -487,11 +492,7 @@ impl BootstrapBundlePackage {
             &root.join(BOOTSTRAP_PACKAGE_MANIFEST_FILE),
             &artifacts.manifest.encode(),
         )?;
-        write_new_file(
-            &root,
-            &root.join(BOOTSTRAP_PACKAGE_CONTINUATION_FILE),
-            &artifacts.continuation.encode(),
-        )?;
+        layout::write_continuation(&root, artifacts.continuation, None)?;
         for segment in artifacts.segments {
             let descriptor = artifacts
                 .manifest
@@ -529,7 +530,7 @@ impl BootstrapBundlePackage {
         &self.continuation
     }
 
-    pub fn continuation_bytes(&self) -> &[u8] {
+    pub fn continuation_bytes(&self) -> &crate::ContinuationBlob {
         &self.continuation_bytes
     }
 

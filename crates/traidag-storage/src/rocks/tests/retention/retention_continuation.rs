@@ -202,7 +202,7 @@ fn a_stored_continuation_is_masked_and_a_damaged_copy_is_refused() {
             .stored_retention_continuation(hash(60), limits())
             .unwrap()
             .unwrap();
-        assert_eq!(read.records()[1].value(), MARKER);
+        assert_eq!(read.records()[1].value().unwrap(), MARKER);
 
         assert!(store.damage_retention_continuation().unwrap());
         assert!(matches!(

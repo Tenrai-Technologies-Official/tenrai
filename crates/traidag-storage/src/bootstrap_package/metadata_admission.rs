@@ -224,7 +224,12 @@ pub(super) fn reserve_files(
         manifest,
         tenrai_traidag::MAX_STATE_SNAPSHOT_MANIFEST_BYTES as u64,
     )?;
-    let continuation = length(continuation, maximum_continuation)?;
+    let maximum = if frame_overhead > 0 {
+        super::blob::masked_size(maximum_continuation)? - frame_overhead
+    } else {
+        maximum_continuation
+    };
+    let continuation = crate::ContinuationBlob::memory_budget(length(continuation, maximum)?);
     let bytes = raw_bytes(manifest, continuation)?;
     let bytes = if frame_overhead == 0 {
         bytes
@@ -273,9 +278,12 @@ pub(super) fn reserve_encoding(
             bytes.checked_add(tenrai_traidag::STATE_SNAPSHOT_MANIFEST_HEADER_BYTES as u64)
         })
         .ok_or(BootstrapMetadataAdmissionError::Overflow)?;
-    let bytes = raw_bytes(manifest_bytes, continuation.encoded_bytes())?
-        .checked_mul(3)
-        .ok_or(BootstrapMetadataAdmissionError::Overflow)?;
+    let bytes = raw_bytes(
+        manifest_bytes,
+        crate::ContinuationBlob::memory_budget(continuation.encoded_bytes()),
+    )?
+    .checked_mul(3)
+    .ok_or(BootstrapMetadataAdmissionError::Overflow)?;
     BootstrapMetadataReservation::try_reserve(bytes)
 }
 #[cfg(test)]

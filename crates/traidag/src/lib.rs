@@ -55,7 +55,8 @@ pub use bootstrap_continuation::{
     BOOTSTRAP_CONTINUATION_ACCUMULATOR_DOMAIN, BOOTSTRAP_CONTINUATION_DOMAIN,
     BOOTSTRAP_CONTINUATION_FORMAT_V2, BOOTSTRAP_CONTINUATION_RECORD_DOMAIN, BootstrapContinuation,
     BootstrapContinuationError, BootstrapContinuationLimits, BootstrapContinuationLimitsError,
-    BootstrapContinuationRecord, BootstrapContinuationRecordKind,
+    BootstrapContinuationRecord, BootstrapContinuationRecordKind, ContinuationReader,
+    ContinuationStreamError, ContinuationSummary,
 };
 pub use client_rules::{ClientLedgerManifest, ClientRulesError, validate_client_ledger_rules};
 pub use collection::{

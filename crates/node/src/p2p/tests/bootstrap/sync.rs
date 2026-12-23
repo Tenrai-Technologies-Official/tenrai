@@ -420,7 +420,10 @@ fn served_package(
     artifacts.insert(ArtifactKey::Manifest, package.manifest_bytes().to_vec());
     artifacts.insert(
         ArtifactKey::Continuation,
-        package.continuation_bytes().to_vec(),
+        package
+            .continuation_bytes()
+            .range(0, package.continuation_bytes().len())
+            .unwrap(),
     );
     for descriptor in package.manifest().segments() {
         artifacts.insert(

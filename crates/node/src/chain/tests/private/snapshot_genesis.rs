@@ -61,7 +61,7 @@ fn snapshots_with_private_genesis_rules_preserve_the_first_private_anchor() {
             with_records(continuation, |records| {
                 records.retain(|record| {
                     record.kind() != Kind::PrivateAnchor
-                        || tenrai_traidag::CutCandidate::from_bytes(record.value())
+                        || tenrai_traidag::CutCandidate::from_bytes(&record.value().unwrap())
                             .unwrap()
                             .commitment()
                             .height()

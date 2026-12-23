@@ -1,4 +1,23 @@
+use super::super::bootstrap_wire::continuation_hash;
 use super::*;
+use sha2::Digest;
+use tenrai_traidag_storage::{ContinuationBlob, ContinuationDownload};
+
+struct ContinuationSink {
+    data: ContinuationDownload,
+    hash: sha2::Sha384,
+}
+impl std::io::Write for ContinuationSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.data.append(bytes)?;
+        self.hash.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 use std::time::Instant;
 use tenrai_traidag_storage::{JobProgress, PROGRESS_EVERY};
 
@@ -171,9 +190,28 @@ impl PeerBootstrapController {
         let mut providers = ArtifactProviders::from_offer(candidate);
         self.probe_busy_providers(transport, candidate, &mut providers)
             .await?;
+        let length = candidate.offer.continuation().encoded_bytes();
+        if length > self.core_limit(BootstrapArtifact::Continuation)? {
+            return Err(PeerBootstrapError::ArtifactLimit {
+                artifact: BootstrapArtifact::Continuation,
+            });
+        }
+        if length > ContinuationBlob::MEMORY_LIMIT {
+            admission.admit_continuation(ContinuationDownload::staging_bytes(length)?)?;
+        }
         let metadata = self
-            .download_metadata(transport, candidate, &mut providers)
+            .download_metadata(
+                transport,
+                candidate,
+                &mut providers,
+                staging_root
+                    .parent()
+                    .ok_or(BootstrapBundlePackageError::PathEscape)?,
+            )
             .await?;
+        if length > ContinuationBlob::MEMORY_LIMIT {
+            admission.admit_continuation(ContinuationDownload::staged_bytes(length)?)?;
+        }
         let stage = LocalMaskedBootstrapBundlePackageStaging::resume_or_begin_verified(
             staging_root,
             mask_key,
@@ -323,12 +361,15 @@ impl PeerBootstrapController {
         transport: &T,
         candidate: &OfferedPackage,
         providers: &mut ArtifactProviders,
+        scratch: &Path,
     ) -> Result<BootstrapBundlePackageMetadata, PeerBootstrapError> {
         let total = candidate
             .offer
             .manifest()
             .encoded_bytes()
-            .checked_add(candidate.offer.continuation().encoded_bytes())
+            .checked_add(ContinuationBlob::memory_budget(
+                candidate.offer.continuation().encoded_bytes(),
+            ))
             .ok_or(BootstrapBundlePackageError::ByteOverflow)?;
         let admission = tenrai_traidag_storage::BootstrapMetadataReservation::try_reserve(total)
             .map_err(BootstrapBundlePackageError::from)?;
@@ -342,13 +383,36 @@ impl PeerBootstrapController {
             )
             .await?;
         self.require_advertised_manifest(&manifest)?;
+        let descriptor = candidate.offer.continuation();
+        let artifact = BootstrapArtifact::Continuation;
         let continuation = self
-            .download_core(
+            .download_verified_artifact(
                 transport,
                 candidate,
                 providers,
-                BootstrapArtifact::Continuation,
-                candidate.offer.continuation(),
+                WantedArtifact {
+                    artifact,
+                    descriptor,
+                    local_limit: self.core_limit(artifact)?,
+                },
+                |expected| {
+                    Ok(ContinuationSink {
+                        data: ContinuationDownload::new(scratch, expected)?,
+                        hash: continuation_hash(expected as u64),
+                    })
+                },
+                |sink| {
+                    if tenrai_primitives::Hash384(sink.hash.finalize().into())
+                        != descriptor.commitment()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        sink.data
+                            .finish()
+                            .map_err(BootstrapBundlePackageError::Io)?,
+                    ))
+                },
             )
             .await?;
         BootstrapBundlePackageMetadata::admitted(manifest, continuation, admission)
@@ -383,6 +447,7 @@ impl PeerBootstrapController {
                 descriptor,
                 local_limit: self.core_limit(artifact)?,
             },
+            |n| Ok(Vec::with_capacity(n)),
             |bytes| {
                 if bootstrap_artifact_commitment(artifact, &bytes)? == descriptor.commitment() {
                     Ok(Some(bytes))
@@ -432,6 +497,7 @@ impl PeerBootstrapController {
                     descriptor: wire_descriptor,
                     local_limit: self.segment_limit(),
                 },
+                |n| Ok(Vec::with_capacity(n)),
                 |bytes| {
                     let Ok(segment) =
                         SnapshotSegment::new(descriptor.namespace(), descriptor.index(), bytes)
@@ -453,17 +519,18 @@ impl PeerBootstrapController {
         Ok(())
     }
 
-    async fn download_verified_artifact<T, F>(
+    async fn download_verified_artifact<T, F, B: std::io::Write, R>(
         &self,
         transport: &T,
         candidate: &OfferedPackage,
         providers: &mut ArtifactProviders,
         wanted: WantedArtifact,
+        start: impl Fn(usize) -> std::io::Result<B>,
         mut verify: F,
-    ) -> Result<Vec<u8>, PeerBootstrapError>
+    ) -> Result<R, PeerBootstrapError>
     where
         T: BootstrapTransport,
-        F: FnMut(Vec<u8>) -> Result<Option<Vec<u8>>, PeerBootstrapError>,
+        F: FnMut(B) -> Result<Option<R>, PeerBootstrapError>,
     {
         let WantedArtifact {
             artifact,
@@ -478,13 +545,14 @@ impl PeerBootstrapController {
         let mut attempts = 0;
         loop {
             while attempts < MAX_ARTIFACT_PROVIDER_ATTEMPTS {
-                let bytes = match self
+                let mut bytes = start(expected).map_err(BootstrapBundlePackageError::Io)?;
+                match self
                     .download_artifact_from_provider(
-                        transport, candidate, providers, artifact, descriptor, expected,
+                        transport, candidate, providers, artifact, descriptor, &mut bytes,
                     )
                     .await
                 {
-                    Ok(bytes) => bytes,
+                    Ok(()) => (),
                     Err(error @ PeerBootstrapError::ArtifactUnavailable { .. }) => {
                         if self
                             .retry_busy_providers(transport, candidate, providers)
@@ -529,8 +597,8 @@ impl PeerBootstrapController {
         providers: &ArtifactProviders,
         artifact: BootstrapArtifact,
         descriptor: BootstrapArtifactDescriptor,
-        expected: usize,
-    ) -> Result<Vec<u8>, PeerBootstrapError> {
+        sink: &mut impl std::io::Write,
+    ) -> Result<(), PeerBootstrapError> {
         let lanes = if providers.parallel {
             providers.ready.len().max(1)
         } else {
@@ -560,14 +628,19 @@ impl PeerBootstrapController {
             }
         })
         .buffered(lanes);
-        let mut bytes = Vec::with_capacity(expected);
+        let mut left = descriptor.encoded_bytes();
         while let Some(chunk) = chunks.next().await {
-            bytes.extend_from_slice(&chunk?);
+            let bytes = chunk?;
+            left = left
+                .checked_sub(bytes.len() as u64)
+                .ok_or(PeerBootstrapError::ArtifactCommitment { artifact })?;
+            sink.write_all(&bytes)
+                .map_err(BootstrapBundlePackageError::Io)?;
         }
-        if bytes.len() != expected {
+        if left != 0 {
             return Err(PeerBootstrapError::ArtifactCommitment { artifact });
         }
-        Ok(bytes)
+        Ok(())
     }
 
     async fn probe_busy_providers<T: BootstrapTransport>(

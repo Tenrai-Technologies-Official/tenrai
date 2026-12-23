@@ -147,6 +147,10 @@ impl RecoverySegmentBudget {
 }
 
 impl BootstrapSegmentAdmission for RecoverySegmentBudget {
+    fn admit_continuation(&mut self, bytes: u64) -> Result<(), BootstrapSegmentAdmissionError> {
+        self.reserve_write_bytes(bytes)
+    }
+
     fn admit_segment(
         &mut self,
         descriptor: SegmentDescriptor,

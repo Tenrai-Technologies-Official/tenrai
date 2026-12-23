@@ -214,26 +214,36 @@ fn typed_continuation_keeps_the_parent_precommits_of_a_cut() {
         hash(39),
         receipt.clone(),
     );
-    let continuation = BootstrapContinuation::new(
-        vec![BootstrapContinuationRecord::new(
-            BootstrapContinuationRecordKind::CertifiedCut,
-            record.cut_id().as_bytes().to_vec(),
-            record.encode(),
-        )],
-        BootstrapContinuationLimits::new(1, 48, 64 * 1024, 128 * 1024).unwrap(),
-    )
-    .unwrap();
-
-    let model = BootstrapContinuationModel::parse(
-        &continuation,
-        profile.into(),
-        SnapshotStateNodeLimits::new(1, 1).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        model.certified_cuts()[&record.cut_id()].parent_precommit_receipt(),
-        &receipt
+    let scratch = std::sync::Arc::new(
+        crate::bootstrap_package::spool::Scratch::new(&std::env::temp_dir()).unwrap(),
     );
+    let offset = scratch.append(&record.encode()).unwrap();
+    let cut = BootstrapContinuationRecord::new(
+        BootstrapContinuationRecordKind::CertifiedCut,
+        record.cut_id().as_bytes().to_vec(),
+        record.encode(),
+    );
+    for entry in [cut.clone(), cut.store_cut(scratch, offset).unwrap()] {
+        let continuation = BootstrapContinuation::new(
+            vec![entry],
+            BootstrapContinuationLimits::new(1, 48, 64 * 1024, 128 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        let model = BootstrapContinuationModel::parse(
+            &continuation,
+            profile.into(),
+            SnapshotStateNodeLimits::new(1, 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            model.certified_cuts()[&record.cut_id()]
+                .decode(profile.into())
+                .unwrap()
+                .parent_precommit_receipt(),
+            &receipt
+        );
+    }
 }
 
 #[test]

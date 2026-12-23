@@ -16,7 +16,7 @@ struct Entry {
     manifest: Weak<StateSnapshotManifest>,
     manifest_bytes: Weak<Vec<u8>>,
     continuation: Weak<BootstrapContinuation>,
-    continuation_bytes: Weak<Vec<u8>>,
+    continuation_bytes: Weak<crate::ContinuationBlob>,
     admission: Weak<BootstrapMetadataReservation>,
     touched: Instant,
 }

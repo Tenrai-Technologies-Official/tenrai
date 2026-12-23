@@ -147,7 +147,10 @@ fn put_recovery_value(
 
 fn canonical_cuts(
     continuation: &BootstrapContinuationModel,
-) -> Result<BTreeMap<u64, &crate::RawCertifiedCutRecord>, BootstrapInstallError> {
+) -> Result<
+    BTreeMap<u64, &super::super::bootstrap_continuation_model::ContinuationCut>,
+    BootstrapInstallError,
+> {
     let mut cuts = BTreeMap::new();
     for record in continuation.certified_cuts().values() {
         let height = record.candidate().commitment().height();
@@ -187,7 +190,10 @@ pub(super) fn append_recovery_static<W: RecoveryWrite>(
     for (height, record) in canonical_cuts(continuation)? {
         let candidate = record.candidate();
         let finalized = FinalizedHead::from_candidate(candidate);
-        let record_bytes = record.encode();
+        let record_bytes = record
+            .decode(rules)
+            .map_err(std::io::Error::other)?
+            .encode();
         let finalized_bytes = finalized.encode();
         let state_bytes = candidate.state().encode();
         writer.put(schema::CF_CUT, candidate.id().as_bytes(), &record_bytes)?;

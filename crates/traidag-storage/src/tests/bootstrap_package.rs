@@ -46,8 +46,11 @@ struct Fixture {
 
 impl Fixture {
     fn metadata(&self) -> BootstrapBundlePackageMetadata {
-        BootstrapBundlePackageMetadata::new(self.manifest.encode(), self.continuation.encode())
-            .unwrap()
+        BootstrapBundlePackageMetadata::new(
+            self.manifest.encode(),
+            self.continuation.encode().unwrap(),
+        )
+        .unwrap()
     }
 
     fn artifacts(&self) -> BootstrapBundlePackageArtifacts<'_> {
@@ -305,8 +308,12 @@ fn a_partial_cache_upgrade_keeps_its_physical_reservation_after_the_last_package
         "the controlled partial upgrade must execute"
     );
     assert_eq!(
-        resumed.continuation_bytes(),
-        fixture.continuation.encode().as_slice()
+        resumed
+            .continuation_bytes()
+            .range(0, resumed.continuation_bytes().len())
+            .unwrap()
+            .as_slice(),
+        fixture.continuation.encode().unwrap().as_slice()
     );
     drop(resumed);
     remove_package(&path);
