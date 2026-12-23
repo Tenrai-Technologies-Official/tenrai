@@ -340,6 +340,7 @@ fn vardiff(cli: &Cli) -> Result<VardiffSettings> {
         bail!("--share-interval must be between 1 and 3600 seconds");
     }
     Ok(VardiffSettings {
+        public: cli.public,
         start: cli.start_difficulty.clone(),
         min: cli.min_difficulty.clone(),
         max: cli.max_difficulty.clone(),

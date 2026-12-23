@@ -20,45 +20,6 @@ pub(super) fn snapshot_bridge_response(
         .map_err(|error| ResponseError::Unavailable(error.to_string()))
 }
 
-pub(super) fn submit_live_cut(
-    node: &NodeHost,
-    cut: CutAnnouncement,
-    mode: CutApplyMode,
-    ticket: Option<CutPlanTicket>,
-) -> Result<LiveCutOutcome, HostError> {
-    if mode == CutApplyMode::Relay {
-        let head = node.head()?;
-        let candidate = &cut.candidate;
-        let position = announcement_position(
-            head.height(),
-            head.cut_id(),
-            candidate.commitment().height(),
-            candidate.commitment().previous_cut_id(),
-        );
-        if position == Position::Ahead {
-            let ahead = node.check_ahead_cut(&cut).unwrap_or(AheadCut::Unchecked);
-            return Ok(LiveCutOutcome::Ahead(ahead));
-        }
-        if position == Position::Stale
-            && candidate.commitment().height() == head.height()
-            && candidate.id() == head.cut_id()
-        {
-            return Ok(LiveCutOutcome::Applied(Acceptance::Known));
-        }
-    }
-    match ticket {
-        Some(ticket) if mode.is_sync() => node
-            .submit_owned_sync_cut(cut, ticket.owner)
-            .map(LiveCutOutcome::Applied),
-        Some(_) => Err(HostError::Engine(
-            crate::chain::engine::CutEngineError::Follow(
-                crate::chain::follow::FollowError::StagingContext,
-            ),
-        )),
-        None => node.submit_cut(cut).map(LiveCutOutcome::Applied),
-    }
-}
-
 pub(super) fn submit_live_transactions(
     node: &NodeHost,
     requested: Vec<Hash384>,

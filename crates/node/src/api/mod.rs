@@ -355,16 +355,19 @@ fn build_state(
     let feed = Feed::new(network.address_network());
     let chain = node.chain_store().map_err(std::io::Error::other)?;
     let templates = node.template_book().map_err(std::io::Error::other)?;
+    let request_limiter = request_limit::RequestRateLimiter::new(
+        limits.per_ip_requests_per_second,
+        limits.per_ip_request_burst,
+        limits.per_ip_bucket_entries,
+    );
     let state = ApiState {
         chain,
         node,
         identity: Arc::new(identity_body(&signer, network, chain_id)?),
         admission: RpcAdmission::new(limits).map_err(std::io::Error::other)?,
-        request_limiter: request_limit::RequestRateLimiter::new(
-            limits.per_ip_requests_per_second,
-            limits.per_ip_request_burst,
-            limits.per_ip_bucket_entries,
-        ),
+        private_limiter: request_limiter
+            .private_submissions(limits.per_ip_private_submissions_per_second),
+        request_limiter,
         stream_limiter: request_limit::StreamLimiter::new(limits.per_ip_stream_slots),
         feed: Arc::clone(&feed),
         uptime: Arc::default(),
@@ -406,6 +409,10 @@ fn router(
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.request_limiter.clone(),
+            request_limit::enforce,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.private_limiter.clone(),
             request_limit::enforce,
         ))
         .with_state(state.clone());

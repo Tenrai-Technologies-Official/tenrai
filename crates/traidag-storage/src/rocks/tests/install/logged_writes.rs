@@ -49,9 +49,16 @@ fn a_synced_write_covers_what_was_logged_before() {
     let store = TraiDagStore::open(&path, identity()).unwrap();
     store.reserve_vote_body(7, body(1)).unwrap();
 
+    let before = store.db.latest_sequence_number();
     store.write_sync(WriteBatch::default()).unwrap();
 
     assert!(!store.has_logged_records());
+    assert!(
+        store
+            .durable_through
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= before
+    );
     drop(store);
     remove_test_directory(path);
 }

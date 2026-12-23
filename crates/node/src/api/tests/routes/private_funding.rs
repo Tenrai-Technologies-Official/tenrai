@@ -62,7 +62,7 @@ async fn exercise(with_enter: bool) {
             .rules()
             .at(profile.head().height() + 1)
             .execution_rules();
-        Tsp2EnterFrame::from_canonical_bytes(
+        Tsp2EnterFrame::from_profile_bytes(
             bytes,
             engine
                 .chain()
@@ -70,8 +70,7 @@ async fn exercise(with_enter: bool) {
                 .at(profile.head().height())
                 .tsp2_parameters()
                 .private_profile()
-                .unwrap()
-                .max_proof_bytes(),
+                .unwrap(),
             execution.ledger().transaction_limits(),
         )
         .unwrap()

@@ -1,7 +1,7 @@
 //! A provider writes a snapshot package at each epoch end it installs and serves it once a
 //! stored bridge reaches its head; the responder is rebuilt after every new package or bridge.
 
-use super::super::work::{Work, start_work};
+use super::super::work::{ExportFailure, Work, start_work};
 use super::{RunnerState, WorkQueues};
 use crate::chain::snapshot_bridges::is_bridge_target;
 use crate::p2p::bootstrap_server::{BootstrapPackageResponder, PackageCheck};
@@ -20,7 +20,7 @@ pub(in crate::p2p::swarm) struct PackageLane {
     refreshing: bool,
     refresh_due: bool,
     retry_after: Option<Instant>,
-    export_retry_after: Option<Instant>,
+    export_retry_after: Option<(u64, Instant)>,
     checking: bool,
     /// Pending package checks.
     waiting: Vec<PathBuf>,
@@ -38,6 +38,11 @@ pub(in crate::p2p::swarm) struct PackageLane {
 }
 
 impl PackageLane {
+    fn export_deferred(&self, height: u64, now: Instant) -> bool {
+        self.export_retry_after
+            .is_some_and(|(failed, after)| failed == height && now < after)
+    }
+
     /// `root` is the configured package directory; without one the node writes nothing.
     pub(in crate::p2p::swarm) fn new(root: Option<PathBuf>) -> Self {
         // Verify the existing packages on the first tick.
@@ -144,9 +149,7 @@ fn export_passed(node: &NodeHost, state: &mut RunnerState, work: &WorkQueues) {
     };
     if lane.exporting
         || lane.checking
-        || lane
-            .export_retry_after
-            .is_some_and(|after| Instant::now() < after)
+        || lane.export_deferred(end.height(), Instant::now())
         || state.advertises_catching_up_at(node, lane.head_height)
         || node.export_short_of_room()
     {
@@ -322,28 +325,42 @@ pub(in crate::p2p::swarm) fn checked(
 pub(in crate::p2p::swarm) fn exported(
     state: &mut RunnerState,
     height: u64,
-    result: Result<Option<PathBuf>, String>,
+    result: Result<Option<PathBuf>, ExportFailure>,
 ) {
-    let lane = &mut state.packages;
-    finish_export(lane, height, result.is_ok());
+    let retry = result.as_ref().err().map(ExportFailure::retry_delay);
+    finish_export(&mut state.packages, height, retry);
     match result {
         Ok(Some(path)) => info!(height, path = %path.display(), "snapshot package written"),
         Ok(None) => {}
-        Err(error) => warn!(height, %error, "snapshot package not written"),
+        Err(ExportFailure::ContinuationRejected(error)) => tracing::error!(
+            height,
+            %error,
+            "snapshot continuation rejected, retry in one hour or at the next epoch end"
+        ),
+        Err(ExportFailure::Retry(error)) => warn!(height, %error, "snapshot package not written"),
     }
 }
 
-fn finish_export(lane: &mut PackageLane, height: u64, succeeded: bool) {
+impl ExportFailure {
+    fn retry_delay(&self) -> Duration {
+        match self {
+            Self::ContinuationRejected(_) => Duration::from_secs(3600),
+            Self::Retry(_) => Duration::from_secs(30),
+        }
+    }
+}
+
+fn finish_export(lane: &mut PackageLane, height: u64, retry: Option<Duration>) {
     lane.exporting = false;
-    if succeeded {
+    if let Some(delay) = retry {
+        lane.export_retry_after = Some((height, Instant::now() + delay));
+    } else {
         // A retry can find the directory already published before its binding was recorded.
         lane.refresh_due = true;
         if lane.passed.is_some_and(|head| head.height() == height) {
             lane.passed = None;
         }
         lane.export_retry_after = None;
-    } else {
-        lane.export_retry_after = Some(Instant::now() + Duration::from_secs(30));
     }
 }
 
@@ -623,6 +640,47 @@ mod tests {
     }
 
     #[test]
+    fn continuation_limit_only_defers_the_same_epoch_end() {
+        use crate::chain::snapshot_packages::SnapshotPackageExportError;
+        use tenrai_traidag::BootstrapContinuationError;
+        use tenrai_traidag_storage::{BootstrapContinuationExportError, SnapshotPackageWriteError};
+        let failure = |reason| {
+            ExportFailure::from(SnapshotPackageExportError::Package(
+                SnapshotPackageWriteError::Continuation(
+                    BootstrapContinuationExportError::Continuation(reason),
+                ),
+            ))
+        };
+        for reason in [
+            BootstrapContinuationError::ByteLimit,
+            BootstrapContinuationError::RecordLimit,
+            BootstrapContinuationError::KeyLimit,
+            BootstrapContinuationError::ValueLimit,
+        ] {
+            let text = reason.to_string();
+            let error = failure(reason);
+            assert_eq!(error.retry_delay(), Duration::from_secs(3600));
+            assert!(
+                matches!(error, ExportFailure::ContinuationRejected(message) if message == text)
+            );
+        }
+        let mut lane = PackageLane::new(Some(PathBuf::from("packages")));
+        let now = Instant::now();
+        finish_export(
+            &mut lane,
+            7,
+            Some(failure(BootstrapContinuationError::ByteLimit).retry_delay()),
+        );
+        assert!(lane.export_deferred(7, now + Duration::from_secs(60)));
+        assert!(!lane.export_deferred(8, now));
+        assert!(!lane.export_deferred(7, now + Duration::from_secs(3601)));
+        assert_eq!(
+            ExportFailure::from(SnapshotPackageExportError::ShortOfRoom).retry_delay(),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
     fn a_failed_export_remains_due_after_local_memory_pressure_clears() {
         let (_, genesis) = crate::chain::engine::tests::manifest().build().unwrap();
         let head = genesis.descriptor().finalized_head();
@@ -630,12 +688,14 @@ mod tests {
         lane.refresh_due = false;
         lane.passed = Some(head);
         lane.exporting = true;
-        finish_export(&mut lane, head.height(), false);
+        finish_export(&mut lane, head.height(), Some(Duration::from_secs(30)));
         assert_eq!(lane.passed, Some(head));
         assert!(!lane.exporting);
-        assert!(lane.export_retry_after.unwrap() > Instant::now());
+        let (height, until) = lane.export_retry_after.unwrap();
+        assert_eq!(height, head.height());
+        assert!(until > Instant::now());
         assert!(!lane.refresh_due);
-        finish_export(&mut lane, head.height(), true);
+        finish_export(&mut lane, head.height(), None);
         assert!(lane.refresh_due);
         assert_eq!(lane.passed, None);
         assert!(lane.export_retry_after.is_none());

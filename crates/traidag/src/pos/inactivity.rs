@@ -32,7 +32,7 @@ impl ValidatorInactivityTransition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatorInactivityUpdate {
     summary_epoch: u64,
-    newly_jailed: u8,
+    newly_jailed: u16,
     state_update: PosStateUpdate,
 }
 
@@ -41,7 +41,7 @@ impl ValidatorInactivityUpdate {
         self.summary_epoch
     }
 
-    pub const fn newly_jailed(&self) -> u8 {
+    pub const fn newly_jailed(&self) -> u16 {
         self.newly_jailed
     }
 
@@ -92,7 +92,7 @@ where
     }
 
     let mut replacements = Vec::with_capacity(summary.member_ids().len());
-    let mut newly_jailed = 0_u8;
+    let mut newly_jailed = 0_u16;
 
     for (index, validator_id) in summary.member_ids().iter().copied().enumerate() {
         let member_index =

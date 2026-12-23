@@ -94,3 +94,34 @@ async fn middleware_returns_a_bounded_rate_error() {
         );
     }
 }
+
+#[test]
+fn private_submissions_have_a_separate_bounded_burst() {
+    let shared = RequestRateLimiter::new(50, 100, 8);
+    let writes = shared.private_submissions(4);
+    let client = "192.0.2.1".parse().unwrap();
+    let now = Instant::now();
+    for _ in 0..8 {
+        assert!(writes.allow_at(client, now));
+    }
+    assert!(!writes.allow_at(client, now));
+    assert!(shared.allow_at(client, now));
+    assert!(writes.allow_at(client, now + Duration::from_millis(250)));
+}
+
+#[test]
+fn a_gateway_can_raise_the_private_rate_within_the_http_limit() {
+    let shared = RequestRateLimiter::new(50, 100, 8);
+    let writes = shared.private_submissions(16);
+    let client = "192.0.2.1".parse().unwrap();
+    let now = Instant::now();
+    for _ in 0..32 {
+        assert!(writes.allow_at(client, now));
+    }
+    assert!(!writes.allow_at(client, now));
+    let capped = shared.private_submissions(80);
+    for _ in 0..100 {
+        assert!(capped.allow_at(client, now));
+    }
+    assert!(!capped.allow_at(client, now));
+}

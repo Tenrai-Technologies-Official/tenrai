@@ -74,6 +74,6 @@ fn the_widest_consensus_proof_stays_inside_one_gossip_frame() {
         .map(|config| config.max_proof_bytes())
         .max()
         .unwrap();
-    assert_eq!(widest, VALIDATOR_REGISTRY_MAP.max_proof_bytes());
+    assert_eq!(widest, ATTENDANCE_STATE_MAP.max_proof_bytes());
     assert!(widest < 64 * 1024);
 }

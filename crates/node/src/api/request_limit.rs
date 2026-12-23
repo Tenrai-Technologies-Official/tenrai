@@ -76,6 +76,14 @@ impl RequestRateLimiter {
         }
     }
 
+    pub(crate) fn private_submissions(&self, rate: u32) -> Self {
+        Self::new(
+            self.requests_per_second.min(rate),
+            self.burst.min(rate.saturating_mul(2)),
+            self.maximum_clients,
+        )
+    }
+
     fn allow(&self, address: IpAddr) -> bool {
         self.allow_at(address, Instant::now())
     }

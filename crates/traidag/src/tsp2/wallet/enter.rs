@@ -67,8 +67,8 @@ impl Tsp2PreparedEnter {
         self.statement.prefix().fee_atoms
     }
 
-    /// The `PrivateEnter` transaction the owners of the inputs sign: the inputs in plan order, no
-    /// outputs, the statement's validity window, and the statement digest as its operation.
+    /// The `PrivateEnter` transaction the owners sign has inputs in canonical order,
+    /// no outputs, the statement's validity window and its digest as the operation.
     /// `rules_hash` is the ledger hash transparent transactions of this protocol sign.
     pub fn transaction_body(
         &self,
@@ -192,8 +192,7 @@ impl Tsp2WalletAnchor {
             intent_nonce,
             anchor: Tsp2PublicTransferAnchor::from_admission_context(admission),
         };
-        let plan_order: Vec<OutPoint> = plan.inputs.iter().map(|(outpoint, _)| *outpoint).collect();
-        let inputs_digest = tsp2_enter_inputs_digest(&plan_order);
+        let inputs_digest = tsp2_enter_inputs_digest(&sorted);
         let statement_with = |outputs| {
             Tsp2EnterStatement::new(prefix, entered, inputs_digest, outputs).map_err(build_error)
         };
@@ -283,7 +282,7 @@ impl Tsp2WalletAnchor {
         );
         Ok(Tsp2PreparedEnter {
             statement,
-            inputs: plan_order,
+            inputs: sorted,
             capsules: sealed.into_iter().map(|note| note.capsule).collect(),
             schedule,
             prover_input,

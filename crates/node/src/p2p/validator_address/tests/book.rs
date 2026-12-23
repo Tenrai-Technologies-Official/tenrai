@@ -53,6 +53,25 @@ fn issued(
 }
 
 #[test]
+fn a_large_address_book_still_sends_a_legacy_digest() {
+    use crate::p2p::validator_address::AddressRequest;
+    let book = AddressBook::new(CHAIN);
+    let member = signer(1);
+    for id in 0..=u8::MAX {
+        let record = record(&member, id, 1, 1005);
+        book.lock()
+            .records
+            .insert(record.validator_id(), Arc::new(record));
+    }
+    let digest = book.digest();
+    assert_eq!(digest.len(), 128);
+    assert_eq!(book.newer_than(&digest).len(), 128);
+    let request = AddressRequest::Digest(digest);
+    let encoded = request.encode().unwrap();
+    assert_eq!(AddressRequest::decode(&encoded).unwrap(), request);
+}
+
+#[test]
 fn only_the_newest_record_of_a_member_counts() {
     let (first, second) = (signer(11), signer(12));
     let book = AddressBook::new(CHAIN);

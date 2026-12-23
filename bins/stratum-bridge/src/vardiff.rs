@@ -7,6 +7,7 @@ use tenrai_primitives::params::mining::{
 
 #[derive(Clone, Debug)]
 pub struct VardiffSettings {
+    pub public: bool,
     pub start: ShareDifficulty,
     pub min: ShareDifficulty,
     pub max: Option<ShareDifficulty>,
@@ -28,6 +29,10 @@ pub(crate) struct Vardiff {
 }
 
 impl VardiffSettings {
+    pub(crate) fn limit_share_checks(&self, share: [u8; 32], block: [u8; 32]) -> bool {
+        self.public && share > block
+    }
+
     pub(crate) fn clamp(&self, difficulty: &ShareDifficulty) -> ShareDifficulty {
         let ceiling = self.max.clone().unwrap_or_else(ShareDifficulty::maximum);
         difficulty.clamp(&self.min, &ceiling)
@@ -65,7 +70,12 @@ impl Vardiff {
     /// Apply a fixed request within the session's limits.
     pub(crate) fn fix(&mut self, difficulty: &ShareDifficulty) {
         self.fixed = true;
-        self.wanted = self.settings.clamp(difficulty);
+        let requested = self.settings.clamp(difficulty);
+        self.wanted = if self.settings.public {
+            requested.max(self.settings.start.clone())
+        } else {
+            requested
+        };
         self.difficulty = self.wanted.clone().min(self.ceiling.clone());
     }
 
@@ -99,7 +109,7 @@ impl Vardiff {
     }
 
     pub(crate) fn retarget(&mut self, now: Instant) -> Option<ShareDifficulty> {
-        if self.fixed {
+        if self.fixed && !self.settings.public {
             return None;
         }
         let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
@@ -112,6 +122,10 @@ impl Vardiff {
         } else {
             return None;
         };
+        if self.fixed && (self.shares < VARDIFF_MIN_SHARES || ratio <= VARDIFF_MAX_STEP) {
+            self.forget(now, elapsed);
+            return None;
+        }
         let tolerance = f64::from(VARDIFF_TOLERANCE_PERCENT) / 100.0;
         let doubt = VARDIFF_CONFIDENCE / self.shares.max(1.0).sqrt();
         if ratio.ln().abs() <= (1.0 + tolerance.max(doubt)).ln() {
@@ -127,6 +141,9 @@ impl Vardiff {
             .min(self.ceiling.clone());
         self.restart(now);
         if next == self.difficulty {
+            return None;
+        }
+        if self.fixed && next <= self.wanted {
             return None;
         }
         self.wanted = next.clone();

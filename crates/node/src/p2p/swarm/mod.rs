@@ -3,7 +3,6 @@ mod admission;
 mod behaviour;
 mod bootstrap_serve;
 mod connected;
-mod cut_position;
 mod discovery;
 mod identity_gate;
 mod inventory;

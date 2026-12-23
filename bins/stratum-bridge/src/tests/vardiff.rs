@@ -8,6 +8,7 @@ fn settings() -> VardiffSettings {
         min: ShareDifficulty::from_u64(10),
         max: None,
         share_interval: Duration::from_secs(10),
+        public: false,
         allow_above_network: false,
     }
 }
@@ -150,6 +151,7 @@ fn simulate(hashrate: f64, seed: u64) -> (f64, f64) {
             min: ShareDifficulty::from_u64(50),
             max: None,
             share_interval: Duration::from_secs(20),
+            public: false,
             allow_above_network: false,
         },
         start,
@@ -199,4 +201,38 @@ fn the_share_rate_settles_on_the_interval() {
         );
         assert!(changes < 2.0, "{hashrate} H/s: {changes} changes an hour");
     }
+}
+
+#[test]
+fn public_fixed_work_has_a_floor_and_only_moves_up_under_sustained_load() {
+    let now = Instant::now();
+    let mut vardiff = Vardiff::new(
+        VardiffSettings {
+            public: true,
+            ..settings()
+        },
+        now,
+    );
+    vardiff.fix(&ShareDifficulty::from_u64(1));
+    let start = ShareDifficulty::from_u64(1_000);
+    assert_eq!(vardiff.difficulty(), &start);
+    assert!(vardiff.retarget(now + Duration::from_secs(600)).is_none());
+    flood(&mut vardiff, now, 12);
+    assert_eq!(vardiff.difficulty(), &ShareDifficulty::from_u64(4_000));
+    let network = ShareDifficulty::from_u64(500);
+    vardiff.set_ceiling(&network);
+    assert_eq!(vardiff.difficulty(), &network);
+    vardiff.set_ceiling(&ShareDifficulty::from_u64(50_000));
+    assert_eq!(vardiff.difficulty(), &ShareDifficulty::from_u64(4_000));
+}
+
+#[test]
+fn only_public_jobs_with_an_easier_share_target_use_the_check_budget() {
+    let mut policy = settings();
+    let block = [2; 32];
+    assert!(!policy.limit_share_checks([3; 32], block));
+    policy.public = true;
+    assert!(!policy.limit_share_checks([1; 32], block));
+    assert!(!policy.limit_share_checks(block, block));
+    assert!(policy.limit_share_checks([3; 32], block));
 }

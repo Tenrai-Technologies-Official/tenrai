@@ -548,38 +548,6 @@ fn remote_known_objects_are_not_fetched_again() {
 }
 
 #[test]
-fn direct_cut_admission_deduplicates_before_using_the_worker() {
-    let now = Instant::now();
-    let first = Hash384([6; 48]);
-    let second = Hash384([7; 48]);
-    let mut relay = RelayState::new();
-
-    assert_eq!(
-        relay.begin_direct_cut(first, now),
-        DirectCutAdmission::Start
-    );
-    assert_eq!(
-        relay.begin_direct_cut(first, now),
-        DirectCutAdmission::KnownOrInFlight
-    );
-    assert_eq!(
-        relay.begin_direct_cut(second, now),
-        DirectCutAdmission::Busy
-    );
-
-    relay.finish_direct_cut(first);
-    relay.mark_known(InventoryId::Cut(first), now);
-    assert_eq!(
-        relay.begin_direct_cut(first, now),
-        DirectCutAdmission::KnownOrInFlight
-    );
-    assert_eq!(
-        relay.begin_direct_cut(second, now),
-        DirectCutAdmission::Start
-    );
-}
-
-#[test]
 fn distinct_competing_work_ids_are_not_collapsed() {
     let now = Instant::now();
     let peer = PeerId::random();

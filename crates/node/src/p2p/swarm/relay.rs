@@ -33,7 +33,6 @@ const MAX_DISPLACED_TRANSACTIONS: usize = 16_384;
 const MAX_GREETING_WORK: usize = 4_096;
 /// How often peers hear again of the blocks this node still holds unregistered.
 const WORK_REMINDER_EVERY: Duration = Duration::from_secs(5);
-const MAX_IN_FLIGHT_DIRECT_CUTS: usize = 1;
 /// One cut names at most this many blocks a validator may lack.
 const MAX_WANTED_WORK: usize = 512;
 /// A block a waiting proposal names is asked of a second provider once its request waited this
@@ -74,14 +73,6 @@ pub(super) enum FetchReadiness {
     Unavailable,
 }
 
-/// Admission result for a directly relayed certified cut.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DirectCutAdmission {
-    Start,
-    KnownOrInFlight,
-    Busy,
-}
-
 #[derive(Clone, Copy)]
 enum FetchClass {
     Work,
@@ -101,7 +92,6 @@ impl FetchClass {
 pub(super) struct RelayState {
     ranking: std::collections::hash_map::RandomState,
     inventory: ObjectInventory,
-    direct_cuts: HashSet<Hash384>,
     queued: HashSet<InventoryId>,
     work_queue: VecDeque<Hash384>,
     /// Blocks a waiting proposal names, fetched before any other, and when they were asked for.
@@ -170,7 +160,6 @@ impl RelayState {
         Self {
             ranking: Default::default(),
             inventory: ObjectInventory::default(),
-            direct_cuts: HashSet::new(),
             queued: HashSet::new(),
             work_queue: VecDeque::new(),
             wanted_work: VecDeque::new(),
@@ -349,36 +338,7 @@ impl RelayState {
     /// Records a locally accepted object and stops any outstanding retry work.
     pub(super) fn mark_known(&mut self, id: InventoryId, now: Instant) {
         self.inventory.mark_known(id, now);
-        if let InventoryId::Cut(cut_id) = id {
-            self.direct_cuts.remove(&cut_id);
-        }
         self.remove_queued(id);
-    }
-
-    /// Reserves the sole direct-cut worker before any peer-local state changes.
-    pub(super) fn begin_direct_cut(&mut self, cut_id: Hash384, now: Instant) -> DirectCutAdmission {
-        if self.inventory.state(InventoryId::Cut(cut_id), now) == InventoryState::Known
-            || self.direct_cuts.contains(&cut_id)
-        {
-            return DirectCutAdmission::KnownOrInFlight;
-        }
-        if self.direct_cuts.len() >= MAX_IN_FLIGHT_DIRECT_CUTS {
-            return DirectCutAdmission::Busy;
-        }
-        let inserted = self.direct_cuts.insert(cut_id);
-        debug_assert!(
-            inserted,
-            "direct cut admission must not duplicate an identifier"
-        );
-        DirectCutAdmission::Start
-    }
-
-    pub(super) fn cancel_direct_cut(&mut self, cut_id: Hash384) {
-        self.direct_cuts.remove(&cut_id);
-    }
-
-    pub(super) fn finish_direct_cut(&mut self, cut_id: Hash384) {
-        self.cancel_direct_cut(cut_id);
     }
 
     /// Marks the source as already supplied so relay never immediately echoes it back.

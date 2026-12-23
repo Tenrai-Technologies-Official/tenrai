@@ -27,9 +27,9 @@ impl PrivateAdmissionContext {
                 Tsp2ParsedArtifact::parse(bytes, self.profile).map_err(malformed)?,
             ),
             PrivateAdmissionClass::Enter => Candidate::Enter(
-                Tsp2EnterFrame::from_canonical_bytes(
+                Tsp2EnterFrame::from_profile_bytes(
                     bytes,
-                    self.profile.max_proof_bytes(),
+                    self.profile,
                     self.payments.ledger().transaction_limits(),
                 )
                 .map_err(malformed)?,
@@ -119,14 +119,8 @@ impl PrivateAdmissionContext {
             due,
         )?;
         self.precheck_state(owner, &nullifiers, &inputs)?;
-        // The blocking worker holds the guard through verification, even if HTTP is cancelled.
-        // Return busy immediately to keep contenders off the engine lock
-        // and out of the blocking pool.
-        let mut verifier = match self.stage.verification.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(CutEngineError::PrivateAdmissionBusy),
-        };
+        // A cancelled HTTP request still occupies its worker until verification returns.
+        let slot = self.stage.slots.acquire(due)?;
         self.require_current_head()?;
         #[cfg(test)]
         self.stage.hooks.before_verification();
@@ -138,7 +132,8 @@ impl PrivateAdmissionContext {
                     value.anchor_state_root(),
                 )?;
                 Tsp2PreparedPoolItem::transfer(
-                    verifier
+                    self.stage
+                        .verification
                         .transfer(
                             self.stage.verifier(Tsp2Circuit::Transfer),
                             self.profile,
@@ -222,7 +217,7 @@ impl PrivateAdmissionContext {
                 )
             }
         };
-        drop(verifier);
+        drop(slot);
         self.check_current(item, named)
     }
 }

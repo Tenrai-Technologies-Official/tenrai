@@ -1,11 +1,9 @@
-#[cfg(test)]
-use super::cut_position::{Position, announcement_position};
 use super::{
     behaviour::Behaviour,
     inventory::InventoryId,
     inventory_check,
     live_work::Enqueued,
-    relay::{DirectCutAdmission, RelayFetch},
+    relay::RelayFetch,
     request_tracker::{ExpectedRelayResponse, PendingKind, ProtocolLane, ResponseLookupError},
     runner::{
         MAX_BODY_SERVE_PER_PEER, REJECT_BUSY, REJECT_PROTOCOL, REJECT_UNAVAILABLE, RunnerState,
@@ -14,7 +12,7 @@ use super::{
     },
     session::PeerSession,
     waiting_transactions::WaitingBatch,
-    work::{CutApplyMode, ResponseReservation, ResponseRoute, Work, start_work},
+    work::{ResponseReservation, ResponseRoute, Work, start_work},
 };
 use crate::chain::follow::RawWorkPayload;
 use crate::p2p::compact_work::{CompactWork, LiveWork, PartialWork};
@@ -258,55 +256,6 @@ fn handle_relay_request(
                     channel: route,
                     reservation,
                     blocks,
-                },
-                permit,
-                work.completions.clone(),
-            );
-        }
-        PeerMessage::Cut(announcement) => {
-            if node.require_durable_commit_headroom().is_err() {
-                state.metrics.record_deferred(MessageClass::CutAnnounce);
-                send_response(swarm, route, PeerMessage::Reject(REJECT_BUSY));
-                return;
-            }
-            let expected_id = announcement.candidate.id();
-            match state
-                .relay
-                .begin_direct_cut(expected_id, std::time::Instant::now())
-            {
-                DirectCutAdmission::KnownOrInFlight => {
-                    send_response(swarm, route, PeerMessage::Ack);
-                    return;
-                }
-                DirectCutAdmission::Busy => {
-                    send_response(swarm, route, PeerMessage::Reject(REJECT_BUSY));
-                    return;
-                }
-                DirectCutAdmission::Start => {}
-            }
-            let height = announcement.candidate.commitment().height();
-            if let Some(session) = state.sessions.get_mut(&peer)
-                && let Err(error) = session.observe_remote(height, announcement.candidate.id())
-            {
-                state.relay.cancel_direct_cut(expected_id);
-                send_response(swarm, route, PeerMessage::Reject(REJECT_PROTOCOL));
-                protocol_violation(swarm, state, peer, error);
-                return;
-            }
-            let Ok(permit) = work.cut_apply.clone().try_acquire_owned() else {
-                state.relay.cancel_direct_cut(expected_id);
-                send_response(swarm, route, PeerMessage::Reject(REJECT_BUSY));
-                return;
-            };
-            send_response(swarm, route, PeerMessage::Ack);
-            start_work(
-                node.clone(),
-                Work::LiveCut {
-                    peer,
-                    cut: announcement,
-                    expected_id,
-                    mode: CutApplyMode::Relay,
-                    ticket: None,
                 },
                 permit,
                 work.completions.clone(),

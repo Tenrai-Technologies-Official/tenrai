@@ -289,3 +289,22 @@ fn finalized_head_race_rejects_the_checked_token_without_a_database_read_in_comm
     drop((host, engine));
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[test]
+fn due_items_have_a_reserved_slot_and_each_lane_is_bounded() {
+    let slots = crate::chain::private_stage::VerificationSlots::default();
+    let ordinary = slots.acquire(false).unwrap();
+    assert!(matches!(
+        slots.acquire(false),
+        Err(CutEngineError::PrivateAdmissionBusy)
+    ));
+    let due = slots.acquire(true).unwrap();
+    assert!(matches!(
+        slots.acquire(true),
+        Err(CutEngineError::PrivateAdmissionBusy)
+    ));
+    drop(ordinary);
+    assert!(slots.acquire(false).is_ok());
+    drop(due);
+    assert!(slots.acquire(true).is_ok());
+}

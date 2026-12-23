@@ -109,12 +109,8 @@ fn enter_frame(wallet: &ClassWallet, outputs: usize, proof: &[u8]) -> Tsp2EnterF
     let bytes = enter
         .frame(signed_enter(&enter, &inputs, rules_hash), proof.to_vec())
         .unwrap();
-    Tsp2EnterFrame::from_canonical_bytes(
-        &bytes,
-        profile().max_proof_bytes(),
-        enter_transaction_limits(),
-    )
-    .expect("the wallet's frame parses")
+    Tsp2EnterFrame::from_profile_bytes(&bytes, profile(), enter_transaction_limits())
+        .expect("the wallet's frame parses")
 }
 
 fn admit_enter(
@@ -415,23 +411,29 @@ fn an_enter_is_refused_unless_every_binding_holds() {
         "a spent input",
     );
     let short = [inputs[0], (inputs[1].0, inputs[1].1 - 1)];
-    refused(
-        enter_frame(&wallet, 1, NODE_ENTER_PROOFS[0]),
-        Tsp2Circuit::Enter1,
-        &transparent(&short, depositor_lock()),
-        "inputs below the entered amount",
-    );
+    assert!(matches!(
+        admit_enter(
+            &wallet,
+            enter_frame(&wallet, 1, NODE_ENTER_PROOFS[0]),
+            Tsp2Circuit::Enter1,
+            &transparent(&short, depositor_lock())
+        ),
+        Err(Tsp2ArtifactError::Malformed(_))
+    ));
     let foreign = SpendLock::for_mldsa65(
         tenrai_auth::MlDsa65KeygenSeed::from_bytes([0x60; 32])
             .public_key()
             .as_bytes(),
     );
-    refused(
-        enter_frame(&wallet, 1, NODE_ENTER_PROOFS[0]),
-        Tsp2Circuit::Enter1,
-        &transparent(&inputs, foreign),
-        "inputs of another key",
-    );
+    assert!(matches!(
+        admit_enter(
+            &wallet,
+            enter_frame(&wallet, 1, NODE_ENTER_PROOFS[0]),
+            Tsp2Circuit::Enter1,
+            &transparent(&inputs, foreign)
+        ),
+        Err(Tsp2ArtifactError::Malformed(_))
+    ));
 
     // Bind the funding transaction's inputs and statement to the ENTER.
     let enter = prepared_enter(&wallet, 1);
@@ -442,12 +444,8 @@ fn an_enter_is_refused_unless_every_binding_holds() {
     let bytes = enter
         .frame(transaction, NODE_ENTER_PROOFS[0].to_vec())
         .unwrap();
-    let frame = Tsp2EnterFrame::from_canonical_bytes(
-        &bytes,
-        profile().max_proof_bytes(),
-        enter_transaction_limits(),
-    )
-    .unwrap();
+    let frame =
+        Tsp2EnterFrame::from_profile_bytes(&bytes, profile(), enter_transaction_limits()).unwrap();
     refused(
         frame,
         Tsp2Circuit::Enter1,
@@ -786,4 +784,14 @@ fn missing_local_registry_nodes_are_not_a_registration_signature_failure() {
         Err(Tsp2PoolError::Registered)
     );
     assert!(pool.inventory().is_empty());
+}
+
+#[test]
+fn enter_checks_the_profile_size_before_decoding() {
+    let profile = profile();
+    let bytes = vec![0; profile.max_wire_bytes() as usize + 1];
+    assert!(matches!(
+        Tsp2EnterFrame::from_profile_bytes(&bytes, profile, enter_transaction_limits()),
+        Err(crate::tsp2::class_frame::Tsp2ClassFrameError::FrameTooLong { .. })
+    ));
 }

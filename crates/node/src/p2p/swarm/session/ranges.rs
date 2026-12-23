@@ -581,28 +581,4 @@ impl PeerSession {
         // The runner selects a fresh source without bypassing its priority rules.
         Ok(None)
     }
-
-    pub(in crate::p2p::swarm) fn observe_remote(
-        &mut self,
-        height: u64,
-        tip: Hash384,
-    ) -> io::Result<()> {
-        let tip_changed = self
-            .remote
-            .as_ref()
-            .ok_or_else(|| invalid_data("peer has not completed the status handshake"))?
-            .tip
-            != tip;
-        if tip_changed {
-            self.synced_height = None;
-            self.range_unavailable_until = None;
-        }
-        let remote = self
-            .remote
-            .as_mut()
-            .expect("remote status was checked before updating it");
-        remote.height = height;
-        remote.tip = tip;
-        Ok(())
-    }
 }

@@ -4,6 +4,44 @@ const DOMAIN: &[u8] = b"TRAI_PATRICIA_TEST";
 const VALUE_BYTES: usize = 4_096;
 const CONFIG: PatriciaConfig = PatriciaConfig::new(DOMAIN, VALUE_BYTES as u32);
 
+#[test]
+fn branch_depth_must_identify_a_key_bit() {
+    let child = Child::new(Hash384([5; 48]), 1);
+    for depth in [KEY_BITS - 1, KEY_BITS, u16::MAX] {
+        let branch = Node::Branch {
+            depth,
+            left: child,
+            right: child,
+        };
+        let node = Node::decode(CONFIG, branch.id(CONFIG).unwrap(), &branch.encode());
+        let proof = Proof::from_path_for_test(vec![branch.clone()]);
+        let decoded = Proof::decode(&proof.encode(), CONFIG);
+        if depth < KEY_BITS {
+            assert_eq!(node.unwrap(), branch);
+            assert_eq!(decoded.unwrap(), proof);
+        } else {
+            assert_eq!(node, Err(MapError::DepthOutOfRange));
+            assert_eq!(decoded, Err(MapError::DepthOutOfRange));
+        }
+    }
+}
+
+#[test]
+fn the_last_key_bit_can_select_a_leaf() {
+    let mut map = PatriciaMap::new(CONFIG);
+    let last = caterpillar_key(KEY_BITS - 1);
+    map.put([0; KEY_BYTES], value(1), 1).unwrap();
+    map.put(last, value(2), 1).unwrap();
+    let proof = Proof::decode(&map.prove(last).encode(), CONFIG).unwrap();
+    assert!(verify_proof(
+        CONFIG,
+        map.root(),
+        last,
+        Some(&value(2)),
+        &proof
+    ));
+}
+
 fn key(index: u64) -> Key {
     *sha384_domain_hash(DOMAIN, &[&index.to_be_bytes()]).as_bytes()
 }

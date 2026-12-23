@@ -348,7 +348,7 @@ fn a_branch_below_the_last_key_bit_is_refused_and_does_not_panic() {
         path: key,
         child: last,
     });
-    assert_eq!(walk(&nodes, root), Err(MapError::PathMismatch));
+    assert_eq!(walk(&nodes, root), Err(MapError::DepthOutOfRange));
 }
 
 #[test]

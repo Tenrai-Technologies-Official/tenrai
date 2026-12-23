@@ -167,3 +167,23 @@ fn configuration_rejects_unsafe_capacities() {
         Err(RpcLimitsError::TooLarge)
     );
 }
+
+#[test]
+fn private_rate_defaults_and_overrides_are_bounded() {
+    let defaults: RpcLimits = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaults, RpcLimits::default());
+    assert_eq!(defaults.per_ip_private_submissions_per_second, 4);
+    let mut limits: RpcLimits =
+        serde_json::from_str(r#"{"per_ip_private_submissions_per_second":16}"#).unwrap();
+    assert_eq!(
+        limits
+            .validate()
+            .unwrap()
+            .per_ip_private_submissions_per_second,
+        16
+    );
+    limits.per_ip_private_submissions_per_second = 0;
+    assert_eq!(limits.validate(), Err(RpcLimitsError::Zero));
+    limits.per_ip_private_submissions_per_second = params::RPC_MAX_PER_IP_REQUESTS_PER_SECOND + 1;
+    assert_eq!(limits.validate(), Err(RpcLimitsError::TooLarge));
+}

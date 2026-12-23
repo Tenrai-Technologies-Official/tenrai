@@ -408,10 +408,9 @@ impl CutEngine {
 
     /// Verifies an ahead cut against the next local committee. Other committees require a bridge.
     pub(crate) fn verified_ahead_height(
-        &self,
+        chain: &crate::chain::bootstrap::ChainStore,
         announcement: &CutAnnouncement,
     ) -> Result<Option<u64>, CutEngineError> {
-        let chain = self.chain();
         let rules = chain.rules();
         let genesis = chain.genesis();
         let store = chain.store();

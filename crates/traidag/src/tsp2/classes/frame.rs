@@ -19,6 +19,8 @@ const CLASS_FRAME_VERSION: u16 = 1;
 pub enum Tsp2ClassFrameError {
     #[error("unsupported TSP-2 frame version {0}")]
     UnsupportedVersion(u16),
+    #[error("the frame has {declared} bytes, more than the {maximum} the schedule allows")]
+    FrameTooLong { declared: u64, maximum: u64 },
     #[error("the proof is empty")]
     EmptyProof,
     #[error("the proof has {declared} bytes, more than the {maximum} the profile allows")]
@@ -75,6 +77,19 @@ impl Tsp2EnterFrame {
             capsules,
             proof,
         })
+    }
+
+    pub fn from_profile_bytes(
+        bytes: &[u8],
+        profile: super::profile::Tsp2Profile,
+        limits: TransactionLimits,
+    ) -> Result<Self, Tsp2ClassFrameError> {
+        let declared = bytes.len() as u64;
+        let maximum = profile.max_wire_bytes();
+        if declared > maximum {
+            return Err(Tsp2ClassFrameError::FrameTooLong { declared, maximum });
+        }
+        Self::from_canonical_bytes(bytes, profile.max_proof_bytes(), limits)
     }
 
     /// Parses exactly one ENTER under the proof limit of the profile and the transaction limits

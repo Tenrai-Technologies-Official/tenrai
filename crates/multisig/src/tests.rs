@@ -293,3 +293,29 @@ fn referenced_member_locks_must_be_canonical_and_profile_encoding_is_checked() {
         Err(MultisigError::Package)
     ));
 }
+
+#[test]
+fn each_input_has_its_own_signature_limit() {
+    let signature = |input_index, member_index| PackageSignature {
+        input_index,
+        member_index,
+        signature: [0; MLDSA65_SIGNATURE_BYTES],
+    };
+    let balanced = [
+        signature(0, 0),
+        signature(0, 1),
+        signature(1, 0),
+        signature(1, 2),
+    ];
+    validate_signature_order(&balanced, 2).unwrap();
+    let uneven = [
+        signature(0, 0),
+        signature(0, 1),
+        signature(0, 2),
+        signature(1, 0),
+    ];
+    assert!(matches!(
+        validate_signature_order(&uneven, 2),
+        Err(MultisigError::Package)
+    ));
+}

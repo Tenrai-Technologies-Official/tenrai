@@ -20,6 +20,28 @@ use tenrai_traidag::{ActiveCommittee, ActiveValidator, CommitteeLimits, RulesAnn
 
 const CHAIN: Hash384 = Hash384([5; 48]);
 
+#[test]
+fn full_cuts_are_only_accepted_in_sync_replies() {
+    let limits = test_wire_limits();
+    assert!(PeerMessage::frame_limit(4, PeerLane::Relay, true, limits).is_none());
+    assert!(PeerMessage::frame_limit(3, PeerLane::Sync, false, limits).is_some());
+}
+
+#[tokio::test]
+async fn unsolicited_cuts_are_refused_before_reading_the_body() {
+    for lane in [PeerLane::Relay, PeerLane::Sync] {
+        let (protocol, mut codec) = lane_codec(lane);
+        let mut frame = Cursor::new(claimed(4, 1024));
+        let error = codec
+            .read_request(&protocol, &mut frame)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(frame.position() as usize, FRAME_LENGTH_BYTES + 1);
+    }
+}
+
 fn id(index: usize) -> Hash384 {
     let mut bytes = [0x5a; 48];
     bytes[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());

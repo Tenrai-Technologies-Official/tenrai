@@ -16,7 +16,7 @@ impl Tsp2AdmissionVerifier {
         }
     }
     pub fn transfer(
-        &mut self,
+        &self,
         verifier: &Tsp2Verifier,
         profile: Tsp2Profile,
         artifact: Tsp2ParsedArtifact,
@@ -24,7 +24,7 @@ impl Tsp2AdmissionVerifier {
     ) -> Result<Tsp2AdmittedTransfer, Tsp2ArtifactError> {
         let instance = artifact.instance(profile, anchor)?;
         let frame = artifact.into_frame();
-        let proof = VerifiedTsp2Proof::verify_cached(verifier, &instance, &frame, &mut self.cache)
+        let proof = VerifiedTsp2Proof::verify_cached(verifier, &instance, &frame, &self.cache)
             .map_err(|error| Tsp2ArtifactError::Proof(error.to_string()))?;
         Tsp2AdmittedTransfer::new(instance, frame, proof)
     }

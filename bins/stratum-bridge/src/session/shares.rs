@@ -167,6 +167,18 @@ where
                 return Err(RejectReason::RateLimited);
             }
         };
+        if self
+            .bridge
+            .vardiff
+            .limit_share_checks(share_target, job.target())
+            && !self
+                .bridge
+                .admission
+                .take_check(self.peer.ip(), &mut self.checks)
+        {
+            self.refund_budget(shared);
+            return Err(RejectReason::RateLimited);
+        }
         let evaluated = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let started = Instant::now();

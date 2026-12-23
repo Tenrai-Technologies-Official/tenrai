@@ -81,16 +81,17 @@ impl NodeHost {
         {
             return Ok(AheadCut::Unchecked);
         }
-        Ok(
-            match self.read(|engine| engine.verified_ahead_height(cut))? {
-                Ok(Some(height)) => {
-                    self.note_verified_sync_height(height);
-                    AheadCut::Verified(height)
-                }
-                Ok(None) => AheadCut::OtherSet,
-                Err(_) => AheadCut::Refused,
-            },
-        )
+        Ok(match CutEngine::verified_ahead_height(&self.chain, cut) {
+            Ok(Some(height)) => {
+                self.note_verified_sync_height(height);
+                AheadCut::Verified(height)
+            }
+            Ok(None) => AheadCut::OtherSet,
+            Err(CutEngineError::Verify(tenrai_traidag::ConsensusCutVerifierError::Cut(
+                tenrai_traidag::CutValidationError::Certificate(_),
+            ))) => AheadCut::Refused,
+            Err(error) => return Err(error.into()),
+        })
     }
 
     /// Verifies a sync cut and reserves its stage for one worker-owned session.

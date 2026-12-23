@@ -361,9 +361,9 @@ fn details(
         }
         Tsp2StatementClass::Enter => {
             let payments = PaymentRules::from_execution_rules(rules.execution_rules());
-            let frame = Tsp2EnterFrame::from_canonical_bytes(
+            let frame = Tsp2EnterFrame::from_profile_bytes(
                 bytes,
-                profile.max_proof_bytes(),
+                profile,
                 payments.ledger().transaction_limits(),
             )
             .map_err(|_| Failure::internal())?;

@@ -25,8 +25,8 @@ use super::{
     waiting_transactions::WaitingTransactions,
     wanted_timeline::Detour,
     work::{
-        CutApplyMode, LiveCutOutcome, ResponseError, ResponseReservation, ResponseRoute,
-        ResponseServe, Work, WorkCompletion, start_work,
+        ResponseError, ResponseReservation, ResponseRoute, ResponseServe, Work, WorkCompletion,
+        start_work,
     },
 };
 use crate::p2p::{

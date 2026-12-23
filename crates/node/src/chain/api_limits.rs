@@ -32,6 +32,8 @@ pub struct RpcLimits {
     pub transaction_status_stream_slots: usize,
     #[serde(default = "default_per_ip_requests_per_second")]
     pub per_ip_requests_per_second: u32,
+    #[serde(default = "default_private_rate")]
+    pub per_ip_private_submissions_per_second: u32,
     #[serde(default = "default_per_ip_request_burst")]
     pub per_ip_request_burst: u32,
     #[serde(default = "default_per_ip_bucket_entries")]
@@ -62,6 +64,7 @@ impl Default for RpcLimits {
             event_replay_slots: default_event_replay_slots(),
             transaction_status_stream_slots: default_transaction_status_stream_slots(),
             per_ip_requests_per_second: default_per_ip_requests_per_second(),
+            per_ip_private_submissions_per_second: default_private_rate(),
             per_ip_request_burst: default_per_ip_request_burst(),
             per_ip_bucket_entries: default_per_ip_bucket_entries(),
             per_ip_stream_slots: default_per_ip_stream_slots(),
@@ -104,6 +107,7 @@ impl RpcLimits {
         }
         let per_ip_limited = self.per_ip_requests_per_second > 0;
         if (per_ip_limited && (self.per_ip_request_burst == 0 || self.per_ip_bucket_entries == 0))
+            || self.per_ip_private_submissions_per_second == 0
             || self.worker_threads == 0
             || self.blocking_threads == 0
             || self.max_connections == 0
@@ -112,6 +116,8 @@ impl RpcLimits {
             return Err(RpcLimitsError::Zero);
         }
         if self.per_ip_requests_per_second > params::RPC_MAX_PER_IP_REQUESTS_PER_SECOND
+            || self.per_ip_private_submissions_per_second
+                > params::RPC_MAX_PER_IP_REQUESTS_PER_SECOND
             || self.per_ip_request_burst > params::RPC_MAX_PER_IP_REQUEST_BURST
             || self.per_ip_bucket_entries > params::RPC_MAX_PER_IP_BUCKET_ENTRIES
             || self.per_ip_stream_slots > params::RPC_MAX_PER_IP_STREAM_SLOTS
@@ -168,6 +174,10 @@ const fn default_transaction_status_stream_slots() -> usize {
 
 const fn default_per_ip_requests_per_second() -> u32 {
     params::RPC_PER_IP_REQUESTS_PER_SECOND
+}
+
+const fn default_private_rate() -> u32 {
+    4
 }
 
 const fn default_per_ip_request_burst() -> u32 {

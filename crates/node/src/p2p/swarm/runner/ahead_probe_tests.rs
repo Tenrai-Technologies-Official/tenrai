@@ -288,12 +288,12 @@ fn a_check_frees_only_its_own_probe_and_a_check_that_never_ends_times_out() {
         },
         ..AheadProbe::default()
     };
-    probe.checked(1);
+    assert!(!probe.checked(1));
     assert!(
         !probe.idle(),
         "an older check leaves the newer probe waiting"
     );
-    probe.checked(2);
+    assert!(probe.checked(2));
     assert!(probe.idle());
 
     probe.stage = Stage::Checking {

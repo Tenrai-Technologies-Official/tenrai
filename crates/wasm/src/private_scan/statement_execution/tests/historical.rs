@@ -247,7 +247,7 @@ fn a_mixed_private_execution_binds_the_complete_canonical_class_order() {
 #[test]
 fn statement_execution_inputs_have_byte_and_element_bounds_before_proof_work() {
     let members = tenrai_primitives::params::consensus::MAINNET.max_active_validators as usize;
-    assert_eq!(members, 64);
+    assert_eq!(members, 256);
     let member_bytes = tenrai_traidag::cut::COMMITTEE_MEMBER_FIXED_BYTES
         + tenrai_wire::MAX_VALIDATOR_OVERLAY_ENDPOINT_BYTES;
     let committee = 4 + members * member_bytes;
@@ -278,8 +278,8 @@ fn statement_execution_inputs_have_byte_and_element_bounds_before_proof_work() {
         + 4
         + bridge_certificate
         + witness;
-    assert_eq!(proof_maximum, 468_667);
-    assert_eq!(bridge_maximum, 682_131);
+    assert_eq!(proof_maximum, 1_715_899);
+    assert_eq!(bridge_maximum, 2_565_459);
     assert!(bridge_maximum < MAX_FINALITY_BYTES);
     assert!(2 * bridge_maximum + 1024 < MAX_FINALITY_JSON_BYTES);
     assert!(parse_json::<ExecutionItems>(&json!({"api_version":1,"height":1,"registrations":[],

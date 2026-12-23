@@ -185,6 +185,10 @@ impl<'a, R: OrderedIndexNodeReader> OrderedIndexOverlay<'a, R> {
         if self.operations >= self.limits.max_operations {
             return Err(OrderedIndexError::UpdateLimit);
         }
+        // Only a completed operation has a root covering every live path.
+        if self.nodes.len() + ORDERED_INDEX_MAX_TREE_DEPTH + 2 > self.limits.max_nodes {
+            self.retain_reachable_nodes()?;
+        }
         self.operations += 1;
         Ok(())
     }

@@ -107,7 +107,7 @@ impl Tsp2PrivatePool {
         reader: &R,
     ) -> Result<Hash384, Tsp2PoolError> {
         self.check_room(&instance, &frame, finalized, reader)?;
-        let proof = VerifiedTsp2Proof::verify_cached(verifier, &instance, &frame, &mut self.cache)?;
+        let proof = VerifiedTsp2Proof::verify_cached(verifier, &instance, &frame, &self.cache)?;
         Ok(self.insert(Tsp2AdmittedTransfer::new(instance, frame, proof)?))
     }
 

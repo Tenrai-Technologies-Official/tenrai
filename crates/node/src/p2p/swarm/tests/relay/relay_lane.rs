@@ -40,50 +40,6 @@ fn work_nobody_asked_for_is_misconduct() {
     assert_eq!(unanswered_work(&expected, &[id(1), id(2), id(3)]), None);
 }
 
-fn head() -> (u64, Hash384) {
-    (118, id(0xaa))
-}
-
-#[test]
-fn a_live_cut_far_ahead_of_the_local_head_is_not_applied() {
-    let (height, head_id) = head();
-    assert_eq!(
-        announcement_position(height, head_id, 157, id(0xbb)),
-        Position::Ahead
-    );
-}
-
-#[test]
-fn the_next_cut_on_the_local_head_applies() {
-    let (height, head_id) = head();
-    assert_eq!(
-        announcement_position(height, head_id, 119, head_id),
-        Position::Next
-    );
-}
-
-#[test]
-fn a_cut_at_or_below_the_local_head_is_stale() {
-    let (height, head_id) = head();
-    assert_eq!(
-        announcement_position(height, head_id, 118, id(0xbb)),
-        Position::Stale
-    );
-    assert_eq!(
-        announcement_position(height, head_id, 7, id(0xbb)),
-        Position::Stale
-    );
-}
-
-#[test]
-fn the_next_height_on_another_parent_goes_to_sync_not_to_judgement() {
-    let (height, head_id) = head();
-    assert_eq!(
-        announcement_position(height, head_id, 119, id(0xcc)),
-        Position::Ahead
-    );
-}
-
 #[test]
 fn a_compact_answer_must_match_what_was_asked_for_and_its_headers() {
     let first = CompactWork::of(&block(vec![transaction(1, 4)]));

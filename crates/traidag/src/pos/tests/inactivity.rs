@@ -27,8 +27,14 @@ fn validator(marker: u8) -> ValidatorRecord {
 }
 
 fn state_with_validator(validator: ValidatorRecord) -> (PosState, PosMemoryNodeStore) {
-    let state = PosState::empty();
-    let mut store = PosMemoryNodeStore::default();
+    add_validator(PosState::empty(), PosMemoryNodeStore::default(), validator)
+}
+
+fn add_validator(
+    state: PosState,
+    mut store: PosMemoryNodeStore,
+    validator: ValidatorRecord,
+) -> (PosState, PosMemoryNodeStore) {
     let index_update = ValidatorPositionIndex::empty(validator.validator_id())
         .insert(
             store.position_reader(),
@@ -196,4 +202,53 @@ fn an_unapplied_summary_is_rejected_outside_its_successor_epoch() {
         ),
         Err(ValidatorInactivityError::SummaryOutsideSuccessorEpoch)
     );
+}
+
+#[test]
+fn inactivity_counts_a_full_committee_without_wrapping() {
+    let mut state = PosState::empty();
+    let mut store = PosMemoryNodeStore::default();
+    let mut members = [Hash384::ZERO; super::super::MAX_ATTENDANCE_MEMBERS];
+    for (n, id) in members.iter_mut().enumerate() {
+        let mut key = [1; 48];
+        key[1] = n as u8;
+        *id = Hash384(key);
+        key[0] = 2;
+        let mut public = [3; MLDSA65_PUBLIC_KEY_BYTES];
+        public[1] = n as u8;
+        let record = ValidatorRecord::new(
+            *id,
+            lock(2),
+            0,
+            0,
+            public,
+            crate::test_support::validator_endpoint(7),
+            Hash384(key),
+            ValidatorLifecycle::Eligible,
+            0,
+            None,
+        )
+        .unwrap();
+        (state, store) = add_validator(state, store, record);
+    }
+    let count = u16::try_from(members.len()).unwrap();
+    let summary = AttendanceWindow::new(4, Hash384([71; 48]), Hash384([72; 48]), count)
+        .unwrap()
+        .summarize(members)
+        .unwrap();
+    let transition = apply_validator_inactivity(
+        &state,
+        store.validator_reader(),
+        store.position_reader(),
+        store.pending_exit_reader(),
+        5,
+        &summary,
+        crate::pos::VALIDATOR_JAIL_EPOCHS,
+    )
+    .unwrap();
+    let ValidatorInactivityTransition::Applied(update) = transition else {
+        panic!("expected validator inactivity update");
+    };
+    assert_eq!(update.newly_jailed(), count);
+    assert_eq!(count, 256);
 }

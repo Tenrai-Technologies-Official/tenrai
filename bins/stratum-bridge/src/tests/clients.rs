@@ -117,3 +117,20 @@ fn limits_the_nonce_prefix_cannot_hold_are_refused() {
     assert!(ClientAdmission::new(limits(65_537, 64), &rate).is_none());
     assert!(ClientAdmission::new(limits(0, 1), &rate).is_none());
 }
+
+#[test]
+fn checking_real_work_spends_session_and_ip_capacity_even_after_refunds() {
+    let admission = admission();
+    let rig = ip("10.0.0.1");
+    for _ in 0..LIMITS.per_ip {
+        let mut session = admission.session_checks();
+        for _ in 0..CHECK_BURST {
+            assert!(admission.take_check(rig, &mut session));
+            admission.refund_verification(rig);
+        }
+        assert!(!admission.take_check(rig, &mut session));
+    }
+    let mut session = admission.session_checks();
+    assert!(!admission.take_check(rig, &mut session));
+    assert!(admission.take_check(ip("10.0.0.2"), &mut session));
+}

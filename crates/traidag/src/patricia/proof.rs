@@ -141,11 +141,7 @@ impl Proof {
                         .get(offset..offset + 2 + CHILD_BYTES * 2)
                         .ok_or(MapError::ProofTruncated)?;
                     offset += 2 + CHILD_BYTES * 2;
-                    path.push(Node::Branch {
-                        depth: u16::from_be_bytes(raw[..2].try_into().expect("checked length")),
-                        left: decode_child(&raw[2..2 + CHILD_BYTES]),
-                        right: decode_child(&raw[2 + CHILD_BYTES..]),
-                    });
+                    path.push(super::node::decode_branch(raw)?);
                 }
                 TAG_EXTENSION => {
                     let raw = bytes

@@ -142,12 +142,16 @@ fn decode_leaf(config: PatriciaConfig, body: &[u8]) -> Result<Node, MapError> {
     })
 }
 
-fn decode_branch(body: &[u8]) -> Result<Node, MapError> {
+pub(super) fn decode_branch(body: &[u8]) -> Result<Node, MapError> {
     if body.len() != BRANCH_BYTES - 1 {
         return Err(MapError::MalformedNode);
     }
+    let depth = u16::from_be_bytes(body[..2].try_into().expect("checked length"));
+    if depth >= KEY_BITS {
+        return Err(MapError::DepthOutOfRange);
+    }
     Ok(Node::Branch {
-        depth: u16::from_be_bytes(body[..2].try_into().expect("checked length")),
+        depth,
         left: decode_child(&body[2..2 + CHILD_BYTES]),
         right: decode_child(&body[2 + CHILD_BYTES..]),
     })

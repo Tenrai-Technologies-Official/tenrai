@@ -64,6 +64,15 @@ pub trait Tsp2TransparentInputs {
         transaction: &WireTransaction,
         inputs: &[AnchorInput],
     ) -> Result<(), String>;
+    fn verify_enter_witnesses(
+        &self,
+        transaction: &WireTransaction,
+        inputs: &[AnchorInput],
+    ) -> Result<(), Tsp2ArtifactError> {
+        self.verify_witnesses(transaction, inputs)
+            .map_err(malformed)
+    }
+
     /// Funding also publishes keys first seen by an effective spend. Mock readers may return no
     /// new keys; a node uses Tsp2FinalizedInputs, which returns the checked registry records.
     fn verify_funding_witnesses(
@@ -103,6 +112,15 @@ impl<U: UtxoNodeReader, K: KeyRegistryNodeReader> Tsp2TransparentInputs
         transaction: &WireTransaction,
         inputs: &[AnchorInput],
     ) -> Result<(), String> {
+        self.verify_enter_witnesses(transaction, inputs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn verify_enter_witnesses(
+        &self,
+        transaction: &WireTransaction,
+        inputs: &[AnchorInput],
+    ) -> Result<(), Tsp2ArtifactError> {
         crate::state::verify_anchored_input_authorizations(
             transaction,
             inputs,
@@ -110,7 +128,10 @@ impl<U: UtxoNodeReader, K: KeyRegistryNodeReader> Tsp2TransparentInputs
             self.key_reader,
         )
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| match error {
+            crate::PaymentError::Authorization(_) => malformed(error),
+            _ => anchor_error(error),
+        })
     }
 
     fn verify_funding_witnesses(
@@ -183,28 +204,38 @@ fn anchor_error(error: impl ToString) -> Tsp2ArtifactError {
     Tsp2ArtifactError::Anchor(error.to_string())
 }
 
-/// Checks the resources and the fee of one statement under `schedule`, then its proof under the
-/// key of `circuit`; the resources are checked first, so an oversized frame costs no proof work.
+fn malformed(error: impl ToString) -> Tsp2ArtifactError {
+    Tsp2ArtifactError::Malformed(error.to_string())
+}
+
+// Reject oversized or underfunded frames before checking signatures and proofs.
+fn check_class_fee(
+    schedule: Tsp2ResourceSchedule,
+    usage: Tsp2ResourceUsage,
+    fee_atoms: u128,
+) -> Result<(), Tsp2ArtifactError> {
+    let required = schedule
+        .quote_transfer_fee(usage)
+        .map_err(malformed)?
+        .private_fee_atoms();
+    if fee_atoms < required {
+        return Err(malformed(format!(
+            "the fee {fee_atoms} is below the {required} the schedule asks"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_class_proof(
     verifier: &Tsp2Verifier,
     circuit: Tsp2Circuit,
     statement_digest: Hash384,
-    fee_atoms: u128,
     schedule: Tsp2ResourceSchedule,
     usage: Tsp2ResourceUsage,
     proof: &[u8],
 ) -> Result<VerifiedClassProof, Tsp2ArtifactError> {
     if verifier.circuit() != circuit {
         return Err(proof_error("the verifier holds the key of another circuit"));
-    }
-    let required = schedule
-        .quote_transfer_fee(usage)
-        .map_err(proof_error)?
-        .private_fee_atoms();
-    if fee_atoms < required {
-        return Err(proof_error(format!(
-            "the fee {fee_atoms} is below the {required} the schedule asks"
-        )));
     }
     verifier
         .verify(proof, statement_digest.as_bytes())
@@ -232,12 +263,12 @@ fn bind_prefix(
         .bind_descriptor(profile.suite())
         .map_err(anchor_error)?;
     if prefix.suite_binding_digest != suite.binding().digest() {
-        return Err(anchor_error(
+        return Err(malformed(
             "the statement names another suite than the profile",
         ));
     }
     if prefix.resource_schedule_digest != profile.schedule_digest() {
-        return Err(anchor_error(
+        return Err(malformed(
             "the statement names another resource schedule than the profile",
         ));
     }
@@ -271,6 +302,14 @@ impl Tsp2AdmittedEnter {
             Tsp2ArtifactError::Malformed("an ENTER has one or two outputs".to_owned())
         })?;
         let (suite, admission_context) = bind_prefix(statement.prefix(), profile, anchor)?;
+        let notes = u64::try_from(statement.outputs().len()).expect("one or two outputs");
+        let usage = class_usage(
+            frame.canonical_bytes().len() as u64,
+            frame.proof().len() as u64,
+            notes,
+            0,
+        );
+        check_class_fee(profile.schedule(), usage, statement.prefix().fee_atoms)?;
         let spent = check_inputs_transaction(statement, statement_digest, frame.inputs(), rules)?;
         let mut anchor_inputs = Vec::with_capacity(spent.len());
         let mut total = 0_u128;
@@ -281,27 +320,17 @@ impl Tsp2AdmittedEnter {
                 .ok_or(Tsp2ArtifactError::InputSpent)?;
             total = total
                 .checked_add(input.amount)
-                .ok_or_else(|| anchor_error("the inputs of the ENTER overflow"))?;
+                .ok_or_else(|| malformed("the inputs of the ENTER overflow"))?;
             anchor_inputs.push(input);
         }
         if total != statement.entered_atoms() {
-            return Err(anchor_error("the inputs do not sum to the entered amount"));
+            return Err(malformed("the inputs do not sum to the entered amount"));
         }
-        inputs
-            .verify_witnesses(frame.inputs(), &anchor_inputs)
-            .map_err(anchor_error)?;
-        let notes = u64::try_from(statement.outputs().len()).expect("one or two outputs");
-        let usage = class_usage(
-            frame.canonical_bytes().len() as u64,
-            frame.proof().len() as u64,
-            notes,
-            0,
-        );
+        inputs.verify_enter_witnesses(frame.inputs(), &anchor_inputs)?;
         let proof = verify_class_proof(
             verifier,
             circuit,
             statement_digest,
-            statement.prefix().fee_atoms,
             profile.schedule(),
             usage,
             frame.proof(),
@@ -402,43 +431,39 @@ fn check_inputs_transaction<'a>(
 ) -> Result<&'a [OutPoint], Tsp2ArtifactError> {
     transaction
         .validate(rules.ledger().transaction_limits())
-        .map_err(|error| anchor_error(format!("the ENTER's transaction is invalid: {error}")))?;
+        .map_err(|error| malformed(format!("the ENTER's transaction is invalid: {error}")))?;
     let body = transaction.body();
     if body.transaction_type() != TransactionType::PrivateEnter {
-        return Err(anchor_error(
-            "the ENTER's transaction is not a PrivateEnter",
-        ));
+        return Err(malformed("the ENTER's transaction is not a PrivateEnter"));
     }
     match body.operation() {
         Some(NativeOperation::PrivateEnter {
             statement_digest: named,
         }) if *named == statement_digest => {}
         _ => {
-            return Err(anchor_error(
-                "the ENTER's transaction names another statement",
-            ));
+            return Err(malformed("the ENTER's transaction names another statement"));
         }
     }
     let prefix = statement.prefix();
     if body.chain_id() != prefix.chain_id || body.chain_id() != rules.chain_id() {
-        return Err(anchor_error(
+        return Err(malformed(
             "the ENTER's transaction belongs to another chain",
         ));
     }
     if Some(body.rules_hash()) != rules.signed_ledger_hash(body.protocol_version()) {
-        return Err(anchor_error(
+        return Err(malformed(
             "the ENTER's transaction names other ledger rules",
         ));
     }
     if body.valid_from_height() != prefix.valid_from_height
         || body.valid_until_height() != prefix.valid_until_height
     {
-        return Err(anchor_error(
+        return Err(malformed(
             "the ENTER's transaction has another validity window",
         ));
     }
     if tsp2_enter_inputs_digest(body.inputs()) != statement.inputs_digest() {
-        return Err(anchor_error("the ENTER's statement names other inputs"));
+        return Err(malformed("the ENTER's statement names other inputs"));
     }
     Ok(body.inputs())
 }
@@ -472,11 +497,11 @@ impl Tsp2AdmittedExit {
             0,
             nullifiers,
         );
+        check_class_fee(profile.schedule(), usage, statement.prefix().fee_atoms)?;
         let proof = verify_class_proof(
             verifier,
             circuit,
             statement_digest,
-            statement.prefix().fee_atoms,
             profile.schedule(),
             usage,
             frame.proof(),

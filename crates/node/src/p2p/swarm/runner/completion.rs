@@ -1,5 +1,4 @@
 use super::*;
-use crate::p2p::host::AheadCut;
 
 pub(super) fn handle_completion(
     node: &NodeHost,
@@ -401,97 +400,53 @@ pub(super) fn handle_completion(
         WorkCompletion::LiveCut {
             peer,
             expected_id,
-            mode,
             ticket,
             result,
             took,
         } => {
-            if mode == CutApplyMode::Relay {
-                state.relay.finish_direct_cut(expected_id);
-            }
-            let matching_sync = ticket.is_some_and(|ticket| {
-                state.active_sync_stage == Some(ticket)
-                    && state.sessions.get(&peer).is_some_and(|session| {
-                        session.matches_generation(ticket.session_generation)
-                            && session.applying_ticket() == Some(ticket)
-                    })
-            });
-            if mode.is_sync() && ticket.is_none() {
-                debug!(peer = %peer, "public swarm dropped an unticketed sync replay completion");
-                return;
-            }
+            let matching_sync = state.active_sync_stage == Some(ticket)
+                && state.sessions.get(&peer).is_some_and(|session| {
+                    session.matches_generation(ticket.session_generation)
+                        && session.applying_ticket() == Some(ticket)
+                });
             match result {
-                Ok(LiveCutOutcome::Ahead(_)) if mode.is_sync() => {
-                    let ticket = ticket.expect("sync replays carry a plan ticket");
-                    if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
-                        session.abort_cut_apply(ticket);
-                        session.retire_active_stage();
-                    }
-                    if state.active_sync_stage == Some(ticket) {
-                        state.active_sync_stage = None;
-                        state.queue_retired_sync_stage(ticket);
-                    }
-                    state.collect_retired_sync_stages();
-                    debug!(peer = %peer, "sync replay unexpectedly reported an ahead cut");
-                    request_preferred_range(node, swarm, state);
-                }
-                Ok(LiveCutOutcome::Ahead(ahead)) => {
-                    // Another set's certificate is checked only through the epoch-end bridges.
-                    if ahead == AheadCut::OtherSet {
-                        super::bridges::request_recovery_probe(state);
-                    }
-                    request_preferred_range(node, swarm, state);
-                }
-                Ok(LiveCutOutcome::Applied(Acceptance::Accepted | Acceptance::Known)) => {
+                Ok(Acceptance::Accepted | Acceptance::Known) => {
                     mark!(state, Some(peer), "CutApplied", peer_state(state, peer));
-                    if mode.is_sync()
-                        && let Ok(head) = node.try_head()
-                    {
+                    if let Ok(head) = node.try_head() {
                         state.stall.note_step("cut applied", head.height());
                     }
                     let now = std::time::Instant::now();
                     let object = InventoryId::Cut(expected_id);
                     state.relay.mark_peer_has(peer, object, now);
                     state.relay.mark_known(object, now);
-                    match mode {
-                        CutApplyMode::Sync | CutApplyMode::HistoricalSync => {
-                            let ticket = ticket.expect("sync replays carry a plan ticket");
-                            if state.active_sync_stage == Some(ticket) {
-                                state.active_sync_stage = None;
+                    if state.active_sync_stage == Some(ticket) {
+                        state.active_sync_stage = None;
+                    }
+                    if matching_sync {
+                        let advanced = state
+                            .sessions
+                            .get_mut(&peer)
+                            .map(|session| session.finish_applied_cut(ticket, took));
+                        match advanced {
+                            Some(Ok(())) => {
+                                request_preferred_range(node, swarm, state);
+                                apply_ready_cut(node, swarm, state, work, peer);
                             }
-                            if matching_sync {
-                                let advanced = state
-                                    .sessions
-                                    .get_mut(&peer)
-                                    .map(|session| session.finish_applied_cut(ticket, took));
-                                match advanced {
-                                    Some(Ok(())) => {
-                                        request_preferred_range(node, swarm, state);
-                                        apply_ready_cut(node, swarm, state, work, peer);
-                                    }
-                                    Some(Err(error)) => {
-                                        protocol_violation(swarm, state, peer, error)
-                                    }
-                                    None => {}
-                                }
-                            }
+                            Some(Err(error)) => protocol_violation(swarm, state, peer, error),
+                            None => {}
                         }
-                        CutApplyMode::Relay => {}
                     }
                 }
                 // The relay fetches them; the cut keeps its stage and the next tick tries it again,
                 // as under storage pressure.
                 Err(HostError::MissingPrivateItems)
                     if matching_sync
-                        && ticket.is_some_and(|ticket| {
-                            waits_for_private_items(
-                                &mut state.private_items_wait,
-                                ticket,
-                                std::time::Instant::now(),
-                            )
-                        }) =>
+                        && waits_for_private_items(
+                            &mut state.private_items_wait,
+                            ticket,
+                            std::time::Instant::now(),
+                        ) =>
                 {
-                    let ticket = ticket.expect("sync replays carry a plan ticket");
                     if let Some(session) = state.sessions.get_mut(&peer) {
                         session.abort_cut_apply(ticket);
                     }
@@ -504,34 +459,26 @@ pub(super) fn handle_completion(
                         },
                         std::time::Instant::now(),
                     );
-                    if mode.is_sync() {
-                        let ticket = ticket.expect("sync replays carry a plan ticket");
-                        if state.active_sync_stage == Some(ticket) {
-                            state.active_sync_stage = None;
-                            state.queue_retired_sync_stage(ticket);
-                        }
-                        let reset = matching_sync.then(|| {
-                            state
-                                .sessions
-                                .get_mut(&peer)
-                                .map(|session| session.retry_after_work_failure(node))
-                        });
-                        state.collect_retired_sync_stages();
-                        if let Some(Some(Err(error))) = reset {
-                            handle_sync_fault(swarm, state, peer, error, "restarting sync");
-                        } else {
-                            request_preferred_range(node, swarm, state);
-                        }
+                    if state.active_sync_stage == Some(ticket) {
+                        state.active_sync_stage = None;
+                        state.queue_retired_sync_stage(ticket);
+                    }
+                    let reset = matching_sync.then(|| {
+                        state
+                            .sessions
+                            .get_mut(&peer)
+                            .map(|session| session.retry_after_work_failure(node))
+                    });
+                    state.collect_retired_sync_stages();
+                    if let Some(Some(Err(error))) = reset {
+                        handle_sync_fault(swarm, state, peer, error, "restarting sync");
                     } else {
                         request_preferred_range(node, swarm, state);
                     }
                 }
                 Err(HostError::StoragePressure) => {
-                    if mode.is_sync() {
-                        let ticket = ticket.expect("sync replays carry a plan ticket");
-                        if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
-                            session.abort_cut_apply(ticket);
-                        }
+                    if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
+                        session.abort_cut_apply(ticket);
                     }
                     state
                         .metrics
@@ -556,9 +503,7 @@ pub(super) fn handle_completion(
                         );
                     }
                     if crate::p2p::host::is_peer_misconduct(&error) {
-                        if let Some(ticket) = ticket
-                            && state.active_sync_stage == Some(ticket)
-                        {
+                        if state.active_sync_stage == Some(ticket) {
                             state.active_sync_stage = None;
                             state.queue_retired_sync_stage(ticket);
                         }
@@ -582,17 +527,14 @@ pub(super) fn handle_completion(
                     } else if !held {
                         debug!(peer = %peer, %error, "public swarm could not apply a cut");
                     }
-                    if mode.is_sync() {
-                        let ticket = ticket.expect("sync replays carry a plan ticket");
-                        if state.active_sync_stage == Some(ticket) {
-                            state.active_sync_stage = None;
-                            state.queue_retired_sync_stage(ticket);
-                        }
-                        if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
-                            let _ = session.retry_after_work_failure(node);
-                        }
-                        state.collect_retired_sync_stages();
+                    if state.active_sync_stage == Some(ticket) {
+                        state.active_sync_stage = None;
+                        state.queue_retired_sync_stage(ticket);
                     }
+                    if matching_sync && let Some(session) = state.sessions.get_mut(&peer) {
+                        let _ = session.retry_after_work_failure(node);
+                    }
+                    state.collect_retired_sync_stages();
                 }
             }
         }
@@ -793,6 +735,6 @@ pub(super) fn handle_completion(
             peer,
             probe,
             result,
-        } => ahead_checked(node, state, peer, probe, result),
+        } => ahead_checked(node, swarm, state, peer, probe, result),
     }
 }

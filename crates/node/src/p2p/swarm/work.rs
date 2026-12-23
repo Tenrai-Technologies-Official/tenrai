@@ -6,13 +6,12 @@ use super::{
             MAX_LIVE_WORK_IDS, MAX_TRANSACTION_FETCH_IDS, MAX_WORK_IDS, PeerMessage, WorkPositions,
         },
     },
-    cut_position::{Position, announcement_position},
     session::{CutPlanTicket, ResponseClass, WorkTicket},
 };
 use crate::chain::bootstrap::ChainStore;
 use crate::chain::follow::{CutAnnouncement, RawWorkPayload};
 use crate::chain::private_stage::PrivateItemAdmission;
-use crate::chain::snapshot_packages::export_snapshot_package;
+use crate::chain::snapshot_packages::{SnapshotPackageExportError, export_snapshot_package};
 use crate::p2p::bootstrap_server::BootstrapPackageResponder;
 use crate::p2p::{
     compact_work::{CompactWork, LiveWork},
@@ -41,26 +40,6 @@ pub(super) struct LiveTransactionsOutcome {
     pub(super) results: Vec<LiveTransactionResult>,
     /// How long admitting the batch took, for the logs.
     pub(super) took: Duration,
-}
-
-/// Distinguishes sync replay from a relay announcement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CutApplyMode {
-    Sync,
-    HistoricalSync,
-    Relay,
-}
-
-impl CutApplyMode {
-    pub(super) const fn is_sync(self) -> bool {
-        matches!(self, Self::Sync | Self::HistoricalSync)
-    }
-}
-
-/// Result of one worker-owned cut admission attempt.
-pub(super) enum LiveCutOutcome {
-    Applied(Acceptance),
-    Ahead(AheadCut),
 }
 
 /// A response channel is bound to the request-response behaviour that created it.
@@ -225,8 +204,7 @@ pub(super) enum Work {
         peer: PeerId,
         cut: Box<CutAnnouncement>,
         expected_id: Hash384,
-        mode: CutApplyMode,
-        ticket: Option<CutPlanTicket>,
+        ticket: CutPlanTicket,
     },
     LiveTransactions {
         peer: PeerId,
@@ -311,9 +289,8 @@ pub(super) enum WorkCompletion {
     LiveCut {
         peer: PeerId,
         expected_id: Hash384,
-        mode: CutApplyMode,
-        ticket: Option<CutPlanTicket>,
-        result: Result<LiveCutOutcome, HostError>,
+        ticket: CutPlanTicket,
+        result: Result<Acceptance, HostError>,
         took: Duration,
     },
     LiveTransactions {
@@ -341,7 +318,7 @@ pub(super) enum WorkCompletion {
     },
     SnapshotPackageExported {
         height: u64,
-        result: Result<Option<PathBuf>, String>,
+        result: Result<Option<PathBuf>, ExportFailure>,
     },
     BootstrapResponderLoaded {
         result: std::io::Result<Arc<BootstrapPackageResponder>>,
@@ -569,14 +546,12 @@ pub(super) fn start_work<P>(
                 peer,
                 cut,
                 expected_id,
-                mode,
                 ticket,
             } => WorkCompletion::LiveCut {
                 peer,
                 expected_id,
-                mode,
                 ticket,
-                result: submit_live_cut(&node, *cut, mode, ticket),
+                result: node.submit_owned_sync_cut(*cut, ticket.owner),
                 took: started.elapsed(),
             },
             Work::LiveTransactions {
@@ -631,12 +606,12 @@ pub(super) fn start_work<P>(
                 height: head.height(),
                 result: node
                     .chain_store()
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| ExportFailure::Retry(error.to_string()))
                     .and_then(|chain| {
                         export_snapshot_package(&chain, head, &root, &|| {
                             node.export_short_of_room()
                         })
-                        .map_err(|error| error.to_string())
+                        .map_err(ExportFailure::from)
                     }),
             },
             Work::LoadBootstrapResponder { root } => WorkCompletion::BootstrapResponderLoaded {
@@ -664,6 +639,24 @@ pub(super) fn start_work<P>(
         let _ = completions.blocking_send(completion);
         drop(permit);
     });
+}
+
+#[derive(Debug)]
+pub(super) enum ExportFailure {
+    ContinuationRejected(String),
+    Retry(String),
+}
+
+impl From<SnapshotPackageExportError> for ExportFailure {
+    fn from(error: SnapshotPackageExportError) -> Self {
+        use tenrai_traidag_storage::{BootstrapContinuationExportError, SnapshotPackageWriteError};
+        match error {
+            SnapshotPackageExportError::Package(SnapshotPackageWriteError::Continuation(
+                BootstrapContinuationExportError::Continuation(reason),
+            )) => Self::ContinuationRejected(reason.to_string()),
+            other => Self::Retry(other.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ be positive and no greater than 256.
 | --- | --- | --- |
 | `worker_threads` | 2 | Threads of the API's own runtime; consensus, P2P and mining control keep theirs |
 | `blocking_threads` | 32 | Storage reads and the address index on that runtime |
+| `per_ip_private_submissions_per_second` | 4 | Private POSTs per direct peer when per-IP limits are on. A reverse proxy shares one budget. Burst is twice the rate, capped by the HTTP limits. |
 | `per_ip_requests_per_second`, `per_ip_request_burst` | 1000, 2000 | Per-address limit, 0 is off |
 | `per_ip_stream_slots` | 32 | Sockets per address, 0 is off |
 | `max_connections`, `per_ip_connections` | 2048, 256 | Open connections in total and per address |

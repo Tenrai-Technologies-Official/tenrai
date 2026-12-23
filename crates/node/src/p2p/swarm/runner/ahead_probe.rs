@@ -171,10 +171,12 @@ impl AheadProbe {
         }
     }
 
-    fn checked(&mut self, probe: u64) {
+    fn checked(&mut self, probe: u64) -> bool {
         if matches!(self.stage, Stage::Checking { probe: open, .. } if open == probe) {
             self.stage = Stage::Idle;
+            return true;
         }
+        false
     }
 }
 
@@ -305,12 +307,15 @@ pub(in crate::p2p::swarm) fn ahead_probe_failed(
 
 pub(super) fn ahead_checked(
     node: &NodeHost,
+    swarm: &mut Swarm<Behaviour>,
     state: &mut RunnerState,
     peer: PeerId,
     probe: u64,
     result: Result<AheadCut, HostError>,
 ) {
-    state.ahead_probe.checked(probe);
+    if !state.ahead_probe.checked(probe) {
+        return;
+    }
     match result {
         Ok(AheadCut::Verified(height)) => {
             let now = Instant::now();
@@ -331,9 +336,13 @@ pub(super) fn ahead_checked(
         // Another committee certified it; only the epoch-end bridges can show that set.
         Ok(AheadCut::OtherSet) => super::bridges::request_recovery_probe(state),
         Ok(AheadCut::Unchecked) => {}
-        Ok(AheadCut::Refused) | Err(_) => {
-            debug!(peer = %peer, "the cut a peer sent past its head did not verify");
-        }
+        Ok(AheadCut::Refused) => protocol_violation(
+            swarm,
+            state,
+            peer,
+            invalid_data("invalid ahead cut certificate"),
+        ),
+        Err(error) => debug!(peer = %peer, %error, "ahead check unavailable"),
     }
 }
 

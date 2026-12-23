@@ -75,8 +75,7 @@ impl PeerMessage {
             Self::GetCuts { .. } => 3,
             Self::GetWork { .. } => 6,
             Self::Ping(_) => 8,
-            Self::Cut(_)
-            | Self::CutInventory(_)
+            Self::CutInventory(_)
             | Self::WorkInventory(_)
             | Self::TransactionInventory(_)
             | Self::PrivateInventory(_)
@@ -92,8 +91,8 @@ impl PeerMessage {
         Some(tag)
     }
 
-    /// The encoded size ceiling after reading only a frame's tag. Keep full frames on the
-    /// lanes and in the directions that carry cut announcements or bodies.
+    /// The encoded size ceiling after reading only a frame's tag.
+    /// Only requested sync replies may carry full cuts.
     pub(in crate::p2p) fn frame_limit(
         tag: u8,
         lane: PeerLane,
@@ -140,7 +139,7 @@ impl PeerMessage {
             (_, true, 26) => private_ids(MAX_PRIVATE_FETCH_IDS),
             (PeerLane::Relay, false, 17) => MAX_TRANSACTION_RESPONSE_BYTES,
             (PeerLane::Relay, false, 24) => TAG + 1 + size_of::<u32>() + MAX_SNAPSHOT_BRIDGE_BYTES,
-            (PeerLane::Sync, false, 3) | (PeerLane::Relay, true, 4) => MAX_FRAME_BYTES,
+            (PeerLane::Sync, false, 3) => MAX_FRAME_BYTES,
             (PeerLane::Sync, false, 6) | (PeerLane::Relay, false, 19 | 21) | (_, false, 27) => {
                 MAX_WORK_FRAME_BYTES
             }

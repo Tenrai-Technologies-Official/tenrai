@@ -58,7 +58,8 @@ pub(crate) struct PrivateStatementRecord {
 pub(crate) struct PrivateStage {
     pool: Arc<Mutex<Tsp2PrivatePool>>,
     head: Arc<Mutex<tenrai_traidag::FinalizedHead>>,
-    verification: Arc<Mutex<tenrai_traidag::tsp2::Tsp2AdmissionVerifier>>,
+    verification: Arc<tenrai_traidag::tsp2::Tsp2AdmissionVerifier>,
+    slots: Arc<VerificationSlots>,
     #[cfg(test)]
     hooks: Arc<admission::tests::AdmissionTestHooks>,
     verifiers: Arc<Vec<(Tsp2Circuit, Tsp2Verifier)>>,
@@ -79,9 +80,10 @@ impl PrivateStage {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             head: Arc::new(Mutex::new(head)),
-            verification: Arc::new(Mutex::new(
-                tenrai_traidag::tsp2::Tsp2AdmissionVerifier::new(PROOF_CACHE_ENTRIES),
+            verification: Arc::new(tenrai_traidag::tsp2::Tsp2AdmissionVerifier::new(
+                PROOF_CACHE_ENTRIES,
             )),
+            slots: Arc::default(),
             #[cfg(test)]
             hooks: Arc::default(),
             pool: Arc::new(Mutex::new(Tsp2PrivatePool::new(
@@ -381,4 +383,21 @@ where
         exits: selection.exits,
         registrations,
     })
+}
+
+#[derive(Default)]
+struct VerificationSlots {
+    ordinary: Mutex<()>,
+    due: Mutex<()>,
+}
+
+impl VerificationSlots {
+    fn acquire(&self, due: bool) -> Result<MutexGuard<'_, ()>, CutEngineError> {
+        let slot = if due { &self.due } else { &self.ordinary };
+        match slot.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(CutEngineError::PrivateAdmissionBusy),
+        }
+    }
 }

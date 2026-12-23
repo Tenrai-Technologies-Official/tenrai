@@ -2,6 +2,7 @@
 //! Check the pinned schedule before spending resources on proof verification.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Mutex, MutexGuard};
 
 use tenrai_primitives::{Hash384, sha384_domain_hash};
 use tenrai_tsp2_verifier::{
@@ -123,7 +124,7 @@ impl VerifiedTsp2Proof {
         verifier: &Tsp2Verifier,
         instance: &Tsp2VerifierInstance,
         frame: &Tsp2ArtifactFrame,
-        cache: &mut Tsp2VerifiedProofCache,
+        cache: &Tsp2VerifiedProofCache,
     ) -> Result<Self, Tsp2ProofVerificationError> {
         let admissible = Admissible::check(instance, frame)?;
         cache.verify(verifier, admissible.statement_digest, frame.proof_bytes())?;
@@ -138,6 +139,10 @@ impl VerifiedTsp2Proof {
 /// so a cached answer is the answer every node computes; the oldest key leaves first at capacity.
 pub(crate) struct Tsp2VerifiedProofCache {
     capacity: usize,
+    entries: Mutex<ProofEntries>,
+}
+
+struct ProofEntries {
     order: VecDeque<Hash384>,
     keys: HashSet<Hash384>,
 }
@@ -146,15 +151,17 @@ impl Tsp2VerifiedProofCache {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            order: VecDeque::with_capacity(capacity),
-            keys: HashSet::with_capacity(capacity),
+            entries: Mutex::new(ProofEntries {
+                order: VecDeque::with_capacity(capacity),
+                keys: HashSet::with_capacity(capacity),
+            }),
         }
     }
 
     /// Verifies `proof` for `statement_digest` unless this pair verified before; only a verified
     /// pair is remembered.
     pub(crate) fn verify(
-        &mut self,
+        &self,
         verifier: &Tsp2Verifier,
         statement_digest: Hash384,
         proof: &[u8],
@@ -164,25 +171,35 @@ impl Tsp2VerifiedProofCache {
             TSP2_VERIFIED_PROOF_KEY_DOMAIN,
             &[statement_digest.as_bytes(), proof],
         );
-        if self.keys.contains(&key) {
+        if self.entries().keys.contains(&key) {
             return Ok(());
         }
         verifier.verify(proof, statement_digest.as_bytes())?;
         if self.capacity == 0 {
             return Ok(());
         }
-        if self.order.len() == self.capacity
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.keys.remove(&oldest);
+        let mut entries = self.entries();
+        if entries.keys.contains(&key) {
+            return Ok(());
         }
-        self.order.push_back(key);
-        self.keys.insert(key);
+        if entries.order.len() == self.capacity
+            && let Some(oldest) = entries.order.pop_front()
+        {
+            entries.keys.remove(&oldest);
+        }
+        entries.order.push_back(key);
+        entries.keys.insert(key);
         Ok(())
+    }
+
+    fn entries(&self) -> MutexGuard<'_, ProofEntries> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.order.len()
+        self.entries().order.len()
     }
 }

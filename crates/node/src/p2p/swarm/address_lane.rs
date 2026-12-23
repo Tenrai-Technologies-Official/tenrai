@@ -26,8 +26,8 @@ use tracing::debug;
 
 const DIGEST_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT: usize = 2;
-/// Peer knowledge is a bounded relay hint, as large as one full wire digest.
-const MAX_PEER_KNOWN_RECORDS: usize = 2 * MAX_RECORDS_PER_MESSAGE;
+const MAX_PEER_KNOWN_RECORDS: usize =
+    tenrai_primitives::params::staking::MAX_VALIDATOR_RECORDS as usize;
 
 pub(super) type CommitteeLoaded = Option<ActiveCommittee>;
 
@@ -81,6 +81,16 @@ impl PeerRecords {
         self.known
             .get(&record.validator_id())
             .is_none_or(|sequence| *sequence < record.sequence())
+    }
+
+    fn next_push(&self, records: &[Arc<AddressRecord>]) -> (Vec<AddressRecord>, bool) {
+        let mut missing = records.iter().filter(|record| self.lacks(record));
+        let batch = missing
+            .by_ref()
+            .take(MAX_RECORDS_PER_MESSAGE)
+            .map(|record| AddressRecord::clone(record))
+            .collect();
+        (batch, missing.next().is_some())
     }
 }
 
@@ -161,12 +171,8 @@ impl AddressGossip {
                 self.pending_push = true;
                 continue;
             }
-            let lacking = records
-                .iter()
-                .filter(|record| state.lacks(record))
-                .take(MAX_RECORDS_PER_MESSAGE)
-                .map(|record| AddressRecord::clone(record))
-                .collect::<Vec<_>>();
+            let (lacking, more) = state.next_push(&records);
+            self.pending_push |= more;
             if lacking.is_empty() {
                 continue;
             }

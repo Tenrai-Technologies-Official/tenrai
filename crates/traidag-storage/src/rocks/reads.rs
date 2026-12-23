@@ -648,12 +648,14 @@ impl TraiDagStore {
         _guard: std::sync::MutexGuard<'_, ()>,
     ) -> Result<(), StoreError> {
         let started = std::time::Instant::now();
+        // A synced write covers earlier WAL entries. An empty batch needs an explicit flush.
+        self.logged.swap(false, Ordering::AcqRel);
+        if batch.is_empty() {
+            return self.flush_wal_holding(started.duration_since(requested), started);
+        }
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        // A synced write puts everything logged before it on disk as well.
-        self.logged.swap(false, Ordering::AcqRel);
-        // An empty batch cannot guarantee a WAL sync.
-        let covered = (!batch.is_empty()).then(|| self.db.latest_sequence_number());
+        let covered = self.db.latest_sequence_number();
         let synced = durability_test_hook()
             .and_then(|()| self.db.write_opt(batch, &options).map_err(StoreError::from));
         if let Err(error) = synced {
@@ -662,9 +664,7 @@ impl TraiDagStore {
             self.logged.store(true, Ordering::Release);
             return Err(error);
         }
-        if let Some(covered) = covered {
-            self.durable_through.fetch_max(covered, Ordering::AcqRel);
-        }
+        self.durable_through.fetch_max(covered, Ordering::AcqRel);
         self.note_slow_sync(
             started.duration_since(requested),
             started.elapsed(),

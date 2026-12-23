@@ -99,7 +99,7 @@ impl<'a, R: NodeReader> PatriciaOverlay<'a, R> {
                     left,
                     right,
                 } => {
-                    if node_depth != depth {
+                    if node_depth != depth || depth >= KEY_BITS {
                         return Err(MapError::PathMismatch);
                     }
                     current = if key_bit(&key, depth) {

@@ -21,6 +21,28 @@ fn record(validator: u8, sequence: u64) -> AddressRecord {
 }
 
 #[test]
+fn address_push_drains_a_full_committee_in_bounded_batches() {
+    let records = (0..=u8::MAX)
+        .map(|id| Arc::new(record(id, 1)))
+        .collect::<Vec<_>>();
+    for size in [64_usize, 128, 129, 205, 255, 256] {
+        let mut state = PeerRecords::default();
+        let mut sent = 0;
+        for _ in 0..size.div_ceil(MAX_RECORDS_PER_MESSAGE) {
+            let (batch, more) = state.next_push(&records[..size]);
+            assert_eq!(batch.len(), (size - sent).min(MAX_RECORDS_PER_MESSAGE));
+            sent += batch.len();
+            assert_eq!(more, sent < size);
+            for entry in batch {
+                assert!(state.lacks(&entry));
+                state.holds(&entry);
+            }
+        }
+        assert_eq!(state.next_push(&records[..size]), (vec![], false));
+    }
+}
+
+#[test]
 fn a_peer_lacks_only_what_is_newer_than_it_holds() {
     let mut peer = PeerRecords::default();
     let first = record(1, 5);

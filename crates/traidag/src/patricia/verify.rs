@@ -1,5 +1,5 @@
 use super::{
-    Child, Key, Node, PatriciaConfig, Proof, branch_hash, common_prefix_len, empty_root,
+    Child, KEY_BITS, Key, Node, PatriciaConfig, Proof, branch_hash, common_prefix_len, empty_root,
     extension_hash, key_bit, leaf_hash,
 };
 use tenrai_primitives::Hash384;
@@ -53,7 +53,7 @@ pub fn proven_root(
                 }
             }
             Node::Branch { depth: d, .. } => {
-                if *d != depth || last {
+                if *d != depth || depth >= KEY_BITS || last {
                     return None;
                 }
                 depth = d + 1;
@@ -64,7 +64,8 @@ pub fn proven_root(
                 path,
                 ..
             } => {
-                if *start != depth || *length == 0 {
+                let end = start.checked_add(*length)?;
+                if *start != depth || *length == 0 || end > KEY_BITS {
                     return None;
                 }
                 let shared = common_prefix_len(path, &key, *start).min(*length);
@@ -76,7 +77,7 @@ pub fn proven_root(
                 } else if last {
                     return None;
                 }
-                depth = start + length;
+                depth = end;
             }
         }
     }

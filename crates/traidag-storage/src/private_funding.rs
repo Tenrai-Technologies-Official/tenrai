@@ -248,9 +248,8 @@ impl PrivateFundingFacts {
                     .tsp2_parameters()
                     .private_profile()
                     .ok_or(CompactWorkError::Invalid)?;
-                let frame =
-                    Tsp2EnterFrame::from_canonical_bytes(bytes, private.max_proof_bytes(), limits)
-                        .map_err(|_| CompactWorkError::Invalid)?;
+                let frame = Tsp2EnterFrame::from_profile_bytes(bytes, private, limits)
+                    .map_err(|_| CompactWorkError::Invalid)?;
                 if frame.statement().digest() != statement_digest
                     || frame.statement().prefix().fee_atoms != self.fee_atoms
                     || frame.statement().entered_atoms() != self.input_total

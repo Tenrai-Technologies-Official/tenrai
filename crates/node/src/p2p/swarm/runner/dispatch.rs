@@ -23,7 +23,7 @@ use super::super::{
     session::{Deferred, WorkSyncRequest, WorkTicket},
     sync_rate::{MIN_OWED_BODIES, shares},
     waiting_transactions::WaitingTransactions,
-    work::{CutApplyMode, Work, start_work},
+    work::{Work, start_work},
 };
 
 mod live_work;
@@ -167,24 +167,16 @@ pub(super) fn apply_ready_cut(
         .get_mut(&peer)
         .map(super::super::session::PeerSession::take_ready_cut)
         .unwrap_or(super::super::session::ReadyCut::Waiting);
-    let (ready, mode, ticket) = match ready {
-        super::super::session::ReadyCut::Ready(ready) => {
-            let ticket = state
-                .sessions
-                .get(&peer)
-                .and_then(super::super::session::PeerSession::applying_ticket);
-            (ready, CutApplyMode::Sync, ticket)
-        }
-        super::super::session::ReadyCut::Stale(ready) => {
-            let ticket = state
-                .sessions
-                .get(&peer)
-                .and_then(super::super::session::PeerSession::applying_ticket);
-            (ready, CutApplyMode::HistoricalSync, ticket)
-        }
+    let ready = match ready {
+        super::super::session::ReadyCut::Ready(cut)
+        | super::super::session::ReadyCut::Stale(cut) => cut,
         super::super::session::ReadyCut::Waiting => return,
     };
-    let Some(ticket) = ticket else {
+    let Some(ticket) = state
+        .sessions
+        .get(&peer)
+        .and_then(super::super::session::PeerSession::applying_ticket)
+    else {
         return;
     };
     if state.active_sync_stage != Some(ticket) {
@@ -202,8 +194,7 @@ pub(super) fn apply_ready_cut(
             peer,
             cut: Box::new(ready),
             expected_id,
-            mode,
-            ticket: Some(ticket),
+            ticket,
         },
         permit,
         work.completions.clone(),

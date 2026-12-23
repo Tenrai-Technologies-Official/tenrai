@@ -64,9 +64,10 @@ struct Session<'a, S> {
     spent_empty: Option<Hash384>,
     vardiff: Vardiff,
     shares: TokenBucket,
+    checks: TokenBucket,
     requests: TokenBucket,
     judge: ShareJudge,
-    /// The last checked share was valid; such a session leaves the shared budgets alone.
+    /// Only unproven workers spend the guessing budget.
     proven: bool,
     ended: Option<String>,
 }
@@ -246,6 +247,7 @@ where
             found_block: false,
             spent_empty: None,
             vardiff: Vardiff::new(bridge.vardiff.clone(), now),
+            checks: bridge.admission.session_checks(),
             shares: TokenBucket::per_minute(
                 &bridge.vardiff.shares_per_minute(),
                 SESSION_SHARE_BURST,

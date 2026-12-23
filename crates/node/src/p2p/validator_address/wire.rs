@@ -15,7 +15,7 @@ use tenrai_primitives::{
 };
 
 pub(crate) const MAX_RECORDS_PER_MESSAGE: usize = 64;
-const MAX_DIGEST_ENTRIES: usize = 2 * MAX_RECORDS_PER_MESSAGE;
+pub(super) const MAX_DIGEST_ENTRIES: usize = 2 * MAX_RECORDS_PER_MESSAGE;
 const MAX_MESSAGE_BYTES: usize = 2 + MAX_RECORDS_PER_MESSAGE * (2 + MAX_RECORD_BYTES);
 
 const DIGEST: u8 = 1;
@@ -35,20 +35,23 @@ pub(crate) enum AddressResponse {
 }
 
 impl AddressRequest {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
         let mut writer = Writer::default();
         match self {
             Self::Digest(entries) => {
                 writer.u8(DIGEST);
-                writer.u8(u8::try_from(entries.len()).expect("digests are bounded"));
+                if entries.len() > MAX_DIGEST_ENTRIES {
+                    return Err(malformed());
+                }
+                writer.u8(u8::try_from(entries.len()).map_err(|_| malformed())?);
                 for (validator, sequence) in entries {
                     writer.bytes(validator.as_bytes());
                     writer.u64(*sequence);
                 }
             }
-            Self::Records(records) => write_records(&mut writer, records),
+            Self::Records(records) => write_records(&mut writer, records)?,
         }
-        writer.finish()
+        Ok(writer.finish())
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
@@ -78,13 +81,13 @@ impl AddressRequest {
 }
 
 impl AddressResponse {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
         let mut writer = Writer::default();
         match self {
-            Self::Records(records) => write_records(&mut writer, records),
+            Self::Records(records) => write_records(&mut writer, records)?,
             Self::Done => writer.u8(DONE),
         }
-        writer.finish()
+        Ok(writer.finish())
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
@@ -101,14 +104,18 @@ impl AddressResponse {
     }
 }
 
-fn write_records(writer: &mut Writer, records: &[AddressRecord]) {
+fn write_records(writer: &mut Writer, records: &[AddressRecord]) -> io::Result<()> {
+    if records.len() > MAX_RECORDS_PER_MESSAGE {
+        return Err(malformed());
+    }
     writer.u8(RECORDS);
-    writer.u8(u8::try_from(records.len()).expect("record batches are bounded"));
+    writer.u8(u8::try_from(records.len()).map_err(|_| malformed())?);
     for record in records {
         let bytes = record.encode();
-        writer.u16(u16::try_from(bytes.len()).expect("records are bounded"));
+        writer.u16(u16::try_from(bytes.len()).map_err(|_| malformed())?);
         writer.bytes(&bytes);
     }
+    Ok(())
 }
 
 fn read_records(reader: &mut Reader<'_>) -> io::Result<Vec<AddressRecord>> {
@@ -181,7 +188,7 @@ impl Codec for AddressCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let payload = request.encode();
+        let payload = request.encode()?;
         let bytes = payload.len() + FRAME_LENGTH_BYTES;
         write_frame(io, payload, MAX_MESSAGE_BYTES).await?;
         self.metrics.record_tx(MessageClass::PeerExchange, bytes);
@@ -197,7 +204,7 @@ impl Codec for AddressCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let payload = response.encode();
+        let payload = response.encode()?;
         let bytes = payload.len() + FRAME_LENGTH_BYTES;
         write_frame(io, payload, MAX_MESSAGE_BYTES).await?;
         self.metrics.record_tx(MessageClass::PeerExchange, bytes);

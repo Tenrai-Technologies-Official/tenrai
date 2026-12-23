@@ -92,7 +92,7 @@ pub fn private_funding_application_records(
             .tsp2_parameters()
             .private_profile()
             .ok_or(PrivateFundingHistoryError::Inconsistent)?;
-        let frame = Tsp2EnterFrame::from_canonical_bytes(bytes, profile.max_proof_bytes(), limits)
+        let frame = Tsp2EnterFrame::from_profile_bytes(bytes, profile, limits)
             .map_err(|_| PrivateFundingHistoryError::Inconsistent)?;
         if frame.statement().digest() != enter.statement_digest
             || frame.inputs().body().inputs() != enter.inputs

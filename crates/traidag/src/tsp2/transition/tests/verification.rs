@@ -119,7 +119,7 @@ fn the_laboratory_artifact_verifies_through_the_node_parser() {
         "the node derives the laboratory's public input"
     );
     let verifier = verifier();
-    let mut cache = Tsp2VerifiedProofCache::new(4);
+    let cache = Tsp2VerifiedProofCache::new(4);
     cache
         .verify(&verifier, frame.statement().digest(), frame.proof_bytes())
         .expect("the laboratory proof verifies for its statement");
@@ -142,7 +142,7 @@ fn the_laboratory_artifact_verifies_through_the_node_parser() {
     );
     assert_eq!(cache.len(), 1, "a refused proof is not remembered");
 
-    let mut nothing = Tsp2VerifiedProofCache::new(0);
+    let nothing = Tsp2VerifiedProofCache::new(0);
     nothing
         .verify(&verifier, frame.statement().digest(), frame.proof_bytes())
         .expect("the laboratory proof verifies");
@@ -154,7 +154,7 @@ fn a_warm_transfer_proof_cache_refuses_every_other_circuit() {
     let frame = laboratory_frame(PROOF);
     let digest = frame.statement().digest();
     let transfer = verifier();
-    let mut warm = Tsp2VerifiedProofCache::new(1);
+    let warm = Tsp2VerifiedProofCache::new(1);
     warm.verify(&transfer, digest, frame.proof_bytes())
         .expect("the transfer proof warms the cache");
 
@@ -163,8 +163,8 @@ fn a_warm_transfer_proof_cache_refuses_every_other_circuit() {
             continue;
         }
         let foreign = Tsp2Verifier::pinned(circuit).expect("the release carries its pinned key");
-        let mut cold = Tsp2VerifiedProofCache::new(1);
-        for cache in [&mut cold, &mut warm] {
+        let cold = Tsp2VerifiedProofCache::new(1);
+        for cache in [&cold, &warm] {
             let result = cache.verify(&foreign, digest, frame.proof_bytes());
             assert!(
                 matches!(result, Err(Tsp2VerifyError::Rejected(_))),
@@ -198,7 +198,7 @@ fn a_warm_transfer_proof_cache_refuses_every_other_circuit() {
 #[test]
 fn a_transfer_capability_refuses_another_circuit_before_proof_decoding() {
     let (instance, frame) = case(0x45, q1_schedule(FRAME_PROOF_BYTES), &[0]);
-    let mut cache = Tsp2VerifiedProofCache::new(1);
+    let cache = Tsp2VerifiedProofCache::new(1);
     for circuit in Tsp2Circuit::ALL {
         if circuit == Tsp2Circuit::Transfer {
             continue;
@@ -206,7 +206,7 @@ fn a_transfer_capability_refuses_another_circuit_before_proof_decoding() {
         let foreign = Tsp2Verifier::pinned(circuit).expect("the release carries its pinned key");
         for result in [
             VerifiedTsp2Proof::verify(&foreign, &instance, &frame),
-            VerifiedTsp2Proof::verify_cached(&foreign, &instance, &frame, &mut cache),
+            VerifiedTsp2Proof::verify_cached(&foreign, &instance, &frame, &cache),
         ] {
             assert!(
                 matches!(
@@ -282,10 +282,10 @@ fn a_proof_above_the_schedule_limit_is_refused_before_verification() {
 #[test]
 fn a_proof_of_another_statement_is_rejected_at_verification() {
     let (instance, frame) = case(0x45, q1_schedule(FRAME_PROOF_BYTES), PROOF);
-    let mut cache = Tsp2VerifiedProofCache::new(4);
+    let cache = Tsp2VerifiedProofCache::new(4);
     for result in [
         VerifiedTsp2Proof::verify(&verifier(), &instance, &frame),
-        VerifiedTsp2Proof::verify_cached(&verifier(), &instance, &frame, &mut cache),
+        VerifiedTsp2Proof::verify_cached(&verifier(), &instance, &frame, &cache),
     ] {
         assert!(
             matches!(

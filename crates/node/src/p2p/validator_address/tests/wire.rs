@@ -23,17 +23,26 @@ fn digests_and_records_cross_the_wire_unchanged() {
     let push = AddressRequest::Records(vec![record(1), record(2)]);
     let answer = AddressResponse::Records(vec![record(3)]);
 
-    assert_eq!(AddressRequest::decode(&digest.encode()).unwrap(), digest);
-    assert_eq!(AddressRequest::decode(&push.encode()).unwrap(), push);
-    assert_eq!(AddressResponse::decode(&answer.encode()).unwrap(), answer);
     assert_eq!(
-        AddressResponse::decode(&AddressResponse::Done.encode()).unwrap(),
+        AddressRequest::decode(&digest.encode().unwrap()).unwrap(),
+        digest
+    );
+    assert_eq!(
+        AddressRequest::decode(&push.encode().unwrap()).unwrap(),
+        push
+    );
+    assert_eq!(
+        AddressResponse::decode(&answer.encode().unwrap()).unwrap(),
+        answer
+    );
+    assert_eq!(
+        AddressResponse::decode(&AddressResponse::Done.encode().unwrap()).unwrap(),
         AddressResponse::Done
     );
 }
 
 #[test]
-fn a_full_committee_fits_into_one_frame() {
+fn a_full_record_batch_fits_into_one_frame() {
     let one = record(5).encode().len();
 
     assert!(2 + MAX_RECORDS_PER_MESSAGE * (2 + one) <= MAX_MESSAGE_BYTES);
@@ -44,11 +53,21 @@ fn a_full_committee_fits_into_one_frame() {
 fn oversized_or_unknown_messages_are_refused() {
     let mut digest = vec![DIGEST, u8::try_from(MAX_DIGEST_ENTRIES + 1).unwrap()];
     digest.extend(std::iter::repeat_n(0, (MAX_DIGEST_ENTRIES + 1) * 56));
-    let mut trailing = AddressResponse::Done.encode();
+    let mut trailing = AddressResponse::Done.encode().unwrap();
     trailing.push(0);
 
     assert!(AddressRequest::decode(&digest).is_err());
     assert!(AddressRequest::decode(&[DONE]).is_err());
     assert!(AddressResponse::decode(&[DIGEST, 0]).is_err());
     assert!(AddressResponse::decode(&trailing).is_err());
+    for size in [MAX_DIGEST_ENTRIES + 1, 256] {
+        assert!(
+            AddressRequest::Digest(vec![(Hash384::ZERO, 1); size])
+                .encode()
+                .is_err()
+        );
+    }
+    let oversized = vec![record(1); MAX_RECORDS_PER_MESSAGE + 1];
+    assert!(AddressRequest::Records(oversized.clone()).encode().is_err());
+    assert!(AddressResponse::Records(oversized).encode().is_err());
 }

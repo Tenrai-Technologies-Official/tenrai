@@ -17,6 +17,10 @@ pub(crate) struct ClientLimits {
     pub(crate) per_ip: u32,
 }
 
+// Leave room for several retarget windows while a new worker settles.
+const CHECKS_PER_MINUTE: u64 = 240;
+const CHECK_BURST: u32 = 48;
+
 pub(crate) struct ClientAdmission {
     limits: ClientLimits,
     state: Mutex<ClientState>,
@@ -29,6 +33,7 @@ struct ClientState {
     free_prefixes: BTreeSet<u16>,
     connects: IpBuckets,
     verification: IpBuckets,
+    checks: IpBuckets,
 }
 
 #[derive(Default)]
@@ -59,6 +64,7 @@ impl ClientAdmission {
         let verification_burst = SESSION_SHARE_BURST.checked_mul(limits.per_ip)?;
         TokenBucket::per_minute(&verification_per_minute, verification_burst)?;
         TokenBucket::per_minute_count(u64::from(limits.per_ip), limits.per_ip)?;
+        Self::check_bucket(limits.per_ip)?;
         let last_prefix = u16::try_from(limits.total.checked_sub(1)?).ok()?;
         Some(Arc::new(Self {
             limits,
@@ -67,6 +73,7 @@ impl ClientAdmission {
                 free_prefixes: (0..=last_prefix).collect(),
                 connects: IpBuckets::default(),
                 verification: IpBuckets::default(),
+                checks: IpBuckets::default(),
             }),
             verification_per_minute,
             verification_burst,
@@ -96,6 +103,32 @@ impl ClientAdmission {
             key,
             prefix,
         })
+    }
+
+    fn check_bucket(workers: u32) -> Option<TokenBucket> {
+        TokenBucket::per_minute_count(
+            CHECKS_PER_MINUTE * u64::from(workers),
+            CHECK_BURST.checked_mul(workers)?,
+        )
+    }
+
+    pub(crate) fn session_checks(&self) -> TokenBucket {
+        Self::check_bucket(1).expect("validated check limit")
+    }
+
+    pub(crate) fn take_check(&self, ip: IpAddr, session: &mut TokenBucket) -> bool {
+        if !session.allow() {
+            return false;
+        }
+        if self.state.lock().is_ok_and(|mut state| {
+            state
+                .checks
+                .allow(client_key(ip), || Self::check_bucket(self.limits.per_ip))
+        }) {
+            return true;
+        }
+        session.refund();
+        false
     }
 
     pub(crate) fn take_verification(&self, ip: IpAddr) -> bool {

@@ -536,14 +536,9 @@ impl MultisigPackage {
         if self.signatures.len() > maximum {
             return Err(MultisigError::Package);
         }
-        let mut previous = None;
+        validate_signature_order(&self.signatures, self.descriptor.policy().threshold())?;
         for signature in &self.signatures {
-            let key = signature_key(signature);
-            if previous.is_some_and(|previous| previous >= key) {
-                return Err(MultisigError::Package);
-            }
             self.verify_signature(signature)?;
-            previous = Some(key);
         }
         self.fee()?;
         Ok(())
@@ -718,6 +713,29 @@ fn validate_witness_profile(
             .any(|(member_lock, public_key)| *member_lock != SpendLock::for_mldsa65(public_key))
     {
         return Err(MultisigError::Package);
+    }
+    Ok(())
+}
+
+fn validate_signature_order(
+    signatures: &[PackageSignature],
+    threshold: u8,
+) -> Result<(), MultisigError> {
+    let mut previous = None;
+    let mut count = 0_usize;
+    for signature in signatures {
+        let key = signature_key(signature);
+        if previous.is_some_and(|last| last >= key) {
+            return Err(MultisigError::Package);
+        }
+        if previous.is_some_and(|(input, _)| input != key.0) {
+            count = 0;
+        }
+        count += 1;
+        if count > usize::from(threshold) {
+            return Err(MultisigError::Package);
+        }
+        previous = Some(key);
     }
     Ok(())
 }

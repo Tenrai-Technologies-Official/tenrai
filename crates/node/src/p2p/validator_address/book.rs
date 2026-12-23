@@ -188,9 +188,11 @@ impl AddressBook {
     }
 
     pub(crate) fn digest(&self) -> Vec<(Hash384, u64)> {
+        // Older peers reject longer digests.
         self.lock()
             .records
             .values()
+            .take(super::wire::MAX_DIGEST_ENTRIES)
             .map(|record| (record.validator_id(), record.sequence()))
             .collect()
     }

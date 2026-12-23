@@ -34,6 +34,7 @@ pub(crate) struct ApiState {
     pub(crate) identity: Arc<String>,
     pub(crate) admission: RpcAdmission,
     pub(crate) request_limiter: RequestRateLimiter,
+    pub(crate) private_limiter: RequestRateLimiter,
     pub(crate) stream_limiter: StreamLimiter,
     pub(crate) feed: Arc<Feed>,
     pub(crate) chain: ChainStore,

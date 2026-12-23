@@ -393,3 +393,128 @@ impl OrderedIndexNodeReader for RawReader {
         Ok(self.nodes.get(&id).cloned())
     }
 }
+
+#[test]
+fn batch_rewrites_keep_the_same_root_and_reachable_nodes_under_pressure() {
+    let store = OrderedIndexMemoryNodeStore::default();
+    let index = index();
+    let build = |max_nodes| {
+        let limits = OrderedIndexOverlayLimits {
+            max_nodes,
+            max_operations: 512,
+        };
+        let mut batch = index.overlay_with_limits(&store, limits).unwrap();
+        for n in 0..256_u16 {
+            batch
+                .insert(n.to_be_bytes().to_vec(), b"value".to_vec())
+                .unwrap();
+            assert!(batch.node_count() <= max_nodes);
+        }
+        for n in (0..256_u16).step_by(2) {
+            assert!(batch.remove(&n.to_be_bytes()).unwrap().is_some());
+        }
+        batch.finish().unwrap()
+    };
+    let expected = build(ORDERED_INDEX_MAX_UPDATE_NODES);
+    let compact = build(528);
+    assert_eq!(compact, expected);
+    assert_eq!(compact.node_count(), 255);
+    let mut store = store;
+    let advanced = commit(&index, &mut store, &compact);
+    for n in 0..256_u16 {
+        assert_eq!(
+            advanced.get(&store, &n.to_be_bytes()).unwrap().is_some(),
+            n % 2 == 1
+        );
+    }
+}
+
+#[test]
+fn compaction_preserves_the_node_and_operation_limits() {
+    let store = OrderedIndexMemoryNodeStore::default();
+    let index = index();
+    let mut batch = index
+        .overlay_with_limits(
+            &store,
+            OrderedIndexOverlayLimits {
+                max_nodes: 1,
+                max_operations: 2,
+            },
+        )
+        .unwrap();
+    batch.insert(vec![1], vec![1]).unwrap();
+    let root = batch.root();
+    assert_eq!(
+        batch.insert(vec![2], vec![2]),
+        Err(OrderedIndexError::UpdateLimit)
+    );
+    assert_eq!(batch.remove(&[1]), Err(OrderedIndexError::UpdateLimit));
+    assert_eq!(batch.finish().unwrap().root(), root);
+}
+
+#[test]
+fn a_full_update_matches_smaller_commits_at_the_standard_limit() {
+    let index = index();
+    let mut store = OrderedIndexMemoryNodeStore::default();
+    let mut expected = index.clone();
+    let keys: Vec<_> = (0..ORDERED_INDEX_MAX_UPDATE_OPERATIONS as u32)
+        .map(|n| n.reverse_bits().to_be_bytes().to_vec())
+        .collect();
+    for group in keys.chunks(64) {
+        let mut batch = expected.overlay(&store);
+        for key in group {
+            batch.insert(key.clone(), Vec::new()).unwrap();
+        }
+        let update = batch.finish().unwrap();
+        expected = commit(&expected, &mut store, &update);
+    }
+
+    let empty = OrderedIndexMemoryNodeStore::default();
+    let mut batch = index.overlay(&empty);
+    let mut previous = 0;
+    let mut compacted = false;
+    for key in keys {
+        batch.insert(key, Vec::new()).unwrap();
+        compacted |= batch.node_count() < previous;
+        previous = batch.node_count();
+    }
+    let update = batch.finish().unwrap();
+    assert!(compacted);
+    assert_eq!(update.root(), expected.root());
+    assert_eq!(
+        update.node_count(),
+        2 * ORDERED_INDEX_MAX_UPDATE_OPERATIONS - 1
+    );
+}
+
+#[test]
+fn restoring_stored_work_entries_keeps_the_same_update_after_compaction() {
+    let config = OrderedIndexConfig::new(crate::settlement::SETTLEMENT_MEMBER_INDEX_DOMAIN, 48, 0);
+    assert!(crate::settlement::work_index(config));
+    let index = OrderedIndex::new(config).unwrap();
+    let mut store = OrderedIndexMemoryNodeStore::default();
+    let mut seed = index.overlay(&store);
+    for n in 0..64 {
+        seed.insert(vec![n; 48], Vec::new()).unwrap();
+    }
+    let update = seed.finish().unwrap();
+    let stored = commit(&index, &mut store, &update);
+    let build = |max_nodes| {
+        let limits = OrderedIndexOverlayLimits {
+            max_nodes,
+            max_operations: 128,
+        };
+        let mut batch = stored.overlay_with_limits(&store, limits).unwrap();
+        for n in (0..64).step_by(2) {
+            assert!(batch.remove(&[n; 48]).unwrap().is_some());
+        }
+        for n in (0..64).step_by(2) {
+            batch.insert(vec![n; 48], Vec::new()).unwrap();
+        }
+        batch.finish().unwrap()
+    };
+    let compact = build(128);
+    assert_eq!(compact, build(ORDERED_INDEX_MAX_UPDATE_NODES));
+    assert_eq!(compact.root(), stored.root());
+    assert!(compact.node_count() > 0);
+}

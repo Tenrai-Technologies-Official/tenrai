@@ -167,9 +167,9 @@ fn frame_identity(
     }
     // The native class codecs reject all other statement shapes, capsule mismatches, oversized
     // proofs, noncanonical transaction bodies and trailing bytes.
-    if let Ok(frame) = Tsp2EnterFrame::from_canonical_bytes(
+    if let Ok(frame) = Tsp2EnterFrame::from_profile_bytes(
         &bytes,
-        profile.max_proof_bytes(),
+        profile,
         rules
             .genesis()
             .execution_rules()

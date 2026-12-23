@@ -149,7 +149,28 @@ pub(super) fn class_wallet() -> ClassWallet {
 /// The ENTER of the vector with `outputs` notes.
 pub(super) fn prepared_enter(wallet: &ClassWallet, outputs: usize) -> Tsp2PreparedEnter {
     let fee = covering_fee(wallet.fixture.schedule);
-    let inputs = enter_inputs(outputs, fee);
+    prepare_with_inputs(wallet, outputs, &enter_inputs(outputs, fee))
+}
+
+#[test]
+fn enter_plan_order_does_not_change_the_signed_statement() {
+    let wallet = class_wallet();
+    let canonical = prepared_enter(&wallet, 1);
+    let mut reversed = enter_inputs(1, canonical.fee_atoms());
+    reversed.reverse();
+    let other = prepare_with_inputs(&wallet, 1, &reversed);
+    assert_eq!(other.statement_digest(), canonical.statement_digest());
+    let body = other
+        .transaction_body(Hash384([7; 48]), enter_transaction_limits())
+        .unwrap();
+    assert_eq!(body.inputs(), &[reversed[1].0, reversed[0].0]);
+}
+
+fn prepare_with_inputs(
+    wallet: &ClassWallet,
+    outputs: usize,
+    inputs: &[(OutPoint, u128)],
+) -> Tsp2PreparedEnter {
     let recipients = [&wallet.sender_path, &wallet.receiver_path];
     let notes: Vec<_> = (0..outputs)
         .map(|index| (recipients[index], ENTER_VALUES[index]))
@@ -160,7 +181,7 @@ pub(super) fn prepared_enter(wallet: &ClassWallet, outputs: usize) -> Tsp2Prepar
             suite(),
             &wallet.fixture.schedule.canonical_bytes(),
             &Tsp2EnterPlan {
-                inputs: &inputs,
+                inputs,
                 notes: &notes,
                 valid_from_height: VALID_FROM,
                 valid_until_height: VALID_UNTIL,
