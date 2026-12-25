@@ -4104,7 +4104,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tenrai-aivm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "tenrai-primitives",
  "tenrai-tvcm",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-auth"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-client-api"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "hex",
  "serde",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-metrics"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "hyper-util",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-miner"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-mining"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "bytes",
@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-multisig"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "tenrai-auth",
  "tenrai-primitives",
@@ -4235,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-node"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-platform"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "libc",
  "rusqlite",
@@ -4289,7 +4289,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-primitives"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bech32",
  "hex",
@@ -4301,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-release"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-stratum-bridge"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -4347,14 +4347,14 @@ dependencies = [
 
 [[package]]
 name = "tenrai-tenq"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "tenrai-tenq-wasm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-traidag"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "hex",
  "num-bigint",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-traidag-storage"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "rand_core 0.6.4",
@@ -4404,7 +4404,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-transport"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "rcgen",
  "reqwest",
@@ -4418,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-tsp2-verifier"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bincode",
  "serde",
@@ -4429,14 +4429,14 @@ dependencies = [
 
 [[package]]
 name = "tenrai-tvcm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "tenrai-wallet"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bip39",
  "futures-util",
@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-wallet-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-wasm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bip39",
  "getrandom 0.2.17",
@@ -4521,7 +4521,7 @@ dependencies = [
 
 [[package]]
 name = "tenrai-wire"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "tenrai-auth",
  "tenrai-primitives",
@@ -4530,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "tenraid"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
