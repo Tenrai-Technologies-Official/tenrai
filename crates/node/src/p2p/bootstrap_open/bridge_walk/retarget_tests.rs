@@ -1,5 +1,7 @@
 use super::*;
-use crate::chain::engine::tests::manifest;
+use crate::chain::engine::tests::{manifest, validator_endpoint};
+use tenrai_auth::MlDsa65KeygenSeed;
+use tenrai_traidag::{ActiveValidator, CommitteeLimits};
 
 fn state() -> RetargetState {
     RetargetState {
@@ -10,7 +12,9 @@ fn state() -> RetargetState {
         resume_hint: None,
         verified_resume_target: false,
         verified_package_failed: false,
-        _memory: None,
+        peers: 1,
+        members: 0,
+        memory: None,
     }
 }
 
@@ -108,27 +112,71 @@ fn an_old_active_store_hint_cannot_enable_retries_for_an_ineligible_replacement(
     assert!(state.resumes_verified_target());
 }
 
-#[test]
-fn retained_committee_context_has_a_physical_reservation_beyond_hint_file_bytes() {
-    let path = std::path::Path::new("unused-source-only-fixture");
+fn source_only_store() -> RecoveryStore<'static> {
     let (rules, genesis) = manifest().build().unwrap();
-    let store = RecoveryStore {
-        data_dir: path,
+    RecoveryStore {
+        data_dir: std::path::Path::new("unused-source-only-fixture"),
         rules,
         genesis,
         storage_config: StorageConfig::full(7).unwrap(),
+    }
+}
+
+#[test]
+fn the_retained_context_is_reserved_for_the_committees_a_chain_seats() {
+    let store = source_only_store();
+    let bytes = |peers, members| retained_context_bytes(&store, peers, members).unwrap();
+    let (few, most) = (
+        bytes(MAX_PINNED_SNAPSHOT_PEERS, 5),
+        bytes(MAX_PINNED_SNAPSHOT_PEERS, 256),
+    );
+    // Every configured peer may name a target of its own, with the committees of its last links.
+    let named = |members: u64| {
+        members * 8_192 * KEPT_BRIDGE_COMMITTEES as u64 * 2 * MAX_PINNED_SNAPSHOT_PEERS as u64
     };
-    let three = retained_context_bytes(&store, 3).unwrap();
-    let bytes = retained_context_bytes(&store, MAX_PINNED_SNAPSHOT_PEERS).unwrap();
-    println!("bootstrap retained context reservation: peers3={three} bytes, peers48={bytes} bytes");
-    assert!(three < bytes);
-    assert_eq!((three - (8 << 20)) / 22, (bytes - (8 << 20)) / 67);
-    assert!(retained_context_bytes(&store, 0).is_err());
-    assert!(retained_context_bytes(&store, MAX_PINNED_SNAPSHOT_PEERS + 1).is_err());
-    let committees = u64::from(rules.widest_committee_limits().max_active_validators)
-        * 8_192
-        * KEPT_BRIDGE_COMMITTEES as u64
-        * MAX_PINNED_SNAPSHOT_PEERS as u64;
-    assert!(bytes > committees);
-    assert!(bytes > 4_096);
+    assert!(few > named(5) && most > named(256));
+    assert!(few < 256 << 20, "five validators reserve {few} bytes");
+    assert!(most < 2 << 30, "a full committee reserves {most} bytes");
+    assert!(bytes(3, 5) < few);
+    assert!(retained_context_bytes(&store, 0, 5).is_err());
+    assert!(retained_context_bytes(&store, MAX_PINNED_SNAPSHOT_PEERS + 1, 5).is_err());
+}
+
+#[test]
+fn the_reservation_follows_the_widest_committee_of_the_walk() {
+    let committee = |members: u8| {
+        ActiveCommittee::new(
+            Hash384([0x31; 48]),
+            1,
+            u128::from(members),
+            (1..=members)
+                .map(|marker| ActiveValidator {
+                    validator_id: Hash384([marker; 48]),
+                    consensus_public_key: *MlDsa65KeygenSeed::from_bytes([marker; 32])
+                        .public_key()
+                        .as_bytes(),
+                    endpoint: validator_endpoint(marker),
+                    weight: 1,
+                })
+                .collect(),
+            CommitteeLimits {
+                max_active_validators: 64,
+                required_coverage_bps: 10_000,
+            },
+        )
+        .unwrap()
+    };
+    let store = source_only_store();
+    let mut state = RetargetState::new(&store, 3).unwrap();
+    let reserved = |state: &RetargetState| state.memory.as_ref().unwrap().bytes();
+    let at_genesis = reserved(&state);
+
+    state.cover(&store, &[committee(5), committee(9)]).unwrap();
+    let widest = reserved(&state);
+    assert_eq!(widest, retained_context_bytes(&store, 3, 9).unwrap());
+    assert!(widest > at_genesis);
+
+    state.cover(&store, &[committee(4)]).unwrap();
+    state.cover(&store, &[]).unwrap();
+    assert_eq!(reserved(&state), widest);
 }

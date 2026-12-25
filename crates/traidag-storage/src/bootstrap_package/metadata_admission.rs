@@ -86,7 +86,9 @@ impl BootstrapMetadataReservation {
     ) -> Result<Self, BootstrapMetadataAdmissionError> {
         Self::reserve_with(budget, bytes, || Ok(available))
     }
-    pub(crate) fn resize(&mut self, bytes: u64) -> Result<(), BootstrapMetadataAdmissionError> {
+
+    /// Follows the buffers this reservation covers. A refused growth keeps the old size.
+    pub fn resize(&mut self, bytes: u64) -> Result<(), BootstrapMetadataAdmissionError> {
         if bytes > self.bytes {
             self.budget.reserve(bytes - self.bytes, || {
                 tenrai_platform::available_memory_bytes()

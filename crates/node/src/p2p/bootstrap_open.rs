@@ -598,6 +598,16 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
             warn!(%error, "the checked snapshot stays staged; the next start replays its tail");
             Err(error)
         }
+        // Too little free memory: a sync from genesis needs no less and would never catch up.
+        Err(error) if fresh && memory_is_short(&error) => {
+            let free = tenrai_platform::available_memory_bytes()
+                .map_or_else(|_| "unknown".to_owned(), tenrai_traidag_storage::size_text);
+            warn!(
+                %error,
+                "the snapshot start needs more free memory than the {free} there is; close other programs or add memory. A downloaded package stays and the next start goes on from it"
+            );
+            Err(error)
+        }
         // A failure of this machine's disk or files: a fall back to genesis would throw away a
         // download that is fine, and the next start would only fetch it again into the same disk.
         Err(error) if fresh && keeps_the_download(&error) => {
@@ -627,6 +637,19 @@ async fn start_compiled_mainnet_peer_bootstrap_with_intent(
             Ok(None)
         }
         result => result,
+    }
+}
+
+/// The start stopped at a step this machine has too little free memory for.
+fn memory_is_short(error: &io::Error) -> bool {
+    use tenrai_traidag_storage::BootstrapMetadataAdmissionError as Memory;
+    let open = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<PeerBootstrapOpenError>());
+    match open {
+        // An I/O error inside another error hides its payload from the source chain.
+        Some(PeerBootstrapOpenError::Transport(error)) => Memory::is_busy_in(error),
+        _ => Memory::is_busy_in(error),
     }
 }
 

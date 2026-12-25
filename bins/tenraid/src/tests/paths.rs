@@ -40,6 +40,8 @@ fn development_runs_on_the_built_in_manifest() {
             Path::new("data").join("traidag.history"),
             Path::new("data").join("traidag.history-check"),
             Path::new("data").join(".traidag.history-check.tmp"),
+            Path::new("data").join("traidag.package-return"),
+            Path::new("data").join(".traidag.package-return.tmp"),
         ]
     );
 }
@@ -197,6 +199,12 @@ fn populated(label: &str) -> (Chain, PathBuf) {
     std::fs::write(
         data_dir.join(".traidag.history-check.tmp"),
         b"old history check temporary",
+    )
+    .unwrap();
+    std::fs::write(data_dir.join("traidag.package-return"), b"old return").unwrap();
+    std::fs::write(
+        data_dir.join(".traidag.package-return.tmp"),
+        b"old return temporary",
     )
     .unwrap();
     let overlay = data_dir.join("network").join("validator-overlay");

@@ -16,10 +16,10 @@ use crate::{
 };
 use futures_util::{
     future::BoxFuture,
-    stream::{self, StreamExt},
+    stream::{self, FuturesUnordered, StreamExt},
 };
 use libp2p::PeerId;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tenrai_traidag::{
     ActiveCommittee, FinalizedHead, GenesisState, RuleSchedule, SegmentDescriptor, SnapshotSegment,
     SnapshotSemanticLimits, StateSnapshotManifest, TrustedFinalizedCheckpoint,
@@ -38,6 +38,8 @@ mod download;
 pub(crate) const MAX_BOOTSTRAP_PEERS: usize = 8;
 pub(crate) const MAX_PINNED_BOOTSTRAP_PEERS: usize = 48;
 const MAX_CONCURRENT_OFFER_REQUESTS: usize = MAX_BOOTSTRAP_PEERS;
+/// How long a look for peers that offer a package waits for the others once one answered.
+const OFFER_PROBE_GRACE: Duration = Duration::from_secs(2);
 const MAX_ARTIFACT_PROVIDER_ATTEMPTS: usize = MAX_BOOTSTRAP_PEERS;
 const SEGMENT_CHUNKS: usize =
     (tenrai_traidag::MAX_SNAPSHOT_SEGMENT_BYTES as usize).div_ceil(MAX_BOOTSTRAP_CHUNK_BYTES);
@@ -143,15 +145,16 @@ pub(crate) trait BootstrapTransport {
     }
 }
 
-/// Inputs which are fixed before a snapshot is requested from any peer.
+/// Inputs which are fixed before a snapshot is requested from any peer. A recovery keeps one per
+/// peer, and clones share what is large.
 #[derive(Clone)]
 pub(crate) struct PeerBootstrapTarget {
     rules: RuleSchedule,
-    genesis: GenesisState,
+    genesis: Arc<GenesisState>,
     checkpoint: TrustedFinalizedCheckpoint,
     verified_anchor: Option<VerifiedSnapshotAnchor>,
     /// The committees that finalized the epoch ends on the bridge to the target.
-    committees: Vec<ActiveCommittee>,
+    committees: Arc<[ActiveCommittee]>,
     package_limits: BootstrapBundlePackageLimits,
     semantic_limits: SnapshotSemanticLimits,
 }
@@ -167,10 +170,10 @@ struct WantedArtifact {
 pub(crate) struct PeerBootstrapRecovery {
     package: LocalMaskedBootstrapBundlePackage,
     rules: RuleSchedule,
-    genesis: GenesisState,
+    genesis: Arc<GenesisState>,
     checkpoint: TrustedFinalizedCheckpoint,
     verified_anchor: Option<VerifiedSnapshotAnchor>,
-    committees: Vec<ActiveCommittee>,
+    committees: Arc<[ActiveCommittee]>,
     semantic_limits: SnapshotSemanticLimits,
     walked: Option<WalkedBridges>,
     source_peers: Vec<PeerId>,
@@ -286,10 +289,10 @@ impl PeerBootstrapTarget {
     ) -> Self {
         Self {
             rules,
-            genesis,
+            genesis: Arc::new(genesis),
             checkpoint,
             verified_anchor: None,
-            committees: Vec::new(),
+            committees: Arc::default(),
             package_limits,
             semantic_limits,
         }
@@ -306,10 +309,10 @@ impl PeerBootstrapTarget {
     ) -> Self {
         Self {
             rules,
-            genesis,
+            genesis: Arc::new(genesis),
             checkpoint: anchor.trusted_checkpoint(),
             verified_anchor: Some(anchor),
-            committees,
+            committees: committees.into(),
             package_limits,
             semantic_limits,
         }

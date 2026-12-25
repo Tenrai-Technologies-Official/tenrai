@@ -105,7 +105,7 @@ async fn a_current_pruned_gap_creates_one_restart_handoff() {
 
     assert!(has_matching_handoff_context(&data_dir, chain_id, genesis_id).unwrap());
     drop(chain);
-    assert!(take_matching_handoff_at(&data_dir, chain_id, genesis_id, status, head, 100).unwrap());
+    assert!(take_matching_handoff(&data_dir, chain_id, genesis_id, status, head).unwrap());
     assert!(!has_matching_handoff_context(&data_dir, chain_id, genesis_id).unwrap());
     assert_eq!(
         RecoveryIntent::load(&intent_path(&data_dir))
@@ -458,6 +458,56 @@ fn failed_handoff_uses_a_bounded_retry_per_local_head() {
     assert!(
         has_matching_handoff_context(&data_dir, advanced.chain_id(), Hash384([7; 48]),).unwrap()
     );
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn a_start_takes_up_a_failed_handoff_after_the_shortest_wait() {
+    let current = head(40, 9);
+    let data_dir = recovery_directory("start-again");
+    let mut intent = RecoveryIntent::from_live_notice(
+        current.chain_id(),
+        Hash384([7; 48]),
+        status(17),
+        current,
+        HistoryRecoveryNotice {
+            local_head: current,
+            local_history_floor: 17,
+            first_unserved_height: 41,
+        },
+    )
+    .unwrap();
+    for _ in 0..8 {
+        intent = intent.suppress_at(1_000);
+    }
+    intent.persist(&data_dir).unwrap();
+    let take = |now| {
+        take_matching_handoff_at(
+            &data_dir,
+            current.chain_id(),
+            Hash384([7; 48]),
+            status(17),
+            current,
+            now,
+        )
+        .unwrap()
+    };
+
+    let due = 1_000 + RETRY_DELAYS_SECONDS[0];
+    assert!(!take(due - 1));
+    assert!(take(due));
+    // A recovery that ended the process is not tried again by the very next start.
+    assert!(!take(due + 1));
+
+    // A running node still waits out its longer delay before it exits for another attempt.
+    let failed = RecoveryIntent::load(&intent_path(&data_dir))
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.attempts, 9);
+    let longest = RETRY_DELAYS_SECONDS[RETRY_DELAYS_SECONDS.len() - 1];
+    assert!(!failed.schedule_at(&data_dir, due + longest - 1).unwrap());
+    assert!(failed.schedule_at(&data_dir, due + longest).unwrap());
 
     let _ = fs::remove_dir_all(data_dir);
 }

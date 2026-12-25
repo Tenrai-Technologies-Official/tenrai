@@ -50,6 +50,8 @@ mod moved_on;
 mod publication;
 #[path = "snapshot_start/tail_outage.rs"]
 mod tail_outage;
+#[path = "snapshot_start/unreachable_peer.rs"]
+mod unreachable_peer;
 const ENDS: u64 = 3;
 const HEIGHT: u64 = ENDS * DAY_CUTS + 3;
 pub(super) const PACKAGES: &str = "packages";
@@ -412,6 +414,8 @@ struct Run {
     /// The provider's store holds its install lock this long as the node starts, as the first cut
     /// after a restart of a large state does.
     stalled: Option<Duration>,
+    /// The node also knows a peer that nobody can reach.
+    unreachable_peer: bool,
 }
 
 impl Run {
@@ -423,6 +427,7 @@ impl Run {
             until: None,
             provider_after: None,
             stalled: None,
+            unreachable_peer: false,
         }
     }
 }
@@ -491,12 +496,18 @@ fn run_from(provider: &Path, client: &Path, run: Run) -> Ran {
             listening(&listen).await;
         }
         let stall = run.stalled.map(|hold| stall_installs(&source, hold));
+        let mut peers = vec![peer.clone()];
+        if run.unreachable_peer {
+            let gone = directory("snapshot-start-unreachable-peer");
+            peers.push(peer_entry(&gone, &listen_addr(Transport::Tcp)));
+            let _ = std::fs::remove_dir_all(gone);
+        }
         let started = try_start_compiled_mainnet_peer_bootstrap(
             client,
             rules,
             genesis,
             run.storage,
-            vec![peer.clone()],
+            peers,
             options(),
         )
         .await

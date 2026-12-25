@@ -26,24 +26,52 @@ impl PeerBootstrapController {
         Self { target }
     }
 
-    /// Availability selects fallback candidates only; it grants no snapshot trust.
+    /// Availability selects fallback candidates only; it grants no snapshot trust. A bridge walk
+    /// asks this at every epoch end, most of which nobody holds a package for any more. Each peer
+    /// is therefore asked once; the download asks busy and unreachable peers again.
     pub(crate) async fn offering_peers<T: BootstrapTransport>(
         &self,
         transport: &T,
         peers: &[PeerId],
     ) -> Result<Vec<PeerId>, PeerBootstrapError> {
-        let peers = normalized_peers(peers)?;
         let request = self.offer_request()?;
-        let offers = self.collect_offers(transport, &peers, request).await;
+        let mut replies = normalized_peers(peers)?
+            .into_iter()
+            .map(|peer| async move {
+                let response = transport
+                    .request(peer, BootstrapRequest::Offer(request))
+                    .await;
+                (peer, response)
+            })
+            .collect::<FuturesUnordered<_>>();
         let mut offered = Vec::new();
-        for candidate in offers {
-            for peer in candidate.peers {
-                if !offered.contains(&peer) {
-                    offered.push(peer);
-                }
+        let mut grace_end = None;
+        loop {
+            let reply = match grace_end {
+                Some(end) => match tokio::time::timeout_at(end, replies.next()).await {
+                    Ok(reply) => reply,
+                    Err(_) => break,
+                },
+                None => replies.next().await,
+            };
+            let Some((peer, response)) = reply else {
+                break;
+            };
+            if !matches!(response, Err(BootstrapTransportError::Unavailable)) {
+                grace_end.get_or_insert_with(|| tokio::time::Instant::now() + OFFER_PROBE_GRACE);
+            }
+            if let Ok(BootstrapResponse::Offer(offer)) = response
+                && self.accepts_offer(&offer, request)
+            {
+                offered.push(peer);
             }
         }
         Ok(offered)
+    }
+
+    fn accepts_offer(&self, offer: &BootstrapOffer, request: BootstrapOfferRequest) -> bool {
+        offer.require_request(request).is_ok()
+            && offer.total_bytes() <= self.target.package_limits.maximum_total_bytes()
     }
 
     /// Resumes one manifest-bound package in a single local staging slot.
@@ -130,11 +158,7 @@ impl PeerBootstrapController {
             let (mut busy, mut unreached) = (Vec::new(), Vec::new());
             for (peer, response) in request_offers(transport, &pending, request).await {
                 match response {
-                    Ok(BootstrapResponse::Offer(offer))
-                        if offer.require_request(request).is_ok()
-                            && offer.total_bytes()
-                                <= self.target.package_limits.maximum_total_bytes() =>
-                    {
+                    Ok(BootstrapResponse::Offer(offer)) if self.accepts_offer(&offer, request) => {
                         if let Some(existing) = candidates
                             .iter_mut()
                             .find(|candidate| candidate.offer.package_id() == offer.package_id())

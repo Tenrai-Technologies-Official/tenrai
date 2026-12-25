@@ -866,3 +866,27 @@ fn only_a_failure_of_this_machine_keeps_the_download_from_the_genesis_fallback()
     )));
     assert!(!keeps_the_download(&io::Error::other("no snapshot")));
 }
+
+#[test]
+fn too_little_free_memory_is_told_apart_from_a_full_disk_and_from_missing_peers() {
+    use tenrai_traidag_storage::{
+        BootstrapBundlePackageError as Package, BootstrapMetadataAdmissionError as Memory,
+    };
+    let wrapped = |error: PeerBootstrapOpenError| io::Error::other(error);
+    let download = |error: PeerBootstrapError| wrapped(PeerBootstrapOpenError::Download(error));
+
+    assert!(memory_is_short(&wrapped(
+        PeerBootstrapOpenError::Transport(io::Error::other(Memory::Busy))
+    )));
+    assert!(memory_is_short(&download(PeerBootstrapError::Package(
+        Package::MetadataAdmission(Memory::Busy)
+    ))));
+
+    assert!(!memory_is_short(&io::Error::from(
+        io::ErrorKind::StorageFull
+    )));
+    assert!(!memory_is_short(&wrapped(
+        PeerBootstrapOpenError::Transport(io::Error::from(io::ErrorKind::StorageFull))
+    )));
+    assert!(!memory_is_short(&download(PeerBootstrapError::NoOffer)));
+}

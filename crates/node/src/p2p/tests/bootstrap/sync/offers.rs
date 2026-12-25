@@ -21,6 +21,54 @@ async fn availability_probes_keep_only_peers_offering_this_verified_target() {
     assert!(!offered.contains(&missing));
 }
 
+/// At an old epoch end one peer holds no package any more, one is out of reach and one never
+/// answers. The bridge walk asks at every such end and goes on.
+struct NoOfferTransport {
+    holds_none: PeerId,
+    silent: PeerId,
+    asked: Mutex<Vec<PeerId>>,
+}
+
+impl BootstrapTransport for NoOfferTransport {
+    fn request<'a>(
+        &'a self,
+        peer: PeerId,
+        _: BootstrapRequest,
+    ) -> BoxFuture<'a, Result<BootstrapResponse, BootstrapTransportError>> {
+        self.asked.lock().unwrap().push(peer);
+        Box::pin(async move {
+            if peer == self.silent {
+                return std::future::pending().await;
+            }
+            Err(if peer == self.holds_none {
+                BootstrapTransportError::NotHeld
+            } else {
+                BootstrapTransportError::Unavailable
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn availability_probes_ask_each_peer_once_and_wait_for_no_silent_one() {
+    let fixture = fixture("offered-target-probe-once");
+    let [holds_none, silent] = ordered_peers();
+    let peers = [holds_none, PeerId::random(), silent];
+    let transport = NoOfferTransport {
+        holds_none,
+        silent,
+        asked: Mutex::default(),
+    };
+    let started = tokio::time::Instant::now();
+    let offered = controller(&fixture)
+        .offering_peers(&transport, &peers)
+        .await
+        .unwrap();
+    assert!(offered.is_empty());
+    assert_eq!(*transport.asked.lock().unwrap(), peers);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 /// The development genesis with as many outputs as a genesis may hold.
 fn crowded_manifest() -> GenesisManifest {
     let mut document: serde_json::Value = serde_json::from_slice(include_bytes!(

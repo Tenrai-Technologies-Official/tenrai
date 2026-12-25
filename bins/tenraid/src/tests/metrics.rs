@@ -71,7 +71,11 @@ async fn a_development_node_serves_metrics_that_follow_its_cuts() {
     let samples = tenrai_metrics::validate(&text).unwrap();
     assert!(samples > 40, "{samples}");
     for line in [
-        "tenrai_node_info{version=\"0.1.0\",network=\"development\"} 1",
+        concat!(
+            "tenrai_node_info{version=\"",
+            env!("CARGO_PKG_VERSION"),
+            "\",network=\"development\"} 1"
+        ),
         "tenrai_node_finalized_height 3",
         "tenrai_node_cuts_total 3",
         "tenrai_node_cut_step_seconds_count{step=\"build\"} 3",

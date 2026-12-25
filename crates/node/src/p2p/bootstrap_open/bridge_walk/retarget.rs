@@ -19,8 +19,11 @@ pub(super) struct RetargetState {
     resume_hint: Option<Hash384>,
     verified_resume_target: bool,
     verified_package_failed: bool,
+    peers: usize,
+    /// The largest committee `memory` covers.
+    members: u64,
     // Kept last: all target/committee/genesis clones drop before their physical admission.
-    _memory: Option<tenrai_traidag_storage::BootstrapMetadataReservation>,
+    memory: Option<tenrai_traidag_storage::BootstrapMetadataReservation>,
 }
 
 impl RetargetState {
@@ -28,7 +31,8 @@ impl RetargetState {
         store: &RecoveryStore<'_>,
         peers: usize,
     ) -> Result<Self, PeerBootstrapOpenError> {
-        let bytes = retained_context_bytes(store, peers)?;
+        let members = members_of(store.genesis.bundle().committee_members().len())?;
+        let bytes = retained_context_bytes(store, peers, members)?;
         let memory = tenrai_traidag_storage::BootstrapMetadataReservation::try_reserve(bytes)
             .map_err(io::Error::other)?;
         Ok(Self {
@@ -43,8 +47,34 @@ impl RetargetState {
                 .map_err(io::Error::other)?,
             verified_resume_target: false,
             verified_package_failed: false,
-            _memory: Some(memory),
+            peers,
+            members,
+            memory: Some(memory),
         })
+    }
+
+    /// Admits the committees of a verified bridge before any target keeps them. What a chain
+    /// may seat at most is many times what it does seat, so the reservation follows the walk.
+    pub(super) fn cover(
+        &mut self,
+        store: &RecoveryStore<'_>,
+        committees: &[ActiveCommittee],
+    ) -> Result<(), PeerBootstrapOpenError> {
+        let widest = committees
+            .iter()
+            .map(|committee| committee.active().len())
+            .max()
+            .unwrap_or(0);
+        let members = members_of(widest)?;
+        if members <= self.members {
+            return Ok(());
+        }
+        let bytes = retained_context_bytes(store, self.peers, members)?;
+        if let Some(memory) = &mut self.memory {
+            memory.resize(bytes).map_err(io::Error::other)?;
+        }
+        self.members = members;
+        Ok(())
     }
 
     pub(super) fn observe_verified_target(
@@ -122,7 +152,18 @@ impl RetargetState {
     }
 }
 
-fn retained_context_bytes(store: &RecoveryStore<'_>, peers: usize) -> Result<u64, io::Error> {
+fn members_of(count: usize) -> io::Result<u64> {
+    u64::try_from(count).map_err(|_| {
+        io::Error::other(tenrai_traidag_storage::BootstrapMetadataAdmissionError::Overflow)
+    })
+}
+
+/// What the targets of one recovery hold when no committee they name seats more than `members`.
+fn retained_context_bytes(
+    store: &RecoveryStore<'_>,
+    peers: usize,
+    members: u64,
+) -> Result<u64, io::Error> {
     use tenrai_traidag_storage::BootstrapMetadataAdmissionError as Memory;
     if peers == 0 || peers > MAX_PINNED_SNAPSHOT_PEERS {
         return Err(io::Error::new(
@@ -152,8 +193,7 @@ fn retained_context_bytes(store: &RecoveryStore<'_>, peers: usize) -> Result<u64
             + 512
             <= MEMBER_BYTES as usize
     );
-    let genesis_members =
-        u64::try_from(store.genesis.bundle().committee_members().len()).map_err(|_| overflow())?;
+    let genesis_members = members_of(store.genesis.bundle().committee_members().len())?;
     genesis = genesis
         .checked_add(
             genesis_members
@@ -162,16 +202,15 @@ fn retained_context_bytes(store: &RecoveryStore<'_>, peers: usize) -> Result<u64
         )
         .and_then(|bytes| bytes.checked_mul(4))
         .ok_or_else(overflow)?;
-    let maximum_members = u64::from(store.rules.widest_committee_limits().max_active_validators);
-    let committee_bytes = maximum_members
+    let committee_bytes = members
         .checked_mul(MEMBER_BYTES)
         .and_then(|bytes| bytes.checked_mul(KEPT_BRIDGE_COMMITTEES as u64))
         .ok_or_else(overflow)?;
-    // One target per configured peer plus the walk/returned/controller working copies.
+    // The remembered and the recorded target of each configured peer, plus the working targets
+    // of the walk and the download. Copies of one target share its genesis and committees.
     genesis
         .checked_add(committee_bytes)
-        .and_then(|bytes| bytes.checked_mul((peers + KEPT_BRIDGE_TARGETS + 16) as u64))
-        .and_then(|bytes| bytes.checked_mul(8))
+        .and_then(|bytes| bytes.checked_mul((2 * peers + KEPT_BRIDGE_TARGETS + 16) as u64))
         .and_then(|bytes| bytes.checked_add(8 << 20))
         .ok_or_else(overflow)
 }

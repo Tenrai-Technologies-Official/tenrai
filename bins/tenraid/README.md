@@ -235,7 +235,8 @@ node sizes them from the memory free at the start; see
 [memory caches](../../docs/operations/node-configuration.md#memory-caches).
 
 A node that fell behind every peer's history looks for a verified snapshot by itself: it exits with
-code `75` after writing a local recovery handoff. An archive store is never replaced automatically.
+code `75` after writing a local recovery handoff. If the recovery fails, the node keeps its store and
+a start more than five minutes later tries again. An archive store is never replaced automatically.
 For a direct production launch, use the supplied supervisor:
 it waits three seconds before restarting only for exit `75`; every other exit is returned.
 

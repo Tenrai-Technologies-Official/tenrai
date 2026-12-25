@@ -40,6 +40,9 @@ pub(crate) struct Progress {
     pub(crate) bytes_per_second: u64,
 }
 
+/// Peers name a newer target about once a minute, so the closing speed is averaged this long.
+const SPEED_WINDOW: Duration = Duration::from_secs(60);
+
 struct Sync {
     from: u64,
     elapsed: Duration,
@@ -146,8 +149,9 @@ impl Sync {
                 .and_then(|before| before.best_height)
                 .map_or(0, |before| best.saturating_sub(before));
             let closing = (sample.new_cuts as f64 - grown as f64) / seconds;
+            let weight = seconds / (seconds + SPEED_WINDOW.as_secs_f64());
             self.cuts_per_second = Some(match self.cuts_per_second {
-                Some(earlier) => (earlier + closing) / 2.0,
+                Some(earlier) => earlier + (closing - earlier) * weight,
                 None => closing,
             });
         }

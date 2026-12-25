@@ -124,6 +124,31 @@ fn the_estimate_accounts_for_peers_that_keep_growing() {
 }
 
 #[test]
+fn a_newer_target_once_a_minute_does_not_upset_the_estimate() {
+    let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
+    monitor.observe(syncing(1_000, 4_000, 0), TICK);
+    // 1.5 new cuts a second against a target that moves by 24 every sixth line.
+    for step in 1..=60 {
+        let (height, best) = (1_000 + 15 * step, 4_000 + 24 * (step / 6));
+        let seconds = monitor
+            .observe(syncing(height, best, 0), TICK)
+            .iter()
+            .find_map(|line| match line {
+                Line::Info(text) => text.split_once("about ")?.1.split_once(" min to this cut"),
+                Line::Warn(_) => None,
+            })
+            .and_then(|(minutes, _)| minutes.parse::<u64>().ok())
+            .map(|minutes| minutes * 60)
+            .unwrap_or_else(|| panic!("no estimate in minutes at height {height}"));
+        let steady = (best - height) as f64 / 1.1;
+        assert!(
+            (0.6 * steady..1.6 * steady).contains(&(seconds as f64)),
+            "{seconds} s at height {height}, steady {steady:.0} s"
+        );
+    }
+}
+
+#[test]
 fn sync_progress_is_scoped_to_verified_cuts() {
     let mut monitor = Monitor::new(EpochRules::tenrai_daily(1_000_000).unwrap());
     monitor.observe(syncing(10, 90, 0), TICK);

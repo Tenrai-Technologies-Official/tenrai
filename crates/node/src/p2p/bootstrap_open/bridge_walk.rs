@@ -350,6 +350,7 @@ async fn recover_snapshot_bridge_targets(
                 root,
                 limits,
                 |recovery| {
+                    retarget.cover(store, recovery.committees())?;
                     walk.reach(recovery)?;
                     offered.replay(walk.newest_target(store, trust)?);
                     Ok::<_, PeerBootstrapOpenError>(())
@@ -381,6 +382,7 @@ async fn recover_snapshot_bridge_targets(
                 if anchor.head().height() <= walk.height {
                     return Err(PeerBootstrapOpenError::BridgeProgress);
                 }
+                retarget.cover(store, recovery.committees())?;
                 walked.push(&recovery.take_encoded(), anchor)?;
                 walk.reach(recovery)?;
                 let target = walk.newest_target(store, trust)?;

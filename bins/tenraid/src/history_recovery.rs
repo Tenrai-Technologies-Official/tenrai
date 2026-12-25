@@ -121,7 +121,7 @@ fn take_matching_handoff_at(
         remove_intent(&path)?;
         return Ok(false);
     }
-    if intent.state != RecoveryIntentState::Pending {
+    if !intent.due_at_start(now) {
         return Ok(false);
     }
     intent.suppress_at(now).persist(data_dir)?;
@@ -143,7 +143,7 @@ pub(crate) fn has_matching_handoff_context(
     if !matches {
         remove_intent(&path)?;
     }
-    Ok(matches && intent.state == RecoveryIntentState::Pending)
+    Ok(matches && intent.due_at_start(unix_seconds()))
 }
 
 impl RecoveryIntent {
@@ -212,6 +212,21 @@ impl RecoveryIntent {
         self.state = RecoveryIntentState::Suppressed;
         self.retry_after_unix_seconds = now.saturating_add(retry_delay_seconds(self.attempts));
         self
+    }
+
+    /// Whether a start tries the recovery. One that failed is due again after the shortest wait,
+    /// since a restart or an update may have removed what stopped it. That wait keeps a recovery
+    /// that ends the process from looping.
+    fn due_at_start(&self, now: u64) -> bool {
+        match self.state {
+            RecoveryIntentState::Pending => true,
+            RecoveryIntentState::Suppressed => {
+                let tried = self
+                    .retry_after_unix_seconds
+                    .saturating_sub(retry_delay_seconds(self.attempts));
+                now >= tried.saturating_add(RETRY_DELAYS_SECONDS[0])
+            }
+        }
     }
 
     /// Returns false while a failed attempt for this local head is cooling down.

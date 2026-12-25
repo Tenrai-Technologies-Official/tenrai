@@ -40,7 +40,14 @@ async fn socket_handshakes_share_the_public_per_ip_budget() {
 /// a proof's size still reaches the private routes; every other route keeps its small limit.
 #[tokio::test]
 async fn private_routes_refuse_while_private_transfers_are_inactive() {
-    let (router, _, path) = api_with_cuts("api-private-inactive", 1);
+    let (router, _, _, path) = api_routers_with_cuts_with_limits(
+        "api-private-inactive",
+        1,
+        RpcLimits {
+            per_ip_private_submissions_per_second: 16,
+            ..RpcLimits::default()
+        },
+    );
     for route in [
         "/v1/private/registrations",
         "/v1/private/transfers",
